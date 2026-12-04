@@ -23,7 +23,7 @@
   {"titulo": {"es": "Hallazgos", "en": "Findings"}, "conteo": true,
    "hallazgos": {"ficha": "completa", "campos": ["summary", "impact", "remediation", "cvss", "cvss_vector",
                  "cvss_justification", "cwe", "cve", "corroboration", "blocker", "command", "artifact",
-                 "evidence.output", "repro"]}},
+                 "evidence.output", "repro", "capturas"]}},
   {"titulo": {"es": "Recomendaciones", "en": "Recommendations"}, "prosa": "recomendaciones"}
  ]
 }

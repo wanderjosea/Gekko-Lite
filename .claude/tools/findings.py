@@ -34,7 +34,7 @@ finding-verifier's verdict drives `set`; report-writer `render`s the confirmed.
 # only if an engagement ever needs a full audit trail of who flipped what, when.
 """
 from __future__ import annotations
-import argparse, base64, errno, fcntl, hashlib, json, math, os, re, secrets, stat, struct, sys, unicodedata, zlib
+import argparse, base64, binascii, contextlib, errno, fcntl, hashlib, json, math, os, re, secrets, stat, struct, sys, time, unicodedata, zlib
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -188,6 +188,9 @@ def _t(value) -> str:
 
 
 _LINE_BREAKS = re.compile("[\r\n\x0b\x0c\x85\u2028\u2029]")
+
+
+_NO_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
 def _oneline(value) -> str:
@@ -542,6 +545,58 @@ def web_unlink(workspace: Path, parts: tuple[str, ...]) -> None:
         os.unlink(parts[-1], dir_fd=dir_fd)
     finally:
         os.close(dir_fd)
+
+
+def replace_file(dir_fd: int, name: str, data: bytes | None, expect: str, max_bytes: int, check=None,
+                 lock_seconds: float = 3.0, what: str = "el archivo") -> None:
+    """Replace (or, with data None, delete) `name` in the directory `dir_fd` only if it is still what the caller saw
+    (`expect`: the sha256 of the whole file, or "ninguno"): flock on the directory, temp file 0600, fsync, rename in the
+    same directory. `max_bytes` is the cap of the file's own reader: a current file over it is `too_large`, never the
+    hash of a prefix. `check(dir_fd)` runs under the lock, after the `expect` test, before anything is written."""
+    temp = f".{name}.{secrets.token_hex(4)}.tmp"
+    made = False
+    try:
+        deadline = time.monotonic() + lock_seconds
+        while True:
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise Refusal("stale", f"{what} está en uso por otro proceso") from None
+                time.sleep(0.01)
+        current = "ninguno"
+        try:
+            if not stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+                raise Refusal("not_regular", f"{name} no es un archivo regular")
+            current = hashlib.sha256(_read_regular(name, max_bytes, dir_fd=dir_fd)[0]).hexdigest()
+        except FileNotFoundError:
+            pass
+        if current != expect:
+            raise Refusal("stale", f"{what} cambió desde que se mostró")
+        if check is not None:
+            check(dir_fd)
+        if data is None:
+            if current != "ninguno":
+                os.unlink(name, dir_fd=dir_fd)
+            return
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+        made = True
+        try:
+            owner = os.fstat(dir_fd)
+            _hand_over(fd, owner.st_uid, owner.st_gid)
+            _write_all(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        made = False
+    except OSError as error:  # the store changed under us (a link, a directory): a refusal, never a 500
+        raise Refusal("not_regular", f"no se pudo guardar {what}: {error.strerror}") from error
+    finally:
+        if made:
+            with contextlib.suppress(OSError):
+                os.unlink(temp, dir_fd=dir_fd)
 
 
 # ---------------------------------------------------------------- operator comments (spec 019): an append-only file of events
@@ -1101,11 +1156,24 @@ def gallery_delete(ledger: Path, sha: str, ext: str, *, expect: str, confirm: bo
 
 
 def set_evidence(ledger: Path, fid: str, *, status=None, corroboration=None, blocker=None, expect=None, max_bytes=None,
-                 images=(), choose=(), remove=(), retest=None) -> tuple[str | None, dict]:
-    """set_row plus the row's screenshots: attach images (from the gallery by sha256, or new from prepare_images) and
-    remove some, all under set_row's lock and after its rules, so a refusal writes nothing, not even an image."""
+                 images=(), choose=(), remove=(), retest=None, present=None) -> tuple[str | None, dict]:
+    """set_row plus the row's screenshots: attach images (from the gallery by sha256, or new from prepare_images), remove some
+    and set the caption (`present`: {sha256: {"pie": value}}) of those that stay, all under set_row's lock and
+    after its rules, so a refusal writes nothing, not even an image."""
     workspace = ledger.parent
-    choose, remove = list(dict.fromkeys(choose)), set(remove)
+    choose, remove, present = list(dict.fromkeys(choose)), set(remove), present or {}
+
+    def with_look(shots: list) -> list:
+        """The records with the captions of `present` applied: only a changed caption is written; an empty one drops its key."""
+        out = []
+        for x in shots:
+            pie = None if x["sha256"] in remove else present.get(x["sha256"], {}).get("pie")
+            if pie and pie != shot_pie(x):
+                x = {**x, "pie": pie}
+            elif pie == "" and shot_pie(x) != "":
+                x = {k: v for k, v in x.items() if k != "pie"}
+            out.append(x)
+        return out
 
     def commit(r: dict) -> None:
         evidence, shots = r.get("evidence", {}), row_shots(r)
@@ -1116,8 +1184,14 @@ def set_evidence(ledger: Path, fid: str, *, status=None, corroboration=None, blo
             raise Refusal("not_attached", "esa imagen no está adjunta a este hallazgo")
         if remove & set(choose):
             raise Refusal("conflict", "una imagen no puede elegirse y quitarse a la vez")
+        if not set(present) <= set(attached):
+            raise Refusal("not_attached", "esa imagen no está adjunta a este hallazgo")
+        if any(not isinstance(look, dict) or any(k != "pie" or not isinstance(v, str) or len(v) > PIE_MAX or not v.isprintable() for k, v in look.items())
+               for look in present.values()):
+            raise Refusal("invalid_presentation", "un pie no es válido (una línea de hasta 200 caracteres); no se escribió nada")
+        looked = with_look(shots)
         if not (choose or images):
-            r["evidence"] = {**evidence, "screenshots": [x for x in shots if x["sha256"] not in remove]} if remove else evidence
+            r["evidence"] = {**evidence, "screenshots": [x for x in looked if x["sha256"] not in remove]} if remove or looked != shots else evidence
             return
         gallery = read_gallery(workspace)
         if gallery.error or gallery.bad:
@@ -1133,7 +1207,7 @@ def set_evidence(ledger: Path, fid: str, *, status=None, corroboration=None, blo
         entries.update({h: gallery.live[h] for h in choose})
         now, estado = _now(), status or r.get("status")
         new = [{"sha256": h, "type": entries[h].mime, "estado": estado, "added": now, "via": "web"} for h in wanted]
-        r["evidence"] = {**evidence, "screenshots": [x for x in shots if x["sha256"] not in remove] + new}
+        r["evidence"] = {**evidence, "screenshots": [x for x in looked if x["sha256"] not in remove] + new}
 
     return set_row(ledger, fid, status=status, corroboration=corroboration, blocker=blocker, expect=expect, max_bytes=max_bytes, check=commit,
                    retest=retest)
@@ -1175,7 +1249,7 @@ LABELS = {
     "en": {"severity": "Severity", "status": "Status", "target": "Target", "summary": "Summary",
            "impact": "Impact", "remediation": "Remediation", "cvss": "CVSS", "cwe": "CWE", "cve": "CVE",
            "corroboration": "Corroboration", "blocker": "Blocker", "command": "Command", "artifact": "Artifact",
-           "evidence": "Evidence", "repro": "Repro", "retest": "Retest", "empty": "_No confirmed findings._",
+           "evidence": "Evidence", "repro": "Steps to reproduce", "retest": "Retest", "capture": "Screenshot", "empty": "_No confirmed findings._",
            "cvss_vector": "CVSS vector", "cvss_justification": "CVSS justification",
            "technical": "Technical report", "executive": "Executive report", "by_severity": "Findings by severity",
            "findings": "Findings", "id": "ID", "title": "Title", "client": "Client", "period": "Period",
@@ -1184,7 +1258,7 @@ LABELS = {
     "es": {"severity": "Severidad", "status": "Estado", "target": "Objetivo", "summary": "Resumen",
            "impact": "Impacto", "remediation": "Remediación", "cvss": "CVSS", "cwe": "CWE", "cve": "CVE",
            "corroboration": "Corroboración", "blocker": "Bloqueo", "command": "Comando", "artifact": "Artefacto",
-           "evidence": "Evidencia", "repro": "Repro", "retest": "Nueva prueba", "empty": "_No hay hallazgos confirmados._",
+           "evidence": "Evidencia", "repro": "Reproducción", "retest": "Nueva prueba", "capture": "Captura", "empty": "_No hay hallazgos confirmados._",
            "cvss_vector": "Vector CVSS", "cvss_justification": "Justificación CVSS",
            "technical": "Reporte técnico", "executive": "Reporte ejecutivo", "by_severity": "Hallazgos por severidad",
            "findings": "Hallazgos", "id": "ID", "title": "Título", "client": "Cliente", "period": "Período",
@@ -1201,6 +1275,80 @@ def included(rows: list[dict], show_all: bool = False) -> list[dict]:
     rank = {s: i for i, s in enumerate(reversed(SEVERITIES))}
     return sorted(selected, key=lambda r: (r.get("status") == "remediated", rank.get(r.get("severity"), 99)
                   if isinstance(r.get("severity"), str) else 99))
+
+
+# Specs 023b, 026: how a capture is drawn in the report. Fixed class names only: no value of a row or a draft ever reaches a class, CSS or style.
+TAMANOS = {"pequeña": "f-p", "mediana": "f-m", "grande": "f-g"}
+SIZE_DEFAULT = "grande"
+PIE_MAX = 200
+REPORT_IMAGES_MAX_BYTES = 16 * 2**20
+
+
+class Figure(NamedTuple):
+    sha256: str  # the original in evidencia/
+    copia: str   # sha256 of the metadata-free copy that is published
+    mime: str
+    data: bytes  # the copy
+    pie: str
+
+
+def shot_pie(record: dict) -> str:
+    """The caption of a capture record: one line, empty when absent or not text. Never fails."""
+    pie = record.get("pie")
+    return _oneline(pie) if isinstance(pie, str) else ""
+
+
+def figure_size(sizes, sha: str) -> str:
+    """The size name of a figure from the draft's sizes {sha256: name}; anything outside TAMANOS is the default."""
+    size = sizes.get(sha) if isinstance(sizes, dict) else None
+    return size if isinstance(size, str) and size in TAMANOS else SIZE_DEFAULT
+
+
+def size_class(sizes, sha: str) -> str:
+    return TAMANOS[figure_size(sizes, sha)]
+
+
+def lists_captures(template: Plantilla) -> bool:
+    return any("capturas" in s.get("hallazgos", {}).get("campos", ()) for s in template.datos["secciones"])
+
+
+def included_captures(rows: list[dict]) -> set[str]:
+    """The sha256 of every capture of the included rows (what report_figures draws), without reading any file."""
+    return {x["sha256"] for row in included(rows) if isinstance(row.get("evidence"), dict) for x in row_shots(row) or []}
+
+
+def report_figures(workspace: Path, rows: list[dict], template: Plantilla) -> tuple[dict[int, list[Figure]], int]:
+    """The captures of the included rows as metadata-free copies, keyed by id(row), plus their total bytes. Rechecks every file
+    on each call; a capture that is absent, altered or not in this workspace's gallery is a Refusal naming its sha256, never an omission.
+    Reads nothing unless the template lists `capturas` and some included row has a capture. Writes nothing."""
+    if not lists_captures(template):
+        return {}, 0
+    out: dict[int, list[Figure]] = {}
+    copies: dict[str, tuple[str, bytes]] = {}  # shortcut: one copy per sha for this call only; no cache across calls
+    gallery, total = None, 0
+    for row in included(rows):
+        if not isinstance(row.get("evidence"), dict):  # legacy rows keep plain text there: no captures
+            continue
+        shots = row_shots(row)
+        if shots is None:
+            raise Refusal("gallery_state", f"{_NO_CONTROL.sub('?', _t(row.get('id', '?')))}: evidence.screenshots no tiene la forma esperada")
+        for record in shots:
+            sha = record["sha256"]
+            shown = sha if SHA_RE.fullmatch(sha) else "(sha256 inválido)"  # a hand-written value must not reach the terminal raw
+            gallery = gallery or read_gallery(workspace)
+            entry = gallery.live.get(sha)
+            if entry is None:
+                raise Refusal("gallery_state", f"captura ausente o alterada: {shown}")
+            if sha not in copies:
+                try:
+                    data = strip_image_metadata(read_image(workspace, entry, validate=True), GALLERY_IMAGE_MAX_BYTES, GALLERY_MAX_SIDE)
+                except (Refusal, ValueError) as error:
+                    raise Refusal("gallery_state", f"captura ausente o alterada: {shown}") from error
+                copies[sha] = (validate_image(data, GALLERY_IMAGE_MAX_BYTES, GALLERY_MAX_SIDE)[0], data)
+            mime, data = copies[sha]
+            total += len(data)
+            out.setdefault(id(row), []).append(Figure(sha, hashlib.sha256(data).hexdigest(), mime, data, shot_pie(record)))
+    return out, total
 
 
 def _code(value: str) -> str:
@@ -1243,7 +1391,7 @@ def report_fields(row: dict, lang: str = "en", keys=None) -> tuple[str, str, lis
     return (_oneline(row.get("id", "?")), _oneline(row.get("title", "(no title)")), fields)
 
 
-def _md_finding(lines: list[str], row: dict, lang: str, heading: str, local: bool, keys=None) -> None:
+def _md_finding(lines: list[str], row: dict, lang: str, heading: str, local: bool, keys=None, figs=()) -> None:
     """One finding as Markdown under `heading`; `local` shows severity/status in the report language (render_report)."""
     labels = LABELS[lang]
     shown = (lambda kind, v: loc(lang, kind, v)) if local else (lambda kind, v: _oneline(v))
@@ -1266,6 +1414,10 @@ def _md_finding(lines: list[str], row: dict, lang: str, heading: str, local: boo
                 steps_started = True
             step_number += 1
             lines.append(f"  {step_number}. {_code(value)}")
+    words = {"en": ("original", "copy"), "es": ("original", "copia")}[lang]
+    for n, fig in enumerate(figs, 1):  # references only, in code spans: the bytes live in the .html (spec 023b)
+        lines.append(f"- **{labels['capture']} {n}:** {words[0]} {_code(fig.sha256)} · {words[1]} {_code(fig.copia)} · {_code(fig.mime)} · "
+                     f"{_code(str(len(fig.data)))} bytes" + (f" · {_code(fig.pie)}" if fig.pie else ""))
     lines.append("")
 
 
@@ -1303,13 +1455,31 @@ DRAFT_FIELDS = {"tecnico": (*_COMMON_DRAFT, "metodologia", "limitaciones", "reco
                 "ejecutivo": (*_COMMON_DRAFT, "limitaciones", "recomendaciones")}
 ONE_LINE = ("titulo", "cliente", "periodo", "version", "autor", "clasificacion")
 DRAFT_FIELD_MAX = 4096
-DRAFT_MAX_BYTES = 6 * 11 * DRAFT_FIELD_MAX + DRAFT_FIELD_MAX  # worst JSON escape is 6 bytes per byte
+DRAFT_MAX_BYTES = 6 * 11 * DRAFT_FIELD_MAX + DRAFT_FIELD_MAX + 100 * GALLERY_MAX_LIVE + 64 + 400  # worst JSON escape is 6 bytes per byte; plus the sizes of 200 captures, the brand id, `papel` and `orden` (12 keys with an ordinal)
+PAPELES = ("a4", "carta")
 _PROSE = {"resumen": "summary", "alcance": "scope", "metodologia": "methodology", "limitaciones": "limitations",
           "recomendaciones": "recommendations"}
 
 
 def _template_map(plantillas=None):
     return load_templates()[0] if plantillas is None else plantillas
+
+
+def section_keys(template: dict) -> list[str]:
+    """One key per section of a template (its `datos`), in the template's order: the prose it carries, `hallazgos` or `conteo`; `-2`, `-3`… from the second of a type."""
+    seen, keys = {}, []
+    for spec in template["secciones"]:
+        kind = spec["prosa"] if "prosa" in spec else "hallazgos" if "hallazgos" in spec else "conteo"
+        seen[kind] = seen.get(kind, 0) + 1
+        keys.append(kind if seen[kind] == 1 else f"{kind}-{seen[kind]}")
+    return keys
+
+
+def section_order(template: dict, draft: dict | None = None) -> list[dict]:
+    """The template's sections in the draft's `orden`; the ones it leaves out follow in the template's own order. Never adds or drops one."""
+    keys, wanted = section_keys(template), (draft or {}).get("orden") or []
+    by_key = dict(zip(keys, template["secciones"]))
+    return [by_key[k] for k in wanted if k in by_key] + [spec for k, spec in by_key.items() if k not in wanted]
 
 
 def validate_draft(tipo: str, data: bytes, plantillas=None) -> dict:
@@ -1324,6 +1494,27 @@ def validate_draft(tipo: str, data: bytes, plantillas=None) -> dict:
     if not isinstance(obj, dict):
         raise Refusal("invalid_draft", "el borrador debe ser un objeto JSON")
     for key, value in obj.items():
+        if key == "marca":  # spec 027: the id of the issuer brand chosen for this report; absent = Gekko
+            if not isinstance(value, str) or not MARCA_ID.fullmatch(value):
+                raise Refusal("invalid_draft", "marca: debe ser el identificador de una marca (16 caracteres hexadecimales)")
+            continue
+        if key == "orden":  # spec 028: the template's own section keys, in the order the operator wants; partial is fine
+            allowed = section_keys(templates[tipo].datos)
+            if not isinstance(value, list):
+                raise Refusal("invalid_draft", f"orden: debe ser una lista de claves de sección de la plantilla ({', '.join(allowed)})")
+            for i, k in enumerate(value):
+                if not isinstance(k, str) or k not in allowed or k in value[:i]:
+                    raise Refusal("invalid_draft", f"orden: {str(k)[:40]!r} no es una clave de sección de la plantilla o está repetida ({', '.join(allowed)})")
+            continue
+        if key == "papel":  # spec 028 D6: the paper of the print view and the HTML download
+            if value not in PAPELES:
+                raise Refusal("invalid_draft", f"papel: debe ser {' o '.join(PAPELES)}")
+            continue
+        if key == "tamanos" and lists_captures(templates[tipo]):
+            if (not isinstance(value, dict) or len(value) > GALLERY_MAX_LIVE
+                    or any(not isinstance(sha, str) or not SHA_RE.fullmatch(sha) or not isinstance(size, str) or size not in TAMANOS for sha, size in value.items())):
+                raise Refusal("invalid_draft", f"tamanos: un objeto de hasta {GALLERY_MAX_LIVE} capturas (sha256) con un tamaño de {', '.join(TAMANOS)}")
+            continue
         if key not in templates[tipo].datos["borrador"]:
             raise Refusal("invalid_draft", f"{key!r}: no es un campo del borrador {tipo}")
         if not isinstance(value, str):
@@ -1348,7 +1539,6 @@ DOC = {
            "title": "Evaluación de seguridad", "client": "Cliente no definido", "author": "GEKKO Offensive Security",
            "period": "Pendiente de definir", "version": "0.1 · Borrador", "class": "CONFIDENCIAL · BORRADOR",
            "for": "Preparado para", "by": "Preparado por", "period_l": "Período de evaluación", "version_l": "Versión",
-           "notice": "Documento sujeto a revisión. Los hallazgos no confirmados no se incluyen.",
            "summary": "Resumen ejecutivo",
            "tiles": {"critical": "Críticas", "high": "Altas", "medium": "Medias", "low": "Bajas"},
            "remediated": "Remediados",
@@ -1359,7 +1549,6 @@ DOC = {
            "title": "Security assessment", "client": "Client not defined", "author": "GEKKO Offensive Security",
            "period": "To be defined", "version": "0.1 · Draft", "class": "CONFIDENTIAL · DRAFT",
            "for": "Prepared for", "by": "Prepared by", "period_l": "Assessment period", "version_l": "Version",
-           "notice": "Document subject to review. Unconfirmed findings are not included.",
            "summary": "Executive summary",
            "tiles": {"critical": "Critical", "high": "High", "medium": "Medium", "low": "Low"},
            "remediated": "Remediated",
@@ -1398,8 +1587,6 @@ class Marca(NamedTuple):
     mime: str
     limpio: bytes
     sha256: str
-    pie: dict | None
-    color: str | None
 
 
 class Plantilla(NamedTuple):
@@ -1407,6 +1594,7 @@ class Plantilla(NamedTuple):
     sha256: str
     datos: dict
     marca: Marca | None = None
+    logo_cliente: Marca | None = None  # spec 027: the client's logo of the workspace; set on the photo of a request, never read from a template
 
 
 IMAGE_MAX_BYTES = 262144
@@ -1706,51 +1894,261 @@ def strip_image_metadata(data: bytes, max_bytes: int = IMAGE_MAX_BYTES, max_side
     return b"".join(data[start:end] for marker, start, end in records if marker in keep)
 
 
-def contrast_ratio(fg: str, bg: str) -> float:
-    def luminance(color: str) -> float:
-        channels = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
-        linear = [value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4 for value in channels]
-        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
-    first, second = sorted((luminance(fg), luminance(bg)), reverse=True)
-    return (first + 0.05) / (second + 0.05)
+def validate_brand(campos) -> dict:
+    """Validate the text fields of an issuer brand (only `nombre`; spec 027 D7); the logo is checked apart."""
+    def bad(path, why="valor no válido"):
+        raise Refusal("invalid_brand", f"Marca: {path}: {why}")
+    def line(value, path):
+        if not isinstance(value, str) or not 1 <= len(value) <= 120 or not value.isprintable():
+            bad(path, "texto fuera del límite o charset")
+    if not isinstance(campos, dict):
+        bad("marca", "tipo incorrecto; se esperaba un objeto")
+    unknown = sorted(set(campos) - {"nombre", "logo"})
+    if unknown:
+        bad(unknown[0], "clave desconocida")
+    if "nombre" not in campos:
+        bad("nombre", "falta la clave")
+    line(campos["nombre"], "nombre")
+    return dict(campos)
 
 
-def _load_brand(nombre: str, value: dict, directory: Path) -> Marca:
-    fd = None
+MARCA_ID = re.compile(r"[0-9a-f]{16}")
+_MARCA_FILE = re.compile(r"([0-9a-f]{16})\.json")
+MARCAS_MAX = 16
+BRAND_FILE_MAX = 4 * ((IMAGE_MAX_BYTES + 2) // 3) + 4096  # base64 of the largest logo plus the three 120-character texts, ensure_ascii=False
+BRAND_DIR = ("gekko", "marcas")
+
+
+def brand_root() -> Path:
+    """$XDG_CONFIG_HOME if absolute (a relative one is ignored, as XDG says), else $HOME/.config; read on every call,
+    resolved through any link the user keeps there. Nothing below `gekko/` is ever followed."""
+    base = os.environ.get("XDG_CONFIG_HOME", "")
+    if not (base and os.path.isabs(base)):
+        base = os.path.join(os.environ.get("HOME") or str(Path.home()), ".config")
+    return Path(os.path.realpath(base))
+
+
+def _brand_fields(raw: bytes) -> tuple[dict, bytes]:
+    """(validated text fields, clean logo bytes) of a library file, or ValueError/Refusal."""
+    def reject_constant(constant):
+        raise ValueError(f"constante no estándar {constant}")
+    obj = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=reject_constant)
+    if not isinstance(obj, dict) or not isinstance(obj.get("logo"), str):
+        raise ValueError("falta el logo")
+    # spec 027 D7: `pie` and `color` of an older file are ignored, never an invalid brand
+    fields = validate_brand({k: v for k, v in obj.items() if k not in ("logo", "pie", "color")})
+    logo = base64.b64decode(obj["logo"], validate=True)
+    validate_image(logo)
+    if strip_image_metadata(logo) != logo:
+        raise ValueError("el logo guardado trae metadatos")
+    return fields, logo
+
+
+def load_brands(root: Path | None = None) -> tuple[dict[str, Marca], list[str]]:
+    """Every valid brand of the library as {id: Marca} plus one notice per file that is not one. Only names
+    `<16 hex>.json` count; the rest of the folder is ignored and never shown. A missing folder is an empty library."""
+    root = brand_root() if root is None else Path(root)
+    brands, notices = {}, []
     try:
-        fd = os.open(directory / "marcas", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        files = []
-        for extension in (".png", ".jpg"):
+        dir_fd = web_open(root, BRAND_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return brands, notices
+    except (OSError, Refusal):
+        return brands, ["La carpeta de marcas no es una carpeta regular sin enlace; no se ofrece ninguna marca."]
+    try:
+        names = sorted(n for n in os.listdir(dir_fd) if _MARCA_FILE.fullmatch(n))
+        if len(names) > MARCAS_MAX:
+            notices.append(f"Hay {len(names)} marcas; sólo se leen las primeras {MARCAS_MAX}.")
+        for name in names[:MARCAS_MAX]:
+            ident = name[:-5]
             try:
-                os.lstat(value["logo"] + extension, dir_fd=fd)
-                files.append(value["logo"] + extension)
-            except FileNotFoundError:
-                pass
-        if not files:
-            raise ValueError("falta el logo")
-        if len(files) != 1:
-            raise ValueError("logo ambiguo: hay PNG y JPEG")
-        filename = files[0]
-        raw, _ = _read_regular(filename, IMAGE_MAX_BYTES, dir_fd=fd)
-        clean = strip_image_metadata(raw)
-        mime, _, _ = validate_image(clean)
-        if (filename.endswith(".png")) != (mime == "image/png"):
-            raise ValueError("la extensión no coincide con el formato de imagen")
-        return Marca(value["nombre"], value["logo"], f"marcas/{filename}", mime,
-                     clean, hashlib.sha256(raw).hexdigest(), value.get("pie"), value.get("color"))
-    except Refusal as error:
-        reason = ("el logo supera el límite de bytes" if error.kind == "too_large"
-                  else "el logo no es un archivo regular sin enlace" if error.kind == "not_regular"
-                  else str(error))
-        raise _template_error(nombre, "marca.logo", reason) from error
-    except OSError as error:
-        reason = "la carpeta marcas no es una carpeta regular" if fd is None else "no se pudo leer el logo"
-        raise _template_error(nombre, "marca.logo", reason) from error
-    except ValueError as error:
-        raise _template_error(nombre, "marca.logo", str(error)) from error
+                raw, _ = _read_regular(name, BRAND_FILE_MAX, dir_fd=dir_fd)
+                fields, logo = _brand_fields(raw)
+            except Refusal as error:
+                reason = ("supera el tamaño máximo" if error.kind == "too_large" else "no es un archivo regular sin enlace"
+                          if error.kind == "not_regular" else str(error) if error.kind == "invalid_brand" else "su logo no es válido")
+                notices.append(f"La marca {ident} no es válida: {reason}.")
+                continue
+            except (OSError, ValueError, binascii.Error, RecursionError):
+                notices.append(f"La marca {ident} no es válida: archivo ilegible o con datos incorrectos.")
+                continue
+            brands[ident] = Marca(fields["nombre"], ident, f"marcas/{name}", validate_image(logo)[0], logo,
+                                  hashlib.sha256(raw).hexdigest())
     finally:
-        if fd is not None:
-            os.close(fd)
+        os.close(dir_fd)
+    return brands, notices
+
+
+def brand_file_sha(ident: str, root: Path | None = None) -> str | None:
+    """The sha256 of a regular, readable `<ident>.json` of the library (valid or not), or None: lets the page offer to delete a broken file that takes a slot."""
+    root = brand_root() if root is None else Path(root)
+    if not MARCA_ID.fullmatch(ident):
+        return None
+    try:
+        dir_fd = web_open(root, BRAND_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    except (OSError, Refusal):
+        return None
+    try:
+        return hashlib.sha256(_read_regular(f"{ident}.json", BRAND_FILE_MAX, dir_fd=dir_fd)[0]).hexdigest()
+    except (OSError, Refusal):
+        return None
+    finally:
+        os.close(dir_fd)
+
+
+def save_brand(root: Path | None, marca_id: str | None, campos: dict | None, logo: bytes | None, expect: str) -> str:
+    """Create (marca_id None) or, with campos None, delete a brand of the library; returns its id. `expect` is the
+    sha256 of the file the caller saw ("ninguno" for a new one). There is no edit (spec 027 D10): renaming is upload again and delete the old one."""
+    if campos is not None and marca_id is not None:
+        raise ValueError("una marca no se edita: se sube otra vez y se borra la vieja")
+    root = brand_root() if root is None else Path(root)
+    if marca_id is not None and not MARCA_ID.fullmatch(marca_id):
+        raise Refusal("invalid_brand", "Marca: identificador: no tiene la forma del módulo")
+    name = f"{marca_id}.json" if marca_id else None
+    data = None
+    if campos is not None:
+        fields = validate_brand(campos)
+        fields.pop("logo", None)
+        if logo is not None:
+            validate_image(logo)
+            clean = strip_image_metadata(logo)
+            validate_image(clean)
+        else:
+            raise Refusal("invalid_brand", "Marca: logo: falta el archivo del logo")
+        data = json.dumps({**fields, "logo": base64.b64encode(clean).decode("ascii")}, ensure_ascii=False).encode("utf-8")
+        if len(data) > BRAND_FILE_MAX:
+            raise Refusal("invalid_brand", "Marca: logo: la marca guardada supera el tamaño máximo")
+        marca_id = secrets.token_hex(8)
+        name = f"{marca_id}.json"
+        if expect != "ninguno":
+            raise Refusal("stale", "una marca nueva no puede traer huella")
+    def room(dir_fd: int) -> None:
+        if expect == "ninguno" and sum(1 for n in os.listdir(dir_fd) if _MARCA_FILE.fullmatch(n)) >= MARCAS_MAX:
+            raise Refusal("invalid_brand", f"Marca: la biblioteca ya tiene {MARCAS_MAX} marcas; borra una antes")
+    try:
+        if data is not None:
+            try:
+                os.mkdir(root, 0o700)  # a fresh install has no ~/.config: one level, never makedirs
+            except FileExistsError:
+                pass
+            except FileNotFoundError:
+                raise Refusal("not_regular", f"no existe la carpeta de configuración {str(root.parent)!r}") from None
+        dir_fd = web_open(root, BRAND_DIR, os.O_RDONLY | os.O_DIRECTORY | (os.O_CREAT if data is not None else 0))
+    except FileNotFoundError:
+        raise Refusal("stale", "la marca ya no existe") from None
+    except OSError as error:
+        raise Refusal("not_regular", f"no se pudo abrir la biblioteca de marcas: {error.strerror}") from error
+    try:
+        replace_file(dir_fd, name, data, expect, BRAND_FILE_MAX, room if data is not None else None, what="la marca")
+    finally:
+        os.close(dir_fd)
+    return marca_id
+
+
+CLIENT_LOGO_PARTS = (".gekko-web", "logo-cliente")
+
+
+def read_client_logo(workspace: Path) -> tuple[Marca | None, str, str]:
+    """(the client's logo as a `Marca`, the sha256 of the file seen or "ninguno", a notice) of one workspace. Absent is (None, "ninguno", "");
+    a regular file under the cap that is not a clean, valid PNG/JPEG is never offered: a notice, and its hash so the operator can still replace or remove it.
+    A link, a FIFO or a file over the cap is a notice with seen \"ninguno\": the form cannot replace it (409) and it is removed by hand."""
+    try:
+        dir_fd = web_open(workspace, CLIENT_LOGO_PARTS[:1], os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return None, "ninguno", ""
+    except (OSError, Refusal):
+        return None, "ninguno", "No se pudo leer el logo del cliente: la carpeta del workspace no es regular."
+    try:
+        raw, _ = _read_regular(CLIENT_LOGO_PARTS[1], IMAGE_MAX_BYTES, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None, "ninguno", ""
+    except Refusal as error:
+        why = "supera el tamaño máximo" if error.kind == "too_large" else "no es un archivo regular sin enlace"
+        return None, "ninguno", f"El logo del cliente no es válido: {why}."
+    except OSError:
+        return None, "ninguno", "El logo del cliente no es válido: no se pudo leer."
+    finally:
+        os.close(dir_fd)
+    seen = hashlib.sha256(raw).hexdigest()
+    try:
+        mime = validate_image(raw)[0]
+        if strip_image_metadata(raw) != raw:
+            raise Refusal("invalid_image", "trae metadatos")
+    except Refusal:
+        return None, seen, "El logo del cliente no es válido: no es una imagen limpia (PNG o JPEG sin metadatos). Las descargas dan 409 hasta que lo cambies o lo quites."
+    return Marca("Logo del cliente", "logo-cliente", "/".join(CLIENT_LOGO_PARTS), mime, raw, seen), seen, ""
+
+
+def save_client_logo(workspace: Path, logo: bytes | None, expect: str) -> None:
+    """Replace the workspace's client logo with the clean copy of `logo`, or remove it (None), only if it is still the file the caller saw."""
+    clean = None
+    if logo is not None:
+        validate_image(logo)
+        clean = strip_image_metadata(logo)
+        validate_image(clean)
+    try:
+        dir_fd = web_open(workspace, CLIENT_LOGO_PARTS[:1], os.O_RDONLY | os.O_DIRECTORY | (os.O_CREAT if clean is not None else 0))
+    except FileNotFoundError:
+        raise Refusal("stale", "el logo del cliente ya no existe") from None
+    except OSError as error:
+        raise Refusal("not_regular", f"no se pudo abrir la carpeta del workspace: {error.strerror}") from error
+    try:
+        replace_file(dir_fd, CLIENT_LOGO_PARTS[1], clean, expect, IMAGE_MAX_BYTES, what="el logo del cliente")
+    finally:
+        os.close(dir_fd)
+
+
+CHOICE_PARTS = (".gekko-web", "marca-elegida")
+CHOICE_MAX = 16  # the 16 hex of a MARCA_ID, or nothing (Gekko)
+
+
+def read_brand_choice(workspace: Path) -> tuple[str | None, str, str]:
+    """(the brand chosen for the report of one workspace: an id, "" for Gekko, None when nothing valid is chosen; the sha256 of the file seen or "ninguno"; a notice).
+    Absent is (None, "ninguno", ""). A regular file whose content has no valid form is (None, its sha256, a notice) so the page can still replace it; a link,
+    a FIFO or a file over the cap is (None, "ninguno", a notice): it is fixed by hand and a save is a 409. Nothing is ever created."""
+    try:
+        dir_fd = web_open(workspace, CHOICE_PARTS[:1], os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return None, "ninguno", ""
+    except (OSError, Refusal):
+        return None, "ninguno", "No se pudo leer la marca elegida: la carpeta del workspace no es regular."
+    try:
+        raw, _ = _read_regular(CHOICE_PARTS[1], CHOICE_MAX, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None, "ninguno", ""
+    except Refusal as error:
+        why = "supera el tamaño máximo" if error.kind == "too_large" else "no es un archivo regular sin enlace"
+        return None, "ninguno", f"La marca elegida no es válida: el archivo {why}."
+    except OSError:
+        return None, "ninguno", "La marca elegida no es válida: no se pudo leer."
+    finally:
+        os.close(dir_fd)
+    text = raw.decode("ascii", "replace")
+    if text == "" or MARCA_ID.fullmatch(text):
+        return text, hashlib.sha256(raw).hexdigest(), ""
+    return None, hashlib.sha256(raw).hexdigest(), "La marca elegida no es válida: el archivo no trae un identificador. Las descargas dan 409 hasta que elijas otra o vuelvas a Gekko."
+
+
+def save_brand_choice(workspace: Path, ident: str, expect: str) -> None:
+    """Write the brand chosen for the workspace's report ("" = Gekko) only if the file is still the one the caller saw (`expect`: its sha256 or "ninguno")."""
+    if ident != "" and not MARCA_ID.fullmatch(ident):
+        raise Refusal("invalid_brand", "Marca: identificador: no tiene la forma del módulo")
+    try:
+        dir_fd = web_open(workspace, CHOICE_PARTS[:1], os.O_RDONLY | os.O_DIRECTORY | os.O_CREAT)
+    except OSError as error:
+        raise Refusal("not_regular", f"no se pudo abrir la carpeta del workspace: {error.strerror}") from error
+    try:
+        replace_file(dir_fd, CHOICE_PARTS[1], ident.encode("ascii"), expect, CHOICE_MAX, what="la marca elegida")
+    finally:
+        os.close(dir_fd)
+
+
+def effective_brand(choice: str | None, notice: str, draft: dict | None) -> str | None:
+    """The brand id a report shows: the workspace's choice file when valid, else the `marca` of an older draft, else "" (Gekko);
+    None when the file is there but not valid (the page says so, shows Gekko and the downloads are a 409)."""
+    if notice:
+        return None
+    return choice if choice is not None else (draft or {}).get("marca", "")
 
 
 def _unique_object(pairs):
@@ -1804,35 +2202,13 @@ def validate_template(nombre: str, data: bytes) -> dict:
     def line(value, path):
         if not isinstance(value, str) or not 1 <= len(value) <= 120 or not value.isprintable():
             bad(path, "texto fuera del límite o charset")
-    keys(obj, ("etiqueta", "acento", "borrador", "textos", "secciones", "marca"), "raíz")
+    keys(obj, ("etiqueta", "acento", "borrador", "textos", "secciones"), "raíz")
     for key in ("etiqueta", "acento", "borrador", "textos", "secciones"):
         if key not in obj:
             bad(f"raíz.{key}", "falta la clave")
     label(obj["etiqueta"], "etiqueta", 24)
     if not isinstance(obj["acento"], str) or obj["acento"] not in ACCENTS:
         bad("acento", "color fuera de la paleta")
-    marca = obj.get("marca")
-    if "marca" in obj:
-        keys(marca, ("nombre", "logo", "pie", "color"), "marca")
-        for key in ("nombre", "logo"):
-            if key not in marca:
-                bad(f"marca.{key}", "falta la clave")
-        line(marca["nombre"], "marca.nombre")
-        if not isinstance(marca["logo"], str) or not _SLUG.fullmatch(marca["logo"]):
-            bad("marca.logo", "debe ser un slug válido")
-        if "pie" in marca:
-            keys(marca["pie"], ("es", "en"), "marca.pie", True)
-            for lang in ("es", "en"):
-                line(marca["pie"][lang], f"marca.pie.{lang}")
-        if "color" in marca:
-            color = marca["color"]
-            if not isinstance(color, str) or re.fullmatch(r"#[0-9a-fA-F]{6}", color) is None:
-                bad("marca.color", "debe ser #RRGGBB")
-            ratio = contrast_ratio(color, "#ffffff")
-            shown_ratio = math.floor(ratio * 100) / 100
-            if ratio < 4.5:
-                bad("marca.color", f"contraste insuficiente ({shown_ratio:.2f}:1)".replace(".", ","))
-            marca["color"] = color.lower()
     draft = obj["borrador"]
     if not isinstance(draft, list) or any(not isinstance(k, str) for k in draft) or len(draft) != len(set(draft)) or not set(draft) <= set(DRAFT_KEYS):
         bad("borrador", "campos desconocidos o repetidos")
@@ -1843,8 +2219,6 @@ def validate_template(nombre: str, data: bytes) -> dict:
         for key in _TEMPLATE_FIELDS:
             (label(text[key], f"textos.{lang}.{key}", 80) if key == "subtitulo"
              else line(text[key], f"textos.{lang}.{key}"))
-        if "marca" in obj and "gekko" in text["autor"].casefold():
-            bad(f"textos.{lang}.autor", "no puede contener gekko cuando hay marca propia")
         keys(text["rotulos"], ("cliente", "autor", "periodo", "version"), f"textos.{lang}.rotulos", True)
         for key, value in text["rotulos"].items(): label(value, f"textos.{lang}.rotulos.{key}", 80)
         keys(text["conteo"], ("critical", "high", "medium", "low"), f"textos.{lang}.conteo", True)
@@ -1872,7 +2246,7 @@ def validate_template(nombre: str, data: bytes) -> dict:
             if "tabla" in h and (not isinstance(h["tabla"], list) or any(not isinstance(k, str) for k in h["tabla"]) or not 1 <= len(h["tabla"]) <= 7 or len(set(h["tabla"])) != len(h["tabla"]) or not set(h["tabla"]) <= {"id", "title", "severity", "target", "cvss", "cwe", "cve"}): bad(path + ".hallazgos.tabla")
             if "ficha" in h and (not isinstance(h["ficha"], str) or h["ficha"] not in ("completa", "corta")): bad(path + ".hallazgos.ficha")
             if "campos" in h:
-                allowed = _FINDING_FIELDS if h["ficha"] == "completa" else ("summary", "impact", "remediation", "cvss_vector", "cvss_justification", "cwe", "cve")
+                allowed = (*_FINDING_FIELDS, "capturas") if h["ficha"] == "completa" else ("summary", "impact", "remediation", "cvss_vector", "cvss_justification", "cwe", "cve")
                 if not isinstance(h["campos"], list) or any(not isinstance(k, str) for k in h["campos"]) or len(set(h["campos"])) != len(h["campos"]) or not set(h["campos"]) <= set(allowed): bad(path + ".hallazgos.campos")
     if not has_findings: bad("secciones", "falta una sección de hallazgos")
     return obj
@@ -1909,12 +2283,7 @@ def load_templates(directory: Path = TEMPLATES_DIR) -> tuple[dict[str, Plantilla
         except Refusal as e:
             errors.append(str(e))
             continue
-        try:
-            marca = _load_brand(name, datos["marca"], directory) if "marca" in datos else None
-        except Refusal as e:
-            errors.append(str(e))
-            continue
-        templates[name] = Plantilla(name, hashlib.sha256(raw).hexdigest(), datos, marca)
+        templates[name] = Plantilla(name, hashlib.sha256(raw).hexdigest(), datos)
     for name in BUILTIN:
         if f"{name}.json" not in names:
             errors.append(f"Plantilla {name}.json: archivo: falta la plantilla incorporada {name}.json")
@@ -1944,11 +2313,10 @@ SELFTEST_TEMPLATE = {
         {"titulo": {"es": "Resumen", "en": "Summary"}, "prosa": "resumen"},
     ],
 }
+SELFTEST_BRAND = {"nombre": "Marca de prueba"}
 SELFTEST_MARCA = {
     **SELFTEST_TEMPLATE,
     "textos": {lang: {**SELFTEST_TEMPLATE["textos"][lang], "autor": "Equipo de prueba ficticio"} for lang in ("es", "en")},
-    "marca": {"nombre": "Marca de prueba", "logo": "selftest-logo",
-              "pie": {"es": "Uso ficticio", "en": "Fictional use"}, "color": "#2B5D8C"},
 }
 
 
@@ -1998,8 +2366,8 @@ def selftest_jpeg(width: int, height: int, segmentos=(), componentes: int = 3, c
             + scan + b"\x10\xff\x00\x20" + b"".join(after_sos) + b"\xff\xd9" + cola)
 
 
-def report_model(rows: list[dict], lang: str, tipo: str, draft: dict | None = None, workspace: str = "", plantillas=None) -> dict:
-    """What every format (Markdown, HTML and its print view) shows: cover, notice, numbered sections; values are plain text, escaped by each renderer."""
+def report_model(rows: list[dict], lang: str, tipo: str, draft: dict | None = None, workspace: str = "", plantillas=None, figures=None) -> dict:
+    """What every format (Markdown, HTML and its print view) shows: cover, numbered sections; values are plain text, escaped by each renderer."""
     if lang not in LABELS:
         raise ValueError(f"unsupported language: {lang}")
     templates = _template_map(plantillas)
@@ -2007,14 +2375,16 @@ def report_model(rows: list[dict], lang: str, tipo: str, draft: dict | None = No
         raise ValueError(f"unknown report template {tipo!r}; valid: {', '.join(templates)}")
     labels, d, template = LABELS[lang], DOC[lang], templates[tipo].datos
     text = template["textos"][lang]
+    draft_raw = draft
     draft = {k: v for k, v in (draft or {}).items() if not _blank(v)}
-    one = lambda key: _oneline(draft[key]) if key in draft else text[key]
+    brand = templates[tipo].marca
+    one = lambda key: _oneline(draft[key]) if key in draft else brand.nombre if key == "autor" and brand else text[key]  # spec 027 D4: with a brand, its name signs
     everything = included(rows)
     chosen = [r for r in everything if r.get("status") != "remediated"]  # the counts and the first block are the open ones
     fixed = [r for r in everything if r.get("status") == "remediated"]
     tiles = [(text["conteo"][s], sum(1 for r in chosen if r.get("severity") == s), s) for s in ("critical", "high", "medium", "low")]
     sections = []
-    for spec in template["secciones"]:
+    for spec in section_order(template, draft_raw):
         section = {"title": spec["titulo"][lang]}
         if "prosa" in spec and spec["prosa"] in draft:
             section["prose"] = draft[spec["prosa"]]
@@ -2025,6 +2395,8 @@ def report_model(rows: list[dict], lang: str, tipo: str, draft: dict | None = No
             if "ficha" in finding:
                 section["findings"] = "full" if finding["ficha"] == "completa" else "table"
                 section["fields"] = finding["campos"]
+                if "capturas" in finding["campos"]:
+                    section["figures"] = figures or {}
             elif "tabla" in finding:
                 section["findings"] = "table"
             if "tabla" in finding:
@@ -2035,17 +2407,17 @@ def report_model(rows: list[dict], lang: str, tipo: str, draft: dict | None = No
             sections.append(section)
     eyebrow = text["antetitulo"].upper() + (f" / {_oneline(workspace)}" if workspace else "")
     return {"classification": one("clasificacion"), "eyebrow": eyebrow, "title": one("titulo"), "accent": template["acento"],
-            "subtitle": text["subtitulo"], "notice": d["notice"], "tiles": tiles, "chosen": chosen, "remediated": fixed, "sections": sections,
+            "subtitle": text["subtitulo"], "tiles": tiles, "chosen": chosen, "remediated": fixed, "sections": sections,
             "cover": [(text["rotulos"][key], one(key)) for key in ("cliente", "autor", "periodo", "version")],
-            "brand": templates[tipo].marca}
+            "brand": brand}
 
 
-def render_report(rows: list[dict], lang: str = "en", tipo: str = "tecnico", draft: dict | None = None, workspace: str = "", plantillas=None) -> str:
+def render_report(rows: list[dict], lang: str = "en", tipo: str = "tecnico", draft: dict | None = None, workspace: str = "", plantillas=None, figures=None) -> str:
     """The one Markdown projection of the report (cover as the prototype, numbered sections); never carries the KB."""
-    m = report_model(rows, lang, tipo, draft, workspace, plantillas)
+    m = report_model(rows, lang, tipo, draft, workspace, plantillas, figures)
     labels = LABELS[lang]
     lines = [_code(m["classification"]), "", _code(m["eyebrow"]), "", f"# {_code(m['title'])}", "", m["subtitle"], ""]
-    lines += [f"- **{label}:** {_code(value)}" for label, value in m["cover"]] + ["", f"> {m['notice']}", ""]
+    lines += [f"- **{label}:** {_code(value)}" for label, value in m["cover"]] + [""]
     cell = lambda v: _code(_oneline(v)).replace("|", "\\|")  # GFM reads \| inside a code span as a literal pipe
     for number, section in enumerate(m["sections"], 1):
         lines += [f"## {number:02d} {section['title']}", ""]
@@ -2070,7 +2442,7 @@ def render_report(rows: list[dict], lang: str = "en", tipo: str = "tecnico", dra
                     lines += ["| " + " | ".join(cell(loc(lang, "sev", row.get(key, "?")) if key == "severity" else row.get(key, "(no title)" if key == "title" else "?")) for key in columns) + " |"
                               for row in rows_] + [""]
                 for row in rows_:
-                    _md_finding(lines, row, lang, "###", True, section.get("fields"))
+                    _md_finding(lines, row, lang, "###", True, section.get("fields"), section.get("figures", {}).get(id(row), ()))
             elif mode == "table":
                 columns = section.get("columns")
                 if columns:
@@ -2096,18 +2468,44 @@ def cmd_render(a) -> None:
                 sys.exit(f"plantilla desconocida o inválida {tipo!r}: {detail}; válidas: {', '.join(templates)}")
             draft = validate_draft(tipo, _read_regular(Path(draft_path), DRAFT_MAX_BYTES)[0], templates) if draft_path else None
             folder = Path(a.ledger).resolve().parent  # only a codename folder under engagements/ may reach the client document
+            picked, _, picked_note = read_brand_choice(folder)  # spec 027 D6: the brand is the workspace's, with or without --borrador
+            ident = effective_brand(picked, picked_note, draft)
+            if ident is None:
+                sys.exit(picked_note)
+            if ident:  # the same library as the web module (XDG_CONFIG_HOME / HOME/.config)
+                chosen = load_brands()[0].get(ident)
+                if chosen is None:
+                    sys.exit(f"la marca elegida {ident!r} no existe o no es válida en la biblioteca de marcas; elige otra")
+                templates = {**templates, tipo: templates[tipo]._replace(marca=chosen)}
             workspace = getattr(a, "workspace", None) or (folder.name if folder.parent.name == "engagements" else "")
-            print(render_report(rows, getattr(a, "lang", "en"), tipo, draft, workspace, templates), end="")
+            figures, _ = report_figures(folder, rows, templates[tipo])  # a Refusal is a SystemExit: the message and a non-zero status
+            print(render_report(rows, getattr(a, "lang", "en"), tipo, draft, workspace, templates, figures), end="")
         else:
             print(render_md(rows, getattr(a, "lang", "en"), getattr(a, "all", False)), end="")
     except (ValueError, OSError) as e:
         sys.exit(str(e))
 
 
+from time import monotonic as _monotonic
+
+
+def _refusal(call) -> Refusal:
+    try:
+        call()
+    except Refusal as error:
+        return error
+    raise AssertionError("no Refusal")
+
+
 def cmd_selftest(_a) -> None:
     import tempfile, types, io, contextlib, shutil, subprocess, copy, inspect
     from unittest import mock
     tmp = Path(tempfile.mkdtemp())
+    # spec 027: the brand library comes only from the environment; no case may read or write the user's real one.
+    os.environ["XDG_CONFIG_HOME"], os.environ["HOME"] = str(tmp / "xdg"), str(tmp / "home")
+    (tmp / "xdg").mkdir()
+    (tmp / "home").mkdir()
+    assert brand_root() == tmp / "xdg" and tmp in brand_root().parents, "the brand library must be inside the selftest tmp"
     led = tmp / "findings.jsonl"
     ns = lambda **k: types.SimpleNamespace(**k)
 
@@ -2219,135 +2617,351 @@ def cmd_selftest(_a) -> None:
     image_sources = (inspect.getsource(validate_image), inspect.getsource(strip_image_metadata))
     ok("REQ-RPT-058", not any(token in source for source in image_sources for token in ("decompress(", "decompressobj", "eval(", "exec(", "importlib")),
        "image validation and metadata stripping never decompress or dynamically evaluate image data")
-    ok("REQ-RPT-058", abs(contrast_ratio("#777777", "#ffffff") - 4.478) < 0.001
-       and abs(contrast_ratio("#767676", "#ffffff") - 4.542) < 0.001
-       and abs(contrast_ratio("#c0f425", "#ffffff") - 1.296) < 0.001,
-       "contrast_ratio matches the WCAG reference values")
+    ok("REQ-RPT-058", "contrast_ratio" not in globals(), "spec 027 D7: the colour contrast check is gone with the brand colour")
 
-    # REQ-RPT-058: AC5's optional brand object rejects every malformed shape before file access.
-    brand_base = copy.deepcopy(SELFTEST_TEMPLATE)
-    brand_base["marca"] = {"nombre": "Empresa de prueba", "logo": "selftest-logo"}
+    # REQ-RPT-058 (spec 027): validate_brand rejects every malformed shape of the issuer brand before any file access.
+    brand_base = {"nombre": "Empresa de prueba"}
     def brand_variant(**changes):
-        value = copy.deepcopy(brand_base)
-        value["marca"].update(changes)
-        return value
+        return {**brand_base, **changes}
     def brand_case(label, value, expected):
         try:
-            validate_template("invalida", json.dumps(value, ensure_ascii=False).encode())
+            validate_brand(value)
             passed, detail = expected is None, "aceptada"
         except Refusal as error:
-            passed, detail = expected is not None and "invalida.json" in str(error) and expected in str(error), str(error)
+            passed, detail = expected is not None and str(error).startswith("Marca: " + expected), str(error)
         except Exception as error:
             passed, detail = False, f"{type(error).__name__}: {error}"
         ok("REQ-RPT-058", passed, f"marca {label}: {detail}")
 
-    unknown_brand = brand_variant(inesperada="x")
     cases = [
-        ("clave desconocida", unknown_brand, "marca.inesperada"),
-        ("sin nombre", {**brand_base, "marca": {"logo": "selftest-logo"}}, "marca.nombre"),
-        ("sin logo", {**brand_base, "marca": {"nombre": "Empresa"}}, "marca.logo"),
-        ("marca no objeto", {**brand_base, "marca": []}, "marca"),
-        ("marca null", {**brand_base, "marca": None}, "marca"),
-        ("logo null", brand_variant(logo=None), "marca.logo"), ("logo vacío", brand_variant(logo=""), "marca.logo"),
-        ("logo con salto", brand_variant(logo="x\n"), "marca.logo"),
-        *[(f"slug {slug!r}", brand_variant(logo=slug), "marca.logo") for slug in ("../x", "/etc/x", "x/y", "ñ", "A", "x.png")],
-        ("color tipo", brand_variant(color=123), "marca.color"), ("pie tipo", brand_variant(pie="x"), "marca.pie"),
-        *[(f"color {color!r}", brand_variant(color=color), "marca.color") for color in
-          ("red", "#fff", "#12345g", "#000000;}body{", "#000000\n", "#777777", "#c0f425")],
-        ("nombre vacío", brand_variant(nombre=""), "marca.nombre"),
-        ("nombre largo", brand_variant(nombre="N" * 121), "marca.nombre"),
-        ("nombre salto", brand_variant(nombre="Empresa\nX"), "marca.nombre"),
-        ("nombre U2028", brand_variant(nombre="Empresa\u2028X"), "marca.nombre"),
-        ("nombre control", brand_variant(nombre="Empresa\x01X"), "marca.nombre"),
-        ("pie sin inglés", brand_variant(pie={"es": "Solo español"}), "marca.pie.en"),
-        ("pie largo", brand_variant(pie={"es": "P" * 121, "en": "Footer"}), "marca.pie.es"),
-        ("pie salto", brand_variant(pie={"es": "Pie\nX", "en": "Footer"}), "marca.pie.es"),
-        ("pie U2028", brand_variant(pie={"es": "Pie", "en": "Footer\u2028X"}), "marca.pie.en"),
-        ("pie control", brand_variant(pie={"es": "Pie", "en": "Footer\x01X"}), "marca.pie.en"),
-        ("autor español Gekko", {**brand_base, "textos": {**brand_base["textos"], "es": {**brand_base["textos"]["es"], "autor": "GEKKO propio"}}}, "textos.es.autor"),
-        ("autor inglés Gekko", {**brand_base, "textos": {**brand_base["textos"], "en": {**brand_base["textos"]["en"], "autor": "by gekko"}}}, "textos.en.autor"),
-        ("color #767676", brand_variant(color="#767676"), None),
-        ("color normalizado", brand_variant(color="#2B5D8C"), None),
+        ("clave desconocida", brand_variant(inesperada="x"), "inesperada"),
+        ("sin nombre", {"inesperada": "x"}, "inesperada"), ("sin nombre ni extra", {}, "nombre"),
+        ("marca no objeto", [], "marca"), ("marca null", None, "marca"),
+        # spec 027 D7: `pie` and `color` are no brand keys any more, whatever their value (an old library file is cleaned by _brand_fields, below)
+        *[(f"{key} {value!r}", brand_variant(**{key: value}), key) for key, value in
+          (("color", 123), ("pie", "x"), ("color", "red"), ("color", "#000000;}body{"), ("color", "#777777"), ("color", "#ffffff"),
+           ("pie", {"es": "Pie", "en": "Footer"}), ("pie", {"es": "Pie\nX", "en": "Footer"}), ("pie", None), ("color", None))],
+        ("nombre vacío", brand_variant(nombre=""), "nombre"),
+        ("nombre largo", brand_variant(nombre="N" * 121), "nombre"),
+        ("nombre salto", brand_variant(nombre="Empresa\nX"), "nombre"),
+        ("nombre U2028", brand_variant(nombre="Empresa\u2028X"), "nombre"),
+        ("nombre control", brand_variant(nombre="Empresa\x01X"), "nombre"),
+        ("nombre de 120 caracteres", brand_variant(nombre="N" * 120), None),
+        ("nombre con logo", brand_variant(logo="x"), None),
     ]
     for label, value, expected in cases:
         brand_case(label, value, expected)
-    normalized_brand = validate_template("prueba", json.dumps(brand_variant(color="#2B5D8C")).encode())
-    ok("REQ-RPT-058", normalized_brand["marca"]["color"] == "#2b5d8c",
-       "brand color is normalized to lowercase after contrast validation")
 
-    def brand_tree(root):
+    # REQ-RPT-055 (spec 027): `marca` is no longer a template key, and a planted marcas/ folder changes nothing.
+    marca_old = copy.deepcopy(SELFTEST_TEMPLATE)
+    marca_old["marca"] = {"nombre": "Marca de prueba", "logo": "selftest-logo"}
+    try:
+        validate_template("prueba", json.dumps(marca_old).encode())
+        marca_msg = ""
+    except Refusal as error:
+        marca_msg = str(error)
+    ok("REQ-RPT-055", "prueba.json" in marca_msg and "raíz.marca" in marca_msg and "clave desconocida" in marca_msg,
+       f"a template carrying `marca` is rejected as an unknown key naming file and raíz.marca: {marca_msg or 'aceptada'}")
+    gekko_author = copy.deepcopy(SELFTEST_TEMPLATE)
+    gekko_author["textos"]["es"]["autor"] = "GEKKO propio"
+    ok("REQ-RPT-055", validate_template("prueba", json.dumps(gekko_author).encode())["textos"]["es"]["autor"] == "GEKKO propio",
+       "the author rule about gekko is gone with the template brand")
+    with tempfile.TemporaryDirectory(dir=tmp) as temp:
+        root = Path(temp) / "plantillas"
         root.mkdir()
         for builtin in BUILTIN:
             shutil.copyfile(TEMPLATES_DIR / f"{builtin}.json", root / f"{builtin}.json")
         (root / "marcas").mkdir()
-        (root / "marca-prueba.json").write_text(json.dumps(SELFTEST_MARCA, ensure_ascii=False), encoding="utf-8")
-        return root / "marcas"
+        (root / "marcas" / "selftest-logo.png").write_bytes(selftest_png(1, 1))
+        (root / "marca-prueba.json").write_text(json.dumps(marca_old), encoding="utf-8")
+        planted, planted_errors = load_templates(root)
+        plain_templates, plain_errors = load_templates()
+        ok("REQ-RPT-055", set(planted) == set(BUILTIN) and any("marca-prueba.json" in e and "raíz.marca" in e for e in planted_errors)
+           and all(planted[name] == plain_templates[name] for name in BUILTIN) and not plain_errors
+           and all(t.marca is None for t in planted.values())
+           and all(render_report([], lang, name, None, plantillas=planted) == render_report([], lang, name, None, plantillas=plain_templates)
+                   for name in BUILTIN for lang in ("es", "en")),
+           "a planted marcas/ folder and marca-prueba.json change no template and no rendered output")
+    ok("REQ-RPT-055", {name: hashlib.sha256((TEMPLATES_DIR / f"{name}.json").read_bytes()).hexdigest() for name in BUILTIN} == {
+        "tecnico": "7ae627abbc15e8c2f75ad08b53e67490d7617a24c0c034583df14cca53c0e766",
+        "ejecutivo": "28a32b6bd51219f673498f3439e258c707176ff3b08055bef75bcca6663a12b6"},
+       "tecnico.json and ejecutivo.json keep their pinned sha256 (no marca data to migrate)")
 
-    def brand_load_case(label, setup, expected="marca.logo"):
-        with tempfile.TemporaryDirectory(dir=tmp) as temp:
-            root = Path(temp) / "plantillas"
-            marks = brand_tree(root)
-            setup(Path(temp), root, marks)
-            loaded, errors = load_templates(root)
-            message = next((e for e in errors if "marca-prueba.json" in e), "")
-            ok("REQ-RPT-058", set(loaded) == set(BUILTIN) and all(t.marca is None for t in loaded.values())
-               and message and expected in message and "marca-prueba.json" in message,
-               f"logo {label} rechaza sólo marca-prueba.json con marca.logo: {message or errors}")
+    # A hand-built Marca on a template still reaches the renderers and leaves the Markdown unchanged.
+    raw_logo = selftest_png(1, 1, chunks=((b"tEXt", b"LOGO-LOAD-CANARY"),))
+    clean_logo = strip_image_metadata(raw_logo)
+    marked = Marca("Marca de prueba", "selftest-logo", "marcas/selftest-logo.png", "image/png", clean_logo,
+                   hashlib.sha256(raw_logo).hexdigest())
+    marked_templates = {**plain_templates, "tecnico": plain_templates["tecnico"]._replace(marca=marked)}
+    # D4 (spec 027): with a brand its name is the default author; an `autor` of the draft wins; nothing else changes and Gekko does not sign.
+    def as_author(draft, name):
+        return {**(draft or {}), "autor": name} if not (draft or {}).get("autor", "").strip() else draft
+    rendered_equal = all(
+        render_report([], lang, "tecnico", draft, plantillas=marked_templates)
+        == render_report([], lang, "tecnico", as_author(draft, marked.nombre), plantillas=plain_templates)
+        and "gekko" not in render_report([], lang, "tecnico", draft, plantillas=marked_templates).casefold()
+        for lang in ("es", "en") for draft in (None, {"titulo": "Prueba"}, {"autor": "Autor del borrador"}, {"autor": "   "})
+    )
+    ok("REQ-RPT-058", marked_templates["ejecutivo"].marca is None and marked.limpio == strip_image_metadata(raw_logo)
+       and b"LOGO-LOAD-CANARY" not in marked.limpio and Plantilla("prueba", "0" * 64, SELFTEST_TEMPLATE).marca is None
+       and report_model([], "es", "tecnico", plantillas=marked_templates)["brand"] == marked
+       and ("Autor del borrador", True) == ("Autor del borrador", "Autor del borrador" in render_report([], "es", "tecnico", {"autor": "Autor del borrador"}, plantillas=marked_templates))
+       and "Marca de prueba" in render_report([], "es", "tecnico", plantillas=marked_templates) and rendered_equal,
+       "a Marca placed on a template photo is the one report_model hands to the renderers: its name is the default author, a draft author wins, nothing else changes and Gekko does not sign")
 
-    logo_cases = [
-        ("ausente", lambda temp, root, marks: None),
-        ("ambiguo PNG/JPEG", lambda temp, root, marks: (marks / "selftest-logo.png").write_bytes(selftest_png(1, 1))
-         and (marks / "selftest-logo.jpg").write_bytes(selftest_jpeg(1, 1))),
-        ("enlace fuera de raíz", lambda temp, root, marks: (temp / "afuera.png").write_bytes(selftest_png(1, 1))
-         and (marks / "selftest-logo.png").symlink_to(temp / "afuera.png")),
-        ("FIFO", lambda temp, root, marks: os.mkfifo(marks / "selftest-logo.png")),
-        ("directorio", lambda temp, root, marks: (marks / "selftest-logo.png").mkdir()),
-        ("sobre tope", lambda temp, root, marks: (marks / "selftest-logo.png").write_bytes(b"x" * (IMAGE_MAX_BYTES + 1))),
-        ("extensión no coincide", lambda temp, root, marks: (marks / "selftest-logo.png").write_bytes(selftest_jpeg(1, 1))),
-        ("imagen cortada", lambda temp, root, marks: (marks / "selftest-logo.png").write_bytes(selftest_png(1, 1)[:-5])),
+    # ---- REQ-RPT-072 (spec 027): the issuer brand library, outside the repo, one file per brand
+    def tree(path):
+        return sorted((str(q.relative_to(path)), q.read_bytes() if q.is_file() and not q.is_symlink() else None) for q in path.rglob("*"))
+    lib_png = selftest_png(1, 1, chunks=((b"tEXt", b"LIB-PNG-CANARY"),))
+    lib_jpeg = selftest_jpeg(1, 1, segmentos=((0xfe, b"LIB-COM-CANARY"),))
+    brand_fields = {"nombre": "Empresa Ficticia"}
+    # brand_root: absolute XDG, relative XDG ignored, HOME/.config, resolved through a link
+    real_cfg = tmp / "real-cfg"
+    real_cfg.mkdir()
+    (tmp / "link-cfg").symlink_to(real_cfg, target_is_directory=True)
+    with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(tmp / "link-cfg"), "HOME": str(tmp / "home")}):
+        by_link = brand_root()
+    with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": "relativa/x", "HOME": str(tmp / "home")}):
+        by_relative = brand_root()
+    with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": "", "HOME": str(tmp / "home")}):
+        by_home = brand_root()
+    ok("REQ-RPT-072", by_link == real_cfg and by_relative == by_home == tmp / "home" / ".config",
+       "brand_root reads the environment on every call: an absolute XDG_CONFIG_HOME (through its link), else HOME/.config; a relative one is ignored")
+    # a missing root: reading never creates it, saving creates one level 0700, a missing parent is a refusal
+    fresh = tmp / "fresh"
+    fresh.mkdir()
+    cfg = fresh / ".config"
+    empty_lib = load_brands(cfg)
+    missing_parent = _refusal(lambda: save_brand(tmp / "sin-padre" / ".config", None, brand_fields, lib_png, "ninguno"))
+    ok("REQ-RPT-072", empty_lib == ({}, []) and not cfg.exists() and missing_parent.kind == "not_regular"
+       and "no existe la carpeta de configuración" in str(missing_parent) and not (tmp / "sin-padre").exists(),
+       "load_brands on a missing folder is an empty library and creates nothing; a missing config parent is a refusal that creates nothing")
+    first_id = save_brand(cfg, None, brand_fields, lib_png, "ninguno")
+    modes = {str(q.relative_to(fresh)): stat.S_IMODE(q.stat().st_mode) for q in fresh.rglob("*")}
+    ok("REQ-RPT-072", MARCA_ID.fullmatch(first_id) and modes == {".config": 0o700, ".config/gekko": 0o700, ".config/gekko/marcas": 0o700,
+                                                                 f".config/gekko/marcas/{first_id}.json": 0o600},
+       f"saving into a fresh install creates ~/.config one level 0700, gekko/ and marcas/ 0700 and the brand file 0600 ({modes})")
+    brands, notices = load_brands(cfg)
+    stored = (cfg / "gekko" / "marcas" / f"{first_id}.json").read_bytes()
+    saved = json.loads(stored)
+    mark = brands.get(first_id)
+    ok("REQ-RPT-072", not notices and mark is not None and list(saved) == ["nombre", "logo"]
+       and mark.limpio == strip_image_metadata(lib_png) and b"LIB-PNG-CANARY" not in stored and b"LIB-PNG-CANARY" not in mark.limpio
+       and strip_image_metadata(mark.limpio) == mark.limpio and base64.b64decode(saved["logo"]) == mark.limpio
+       and mark.nombre == "Empresa Ficticia" and not hasattr(mark, "pie") and not hasattr(mark, "color") and mark.mime == "image/png"
+       and mark.logo == first_id and mark.archivo == f"marcas/{first_id}.json" and mark.sha256 == hashlib.sha256(stored).hexdigest(),
+       "a created brand keeps normalized fields and only the clean logo (no canary, strip is idempotent); its sha256 is that of the whole file")
+    # a JPEG brand; no edit (spec 027 D10: renaming is upload again and delete the old one); a deleted-and-gone id is stale; creating without a logo is invalid
+    jpeg_id = save_brand(cfg, None, {"nombre": "Con JPEG"}, lib_jpeg, "ninguno")
+    jpeg_mark = load_brands(cfg)[0][jpeg_id]
+    before_edit = tree(cfg)
+    try:
+        save_brand(cfg, first_id, {**brand_fields, "nombre": "Otra Empresa"}, None, mark.sha256)
+        edit_refused = False
+    except ValueError:
+        edit_refused = True
+    gone_delete = _refusal(lambda: save_brand(cfg, "1" * 16, None, None, "a" * 64))
+    no_logo = _refusal(lambda: save_brand(cfg, None, brand_fields, None, "ninguno"))
+    ok("REQ-RPT-072", edit_refused and tree(cfg) == before_edit and jpeg_mark.mime == "image/jpeg" and b"LIB-COM-CANARY" not in jpeg_mark.limpio
+       and gone_delete.kind == "stale" and no_logo.kind == "invalid_brand",
+       "save_brand has no edit (an id with fields is a ValueError that writes nothing); a JPEG brand is stored clean; deleting an id already gone is stale; creating without a logo is invalid")
+    before_bad = tree(cfg)
+    bad_saves = [
+        ("nombre vacío", {**brand_fields, "nombre": ""}, lib_png), ("nombre 121", {**brand_fields, "nombre": "N" * 121}, lib_png),
+        ("pie válido de la 021", {**brand_fields, "pie": {"es": "x", "en": "y"}}, lib_png), ("color válido de la 021", {**brand_fields, "color": "#2b5d8c"}, lib_png),
+        ("color #777777", {**brand_fields, "color": "#777777"}, lib_png), ("clave extra", {**brand_fields, "x": 1}, lib_png),
+        ("logo SVG", brand_fields, b"<svg onload=alert(1)>"), ("logo GIF", brand_fields, b"GIF89a" + b"\0" * 20),
+        ("logo lado 2049", brand_fields, selftest_png(2049, 1)), ("logo sobre tope", brand_fields, selftest_png(1, 1, cola=b"x" * IMAGE_MAX_BYTES)),
+        ("logo vacío", brand_fields, b""),
     ]
-    for label, setup in logo_cases:
-        brand_load_case(label, setup)
-    def symlink_brand_dir(temp, root, marks):
-        marks.rmdir()
-        outside = temp / "directorio-externo"
-        outside.mkdir()
-        (root / "marcas").symlink_to(outside, target_is_directory=True)
-    brand_load_case("carpeta marcas enlazada", symlink_brand_dir)
+    bad_kinds = [(label, _refusal(lambda c=c, l=l: save_brand(cfg, None, c, l, "ninguno")).kind) for label, c, l in bad_saves]
+    ok("REQ-RPT-072", all(kind == "invalid_brand" or kind == "invalid_image" for _, kind in bad_kinds) and tree(cfg) == before_bad,
+       f"every invalid field or logo is refused before anything is written, the library byte for byte equal ({bad_kinds})")
+    stale_delete = _refusal(lambda: save_brand(cfg, jpeg_id, None, None, "b" * 64))
+    still_there = (cfg / "gekko" / "marcas" / f"{jpeg_id}.json").exists()
+    save_brand(cfg, jpeg_id, None, None, jpeg_mark.sha256)
+    ok("REQ-RPT-072", stale_delete.kind == "stale" and still_there and not (cfg / "gekko" / "marcas" / f"{jpeg_id}.json").exists()
+       and jpeg_id not in load_brands(cfg)[0] and first_id in load_brands(cfg)[0],
+       "delete needs the seen fingerprint (an old one is stale and deletes nothing) and removes exactly that file")
+    # the largest legal brand: a logo at the limit and a 120-character astral name
+    big_logo = selftest_png(1, 1, chunks=((b"IDAT", b"\x00" * (IMAGE_MAX_BYTES - len(selftest_png(1, 1)) - 12)),))
+    astral = "\U0001d538" * 120
+    big_fields = {"nombre": astral}
+    big_id = save_brand(cfg, None, big_fields, big_logo, "ninguno")
+    big_bytes = (cfg / "gekko" / "marcas" / f"{big_id}.json").read_bytes()
+    big_back = load_brands(cfg)[0].get(big_id)
+    ok("REQ-RPT-072", len(big_logo) == IMAGE_MAX_BYTES and len(big_bytes) <= BRAND_FILE_MAX and BRAND_FILE_MAX == 353624
+       and big_back is not None and big_back.nombre == astral and big_back.limpio == big_logo,
+       f"a brand with a logo at the limit and 120-character astral name is saved and read back valid ({len(big_bytes)} of {BRAND_FILE_MAX} bytes)")
+    save_brand(cfg, big_id, None, None, big_back.sha256)
+    # load_brands: every broken file is a notice naming its id and never hides the others; foreign names are ignored silently
+    hand = tmp / "hand"
+    hand_dir = hand / "gekko" / "marcas"
+    hand_dir.mkdir(parents=True)
+    hand.chmod(0o700)
+    good_logo = base64.b64encode(strip_image_metadata(lib_png)).decode()
+    def put(ident, text):
+        (hand_dir / f"{ident}.json").write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+    ids = {n: f"{i:016x}" for i, n in enumerate(("bueno", "cortado", "base64", "metadatos", "claveextra", "repetida", "enlace", "fifo", "carpeta", "grande", "sinlogo", "nan", "imgcortada", "viejo", "sinnombre"), start=1)}
+    put(ids["bueno"], json.dumps({"nombre": "Buena", "logo": good_logo}))
+    put(ids["cortado"], json.dumps({"nombre": "Cortada", "logo": good_logo})[:30])
+    put(ids["base64"], json.dumps({"nombre": "B64", "logo": "###no-base64###"}))
+    put(ids["metadatos"], json.dumps({"nombre": "Meta", "logo": base64.b64encode(lib_png).decode()}))
+    put(ids["claveextra"], json.dumps({"nombre": "Extra", "logo": good_logo, "x": 1}))
+    put(ids["repetida"], '{"nombre": "A", "nombre": "B", "logo": "%s"}' % good_logo)
+    (tmp / "afuera.json").write_text(json.dumps({"nombre": "Afuera", "logo": good_logo}))
+    (hand_dir / f"{ids['enlace']}.json").symlink_to(tmp / "afuera.json")
+    os.mkfifo(hand_dir / f"{ids['fifo']}.json")
+    (hand_dir / f"{ids['carpeta']}.json").mkdir()
+    put(ids["grande"], b"{" + b" " * BRAND_FILE_MAX + b"}")
+    put(ids["sinlogo"], json.dumps({"nombre": "Sin logo"}))
+    put(ids["nan"], '{"nombre": "N", "logo": "%s", "color": NaN}' % good_logo)
+    put(ids["imgcortada"], json.dumps({"nombre": "Cortada", "logo": base64.b64encode(strip_image_metadata(lib_png)[:-5]).decode()}))
+    # spec 027 D7: an older file with `pie`/`color` (hostile or not) is a valid brand; both keys are ignored
+    put(ids["viejo"], json.dumps({"nombre": "Pálida", "logo": good_logo, "color": "#000000;}body{", "pie": {"es": "</tfoot><b>x", "en": "\u2028"}}))
+    put(ids["sinnombre"], json.dumps({"nombre": "", "logo": good_logo}))
+    (hand_dir / ".0000000000000099.json.abcd.tmp").write_text("temporal")
+    (hand_dir / "ajeno.json").write_text("{}")
+    (hand_dir / "LOGO.PNG").write_text("x")
+    started = _monotonic()
+    hand_brands, hand_notices = load_brands(hand)
+    broken_ids = [i for n, i in ids.items() if n not in ("bueno", "viejo")]
+    reason = lambda name: next(n for n in hand_notices if ids[name] in n)
+    ok("REQ-RPT-072", "su logo no es válido" in reason("imgcortada")
+       and not any("su logo no es válido" in reason(n) for n in ("claveextra", "sinnombre")),
+       "a truncated image is blamed on the logo and a bad name or extra key names its own field")
+    old_mark = hand_brands.get(ids["viejo"])
+    ok("REQ-RPT-072", list(hand_brands) == [ids["bueno"], ids["viejo"]] and old_mark is not None and old_mark.nombre == "Pálida"
+       and "</tfoot>" not in repr(old_mark) and "body{" not in repr(old_mark) and len(hand_notices) == len(broken_ids)
+       and all(any(i in n for n in hand_notices) for i in broken_ids) and _monotonic() - started < 2
+       and not any(token in " ".join(hand_notices) for token in ("tmp", "ajeno", "LOGO", "afuera", "0000000000000099")),
+       f"a truncated, undecodable, metadata-carrying, extra-key, duplicate-key, link, FIFO, directory, oversize, logo-less or NaN file is a notice naming its id only; the good one and an older one with hostile pie/color load (those keys ignored); foreign names are ignored ({hand_notices})")
+    # sixteen at most, counted under the lock; a hand-planted seventeenth is read as a notice
+    many = tmp / "many"
+    for index in range(MARCAS_MAX):
+        save_brand(many if many.exists() else (many.mkdir() or many), None, {"nombre": f"M{index}"}, lib_png, "ninguno")
+    before_many = tree(many)
+    seventeenth = _refusal(lambda: save_brand(many, None, {"nombre": "M17"}, lib_png, "ninguno"))
+    ok("REQ-RPT-072", seventeenth.kind == "invalid_brand" and tree(many) == before_many and len(load_brands(many)[0]) == MARCAS_MAX,
+       "the seventeenth brand is refused under the lock and nothing is written")
+    (many / "gekko" / "marcas" / ("f" * 16 + ".json")).write_bytes(stored)
+    capped, cap_notices = load_brands(many)
+    ok("REQ-RPT-072", len(capped) == MARCAS_MAX and len(cap_notices) == 1 and "17" in cap_notices[0],
+       "17 valid files give 16 read and one notice")
+    # links, FIFOs and directories are never followed or replaced; a failed replace leaves the old bytes and no temp
+    guard = tmp / "guard"
+    save_brand(guard, None, brand_fields, lib_png, "ninguno")
+    marks_dir = guard / "gekko" / "marcas"
+    guard_id = next(iter(load_brands(guard)[0]))
+    guard_hash = load_brands(guard)[0][guard_id].sha256
+    before_guard = tree(guard)
+    real_replace = os.replace
+    def failing_replace(*args, **kwargs):
+        raise OSError(5, "boom")
+    os.replace = failing_replace
+    try:
+        failed = _refusal(lambda: save_brand(guard, None, {**brand_fields, "nombre": "Nuevo"}, lib_png, "ninguno"))
+    finally:
+        os.replace = real_replace
+    ok("REQ-RPT-072", failed.kind == "not_regular" and tree(guard) == before_guard,
+       "a replace that fails midway leaves the previous brand byte for byte and no temp file")
+    planted = {}
+    for plant in ("enlace", "fifo", "carpeta"):
+        victim = tmp / f"victima-{plant}"
+        victim.write_text("INTACTO")
+        target = marks_dir / ("2" * 16 + ".json")
+        if plant == "enlace":
+            target.symlink_to(victim)
+        elif plant == "fifo":
+            os.mkfifo(target)
+        else:
+            target.mkdir()
+        planted[plant] = (_refusal(lambda: save_brand(guard, "2" * 16, None, None, "a" * 64)).kind, victim.read_text())
+        target.unlink() if target.is_symlink() or plant == "fifo" else target.rmdir()
+    link_root = tmp / "link-lib"
+    link_root.mkdir()
+    (link_root / "gekko").symlink_to(tmp / "victima-enlace", target_is_directory=True)
+    through_link = _refusal(lambda: save_brand(link_root, None, brand_fields, lib_png, "ninguno"))
+    link_load = load_brands(link_root)
+    ok("REQ-RPT-072", all(value == ("not_regular", "INTACTO") for value in planted.values())
+       and through_link.kind == "not_regular" and link_load[0] == {} and link_load[1],
+       "a link, FIFO or directory planted as <id>.json is refused without touching its target; a linked gekko/ is never followed")
+    # ---- spec 027 D6 (T13): the brand chosen for a report is one file of the workspace, `.gekko-web/marca-elegida` (16 hex, or empty = Gekko)
+    choice_ws = tmp / "choice-ws"
+    choice_ws.mkdir()
+    choice_file = choice_ws / ".gekko-web" / "marca-elegida"
+    choice_id = "a1b2c3d4e5f60718"
+    absent_choice = read_brand_choice(choice_ws)
+    ok("REQ-RPT-058", absent_choice == (None, "ninguno", "") and not (choice_ws / ".gekko-web").exists(),
+       "read_brand_choice on a workspace with no choice is (None, ninguno, no notice) and creates nothing")
+    save_brand_choice(choice_ws, choice_id, "ninguno")
+    sha_of = lambda data: hashlib.sha256(data).hexdigest()
+    ok("REQ-RPT-058", choice_file.read_bytes() == choice_id.encode() and stat.S_IMODE(choice_file.stat().st_mode) == 0o600
+       and read_brand_choice(choice_ws) == (choice_id, sha_of(choice_id.encode()), "") and sorted(os.listdir(choice_file.parent)) == ["marca-elegida"],
+       "a saved choice is the 16 hex only (0600, no newline), reads back with the sha256 of the file, and leaves no temp file")
+    stale_choice = _refusal(lambda: save_brand_choice(choice_ws, "", "0" * 64))
+    bad_choice = _refusal(lambda: save_brand_choice(choice_ws, "xyz", sha_of(choice_id.encode())))
+    save_brand_choice(choice_ws, "", sha_of(choice_id.encode()))
+    ok("REQ-RPT-058", stale_choice.kind == "stale" and bad_choice.kind == "invalid_brand" and choice_file.read_bytes() == b""
+       and read_brand_choice(choice_ws) == ("", sha_of(b""), ""),
+       "an old fingerprint is stale and a malformed id invalid (nothing written); an empty file is Gekko, chosen on purpose")
+    shaped = {}
+    for label, data in (("mayúsculas", choice_id.upper().encode()), ("no hex", b"zzzzzzzzzzzzzzzz"), ("15", choice_id[:-1].encode())):
+        choice_file.write_bytes(data)
+        shaped[label] = read_brand_choice(choice_ws)
+    choice_file.write_bytes(choice_id.encode() + b"\n")  # 17 bytes: over the cap of the reader
+    over = read_brand_choice(choice_ws)  # a trailing newline makes it 17 bytes: the same over-the-cap notice
+    ok("REQ-RPT-058", all(v[0] is None and v[1] == sha_of(d) and "no es válida" in v[2] for (k, v), d in zip(shaped.items(), (choice_id.upper().encode(), b"zzzzzzzzzzzzzzzz", choice_id[:-1].encode())))
+       and over[0] is None and over[1] == "ninguno" and "tamaño máximo" in over[2],
+       "a choice file without the shape (upper case, not hex, 15 characters) is a notice with its own hash (the page can replace it); 17 bytes (a trailing newline) is a notice with ninguno")
+    planted_choice = {}
+    victim_choice = tmp / "victima-eleccion"
+    victim_choice.write_text("INTACTO")
+    for plant in ("enlace", "fifo", "carpeta"):
+        choice_file.unlink() if choice_file.exists() or choice_file.is_symlink() else None
+        if plant == "enlace":
+            choice_file.symlink_to(victim_choice)
+        elif plant == "fifo":
+            os.mkfifo(choice_file)
+        else:
+            choice_file.mkdir()
+        planted_choice[plant] = (read_brand_choice(choice_ws), _refusal(lambda: save_brand_choice(choice_ws, choice_id, "ninguno")).kind, victim_choice.read_text())
+        choice_file.unlink() if plant != "carpeta" else choice_file.rmdir()
+    ok("REQ-RPT-058", all(v[0][0] is None and v[0][1] == "ninguno" and v[0][2] and v[1] in ("not_regular", "stale") and v[2] == "INTACTO" for v in planted_choice.values()),
+       "a link, FIFO or directory planted as marca-elegida is a notice with ninguno and a refusal to save; its target is never read or written")
+    ok("REQ-RPT-058", effective_brand(None, "", None) == "" and effective_brand(None, "", {"marca": choice_id}) == choice_id
+       and effective_brand("", "", {"marca": choice_id}) == "" and effective_brand(choice_id, "", {"marca": "b" * 16}) == choice_id
+       and effective_brand(None, "no válida", {"marca": choice_id}) is None,
+       "the effective choice is the workspace file, then the `marca` of an older draft, then Gekko; a file that is there but invalid is None")
+    # a current file over the reader's cap is too_large (409), never the hash of a prefix; replace_file with data None deletes under the same check
+    oversize = tmp / "oversize"
+    oversize.mkdir()
+    (oversize / "algo.txt").write_bytes(b"x" * 11)
+    dfd = os.open(oversize, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        too_big = _refusal(lambda: replace_file(dfd, "algo.txt", b"nuevo", hashlib.sha256(b"x" * 10).hexdigest(), 10))
+        replace_file(dfd, "algo.txt", None, hashlib.sha256(b"x" * 11).hexdigest(), 11)
+        deleted_ok = not (oversize / "algo.txt").exists()
+        replace_file(dfd, "nuevo.txt", b"hola", "ninguno", 10, check=lambda fd: None)
+        checked = _refusal(lambda: replace_file(dfd, "otro.txt", b"x", "ninguno", 10, check=lambda fd: (_ for _ in ()).throw(Refusal("invalid", "no"))))
+    finally:
+        os.close(dfd)
+    ok("REQ-RPT-072", too_big.kind == "too_large" and deleted_ok and (oversize / "nuevo.txt").read_bytes() == b"hola"
+       and stat.S_IMODE((oversize / "nuevo.txt").stat().st_mode) == 0o600 and checked.kind == "invalid" and not (oversize / "otro.txt").exists()
+       and sorted(q.name for q in oversize.iterdir()) == ["nuevo.txt"],
+       "replace_file: a current file over its reader's cap is too_large, None deletes under the same check, check() runs under the lock and a refusal writes nothing")
+    # the real library is never touched by the selftest
+    ok("REQ-RPT-072", tmp in brand_root().parents and Path(os.environ["HOME"]) == tmp / "home" and brand_root() == tmp / "xdg",
+       "the selftest runs with XDG_CONFIG_HOME and HOME inside its tmp")
 
-    with tempfile.TemporaryDirectory(dir=tmp) as temp:
-        root = Path(temp) / "plantillas"
-        marks = brand_tree(root)
-        raw_logo = selftest_png(1, 1, chunks=((b"tEXt", b"LOGO-LOAD-CANARY"),))
-        (marks / "selftest-logo.png").write_bytes(raw_logo)
-        original_read_regular = _read_regular
-        logo_reads = []
-        def count_logo_read(path, max_bytes, dir_fd=None):
-            if dir_fd is not None:
-                logo_reads.append(path)
-            return original_read_regular(path, max_bytes, dir_fd)
-        with mock.patch(__name__ + "._read_regular", side_effect=count_logo_read):
-            marked_templates, marked_errors = load_templates(root)
-        marked = marked_templates["marca-prueba"].marca
-        plain_data = copy.deepcopy(SELFTEST_MARCA)
-        plain_data.pop("marca")
-        plain_templates = {**marked_templates,
-                           "marca-prueba": Plantilla("marca-prueba", marked_templates["marca-prueba"].sha256, plain_data)}
-        rendered_equal = all(
-            render_report([], lang, "marca-prueba", draft, plantillas=marked_templates)
-            == render_report([], lang, "marca-prueba", draft, plantillas=plain_templates)
-            and "gekko" not in render_report([], lang, "marca-prueba", draft, plantillas=marked_templates).casefold()
-            for lang in ("es", "en") for draft in (None, {"titulo": "Prueba"})
-        )
-        ok("REQ-RPT-058", not marked_errors and set(marked_templates) == {*BUILTIN, "marca-prueba"}
-           and all(marked_templates[name].marca is None for name in BUILTIN)
-           and marked is not None and marked.archivo == "marcas/selftest-logo.png"
-           and marked.mime == "image/png" and marked.limpio == strip_image_metadata(raw_logo)
-           and marked.sha256 == hashlib.sha256(raw_logo).hexdigest() and logo_reads == ["selftest-logo.png"]
-           and Plantilla("prueba", "0" * 64, SELFTEST_TEMPLATE).marca is None
-           and report_model([], "es", "marca-prueba", plantillas=marked_templates)["brand"] == marked
-           and rendered_equal,
-           "a marked template loads one safe logo read, keeps built-ins unmarked, and leaves Markdown unchanged")
+    # ---- REQ-RPT-048 (spec 027): the draft's `marca` key is the id of a brand, nothing else
+    draft_ok = [validate_draft(t, json.dumps({"marca": "0123456789abcdef"}).encode()) == {"marca": "0123456789abcdef"} for t in BUILTIN]
+    draft_bad = {}
+    for label, value in (("mayúsculas", "0123456789ABCDEF"), ("15", "0123456789abcde"), ("17", "0123456789abcdef0"), ("ruta", "../x"), ("vacío", ""),
+                         ("número", 7), ("lista", ["0123456789abcdef"]), ("nulo", None), ("salto", "0123456789abcde\n")):
+        draft_bad[label] = _refusal(lambda v=value: validate_draft("tecnico", json.dumps({"marca": v}).encode())).kind
+    ok("REQ-RPT-048", all(draft_ok) and set(draft_bad.values()) == {"invalid_draft"} and len(draft_bad) == 9,
+       f"the draft key `marca` accepts exactly a 16-hex brand id on any template and refuses every other value ({draft_bad})")
 
     # REQ-RPT-055: rejection matrix and safe directory loading, independent of rendering.
     builtin_templates, builtin_errors = load_templates()
@@ -2411,9 +3025,10 @@ def cmd_selftest(_a) -> None:
         with mock.patch(__name__ + ".included", side_effect=counted_included):
             report_model(fixture, "en", "todo", plantillas=test_templates)
         ok("REQ-RPT-056", calls == [fixture], "report_model calls included(rows) exactly once")
-        notices_ok = all(DOC[lang]["notice"] in render_report(fixture, lang, name, plantillas=test_templates)
+        review_notices = ("Documento sujeto a revisión", "Document subject to review")
+        notices_ok = all("notice" not in DOC[lang] and not any(n in render_report(fixture, lang, name, plantillas=test_templates) for n in review_notices)
                          for lang in LABELS for name in test_templates)
-        ok("REQ-RPT-056", notices_ok, "fixed D1 notice appears in every language and valid template")
+        ok("REQ-RPT-056", notices_ok, "no language and no valid template produces the fixed review notice (spec 027 D8)")
         model = report_model(fixture, "en", "prueba", plantillas=test_templates)
         ok("REQ-RPT-057", model["accent"] == "azul" and "**Critical:** 1" in en and "**Críticas:** 1" in es,
            "selected palette name and template count labels are visible in the projection")
@@ -2580,6 +3195,27 @@ def cmd_selftest(_a) -> None:
     invalid_draft_cli = subprocess.run([sys.executable, str(cli_script), "render", "--ledger", str(cli_ledger), "--tipo", "prueba", "--borrador", str(draft_path)], capture_output=True, text=True)
     ok("REQ-RPT-049", draft_cli.returncode == 0 and "CLI draft" in draft_cli.stdout and invalid_draft_cli.returncode != 0 and not invalid_draft_cli.stdout,
        "CLI validates drafts against the selected template's allowed fields")
+    # spec 027 D6: render --tipo takes the brand the workspace chose (file next to the ledger), with or without --borrador; the draft `marca` of before is the fallback
+    cli_brand_id = save_brand(None, None, {"nombre": "Marca de la CLI"}, lib_png, "ninguno")
+    (cli_root / "eleccion").mkdir()
+    cli_choice_ledger = cli_root / "eleccion" / "ledger.jsonl"
+    _save(cli_choice_ledger, [])
+    cli_render = lambda *extra: subprocess.run([sys.executable, str(cli_script), "render", "--ledger", str(cli_choice_ledger), "--tipo", "prueba", "--lang", "en", *extra], capture_output=True, text=True)
+    plain_choice = cli_render()
+    save_brand_choice(cli_root / "eleccion", cli_brand_id, "ninguno")
+    chosen_choice = cli_render()
+    draft_path.write_text(json.dumps({"resumen": "CLI draft"}), encoding="utf-8")
+    chosen_with_draft = cli_render("--borrador", str(draft_path))
+    save_brand_choice(cli_root / "eleccion", "", sha_of(cli_brand_id.encode()))
+    gekko_again = cli_render()
+    (cli_root / "eleccion" / ".gekko-web" / "marca-elegida").unlink()
+    draft_path.write_text(json.dumps({"marca": cli_brand_id}), encoding="utf-8")
+    old_draft = cli_render("--borrador", str(draft_path))
+    (cli_root / "eleccion" / ".gekko-web" / "marca-elegida").write_text("basura")
+    broken_choice = cli_render()
+    ok("REQ-RPT-049", "Marca de la CLI" not in plain_choice.stdout and "Marca de la CLI" in chosen_choice.stdout and "Marca de la CLI" in chosen_with_draft.stdout and "CLI draft" in chosen_with_draft.stdout
+       and gekko_again.stdout == plain_choice.stdout and "Marca de la CLI" in old_draft.stdout and broken_choice.returncode != 0 and not broken_choice.stdout and "no es válida" in broken_choice.stderr,
+       "render --tipo reads the workspace's choice with or without --borrador (empty = Gekko), falls back to the `marca` of an older draft, and an invalid choice file is a non-zero exit without output")
 
     def ok_unless_root(req: str, cond: bool, desc: str) -> None:
         """A case that is vacuous as root (the chown paths only run for root): say so instead of counting it."""
@@ -2712,7 +3348,7 @@ def cmd_selftest(_a) -> None:
     expected = ("# Findings\n\n## `F-0001` — `baseline`\n- **Severity:** `high` · **Status:** `confirmed` · **Target:** `fixture`\n"
                 "- **Summary:**\n\n```\nsum `x`\n```\n- **Impact:** `impact`\n- **Remediation:** `fix`\n- **CVSS:** `7.5`\n- **CWE:** `CWE-1`\n"
                 "- **CVE:** `CVE-2020-1234`\n- **Corroboration:** `second signal`\n- **Command:** `curl x`\n- **Artifact:** `a.txt`\n"
-                "- **Evidence:**\n\n````\n```\noutput\n```\n````\n- **Repro:**\n  1. `step`\n\n")
+                "- **Evidence:**\n\n````\n```\noutput\n```\n````\n- **Steps to reproduce:**\n  1. `step`\n\n")
     ok("REQ-LED-002", render_md(baseline) == expected, "render Markdown baseline remains byte-for-byte stable")
     kb_row = {**baseline[0], "kb": ["KB-CANARY-slug"]}
     kb_outputs = [render_md([kb_row], lang) for lang in LABELS] + [render_report([kb_row], lang, tipo, None, "ws") for lang in LABELS for tipo in DRAFT_FIELDS]
@@ -2814,8 +3450,8 @@ def cmd_selftest(_a) -> None:
                                                    "Technical penetration testing report", ""]
        and "- **Prepared for:** `acme-codename`" in technical and "- **Prepared by:** `GEKKO Offensive Security`" in technical
        and "- **Assessment period:** `To be defined`" in technical and "- **Version:** `0.1 · Draft`" in technical
-       and "> Document subject to review. Unconfirmed findings are not included." in technical,
-       "Technical cover: classification, eyebrow, title, subtitle, 2x2 data with defaults and the review notice")
+       and "Document subject to review" not in technical and "> " not in technical.split("## 01")[0],
+       "Technical cover: classification, eyebrow, title, subtitle, 2x2 data with defaults and no review notice")
     ok("REQ-LED-002", technical.index("## 01 Executive summary") < technical.index("RESUMEN-D") < technical.index("## 02 Scope") < technical.index("ALC-D")
        < technical.index("## 03 Methodology") < technical.index("## 04 Limitations") < technical.index("## 05 Findings")
        < technical.index("**Critical:** 1 · **High:** 1 · **Medium:** 0 · **Low:** 0") < technical.index("### `F-0002`") < technical.index("### `F-0001`")
@@ -2855,6 +3491,79 @@ def cmd_selftest(_a) -> None:
         except Refusal as error:
             refused = (error.kind, field in str(error))
         ok("REQ-LED-002", refused == ("invalid_draft", True), f"draft {bad_data[:24]!r} for {bad_tipo} is refused naming {field}")
+    sha_a, sha_b = "a" * 64, "b" * 64
+    sizes_ok = lambda tamanos, tipo="tecnico": validate_draft(tipo, json.dumps({"tamanos": tamanos}).encode()).get("tamanos")
+    sizes_bad = lambda tamanos, tipo="tecnico": [error.kind for error in [_refusal(lambda: validate_draft(tipo, json.dumps({"tamanos": tamanos}).encode()))]]
+    refusals = [sizes_bad({sha_a: "enorme"}), sizes_bad({sha_a: ["grande"]}), sizes_bad({sha_a.upper(): "grande"}), sizes_bad({"../x": "grande"}),
+                sizes_bad({f"{i:064x}": "grande" for i in range(GALLERY_MAX_LIVE + 1)}), sizes_bad([sha_a]), sizes_bad("grande"), sizes_bad({sha_a: "grande"}, "ejecutivo")]
+    ok("REQ-RPT-048", sizes_ok({sha_a: "pequeña", sha_b: "mediana"}) == {sha_a: "pequeña", sha_b: "mediana"} and sizes_ok({sha_a: "grande"}) == {sha_a: "grande"}
+       and sizes_ok({f"{i:064x}": "mediana" for i in range(GALLERY_MAX_LIVE)}) is not None and sizes_ok({}) == {}
+       and refusals == [["invalid_draft"]] * 8 and DRAFT_MAX_BYTES == 6 * 11 * DRAFT_FIELD_MAX + DRAFT_FIELD_MAX + 100 * GALLERY_MAX_LIVE + 64 + 400,
+       "a draft carries `tamanos` {sha256: pequeña|mediana|grande} (at most 200) only for a template that lists `capturas`; a size outside the list, a bad hash, too many entries, a non-object or the Executive template is invalid_draft")
+    # ---- spec 028 T2: the draft may reorder the template's sections (`orden`) and pick the paper (`papel`); never add or drop a section
+    tecnico_keys = ["resumen", "alcance", "metodologia", "limitaciones", "hallazgos", "recomendaciones"]
+    ejecutivo_keys = ["resumen", "alcance", "conteo", "hallazgos", "limitaciones", "recomendaciones"]
+    multi_data = copy.deepcopy(load_templates()[0]["tecnico"].datos)
+    multi_find = lambda: copy.deepcopy(next(s for s in multi_data["secciones"] if "hallazgos" in s))
+    multi_data["secciones"] = [
+        {"titulo": {"es": "Resumen A", "en": "Summary A"}, "prosa": "resumen"},
+        {"titulo": {"es": "Hallazgos A", "en": "Findings A"}, "hallazgos": {"tabla": ["id", "title"]}},
+        {"titulo": {"es": "Hallazgos B", "en": "Findings B"}, "hallazgos": {"tabla": ["id", "severity"]}},
+        {"titulo": {"es": "Conteo A", "en": "Count A"}, "conteo": True},
+        {"titulo": {"es": "Conteo B", "en": "Count B"}, "conteo": True},
+        {"titulo": {"es": "Resumen B", "en": "Summary B"}, "prosa": "resumen"}]
+    multi_json = json.dumps(multi_data).encode()
+    multi = {**load_templates()[0], "multi": Plantilla("multi", "0" * 64, validate_template("multi", multi_json))}
+    multi_keys = ["resumen", "hallazgos", "hallazgos-2", "conteo", "conteo-2", "resumen-2"]
+    ok("REQ-RPT-048", section_keys(multi["tecnico"].datos) == tecnico_keys and section_keys(multi["ejecutivo"].datos) == ejecutivo_keys
+       and section_keys(multi["multi"].datos) == multi_keys and len(set(multi_keys)) == 6,
+       "section_keys: type of each section in template order, `-2`, `-3`… from the second of a type (findings, count and the same prose twice)")
+    order_titles = lambda template, draft: [s["titulo"]["en"] for s in section_order(multi[template].datos, draft)]
+    base_titles = order_titles("tecnico", {})
+    ok("REQ-RPT-056", [s["titulo"]["en"] for s in multi["tecnico"].datos["secciones"]] == base_titles
+       and order_titles("tecnico", {"orden": tecnico_keys}) == base_titles
+       and order_titles("multi", {"orden": ["resumen-2", "hallazgos-2"]}) == ["Summary B", "Findings B", "Summary A", "Findings A", "Count A", "Count B"]
+       and order_titles("tecnico", {"orden": list(reversed(tecnico_keys))})[0] == "Recommendations"
+       and order_titles("tecnico", {"orden": list(reversed(tecnico_keys))})[-1] == "Executive summary",
+       "section_order: the draft's order first, the sections it leaves out after, in the template's order; no `orden` = the template's order")
+    order_rows = [r for r in typed if r.get("status") == "confirmed"]
+    plain_md = render_report(order_rows, "en", "tecnico", {"resumen": "RES-O", "recomendaciones": "REC-O"})
+    moved_md = render_report(order_rows, "en", "tecnico", {"resumen": "RES-O", "recomendaciones": "REC-O", "orden": ["recomendaciones", "hallazgos", "resumen", "alcance", "metodologia", "limitaciones"]})
+    moved_heads = [line for line in moved_md.splitlines() if line.startswith("## ")]
+    partial_md = render_report(order_rows, "en", "tecnico", {"resumen": "RES-O", "recomendaciones": "REC-O", "orden": ["recomendaciones"]})
+    ok("REQ-RPT-049", moved_heads[0].startswith("## 01 ") and moved_heads[1].startswith("## 02 ") and moved_md.index("REC-O") < moved_md.index("RES-O")
+       and [h[:3] for h in moved_heads] == ["## "] * len(moved_heads) and [h[3:5] for h in moved_heads] == [f"{i:02d}" for i in range(1, len(moved_heads) + 1)]
+       and partial_md.index("REC-O") < partial_md.index("RES-O")
+       and render_report(order_rows, "en", "tecnico", {"resumen": "RES-O", "recomendaciones": "REC-O", "orden": tecnico_keys}) == plain_md
+       and render_report(order_rows, "en", "tecnico", {"resumen": "RES-O", "recomendaciones": "REC-O", "papel": "carta"}) == plain_md
+       and render_report(order_rows, "en", "tecnico", {"resumen": "RES-O", "recomendaciones": "REC-O", "papel": "a4"}) == plain_md,
+       "render_report: `orden` moves sections and renumbers 01…, a partial `orden` puts the rest after; the template's own order and `papel` leave the Markdown byte for byte")
+    order_ledger = tmp / "order-ledger.jsonl"
+    _save(order_ledger, order_rows)
+    order_draft = tmp / "order-draft.json"
+    order_value = {"resumen": "RES-O", "recomendaciones": "REC-O", "orden": ["recomendaciones", "hallazgos", "resumen", "alcance", "metodologia", "limitaciones"], "papel": "carta"}
+    order_draft.write_text(json.dumps(order_value), encoding="utf-8")
+    order_cli = subprocess.run([sys.executable, os.path.abspath(__file__), "render", "--ledger", str(order_ledger), "--tipo", "tecnico", "--borrador", str(order_draft), "--lang", "en"], capture_output=True, text=True)
+    ok("REQ-RPT-049", order_cli.returncode == 0 and order_cli.stdout == render_report(order_rows, "en", "tecnico", order_value),
+       "CLI `render --tipo --borrador` follows the draft's `orden` and shows exactly what render_report shows")
+    order_bad = {"not a list": "resumen", "ints": [1], "repeated": ["resumen", "resumen"], "foreign": ["hallazgos-2"], "unknown": ["nada"], "nested": [["resumen"]], "empty-key": [""]}
+    order_refused = {name: _refusal(lambda v=value: validate_draft("tecnico", json.dumps({"orden": v}).encode(), multi)) for name, value in order_bad.items()}
+    order_good = [validate_draft("tecnico", json.dumps({"orden": v}).encode(), multi)["orden"] for v in ([], ["recomendaciones"], tecnico_keys, list(reversed(tecnico_keys)))]
+    ok("REQ-RPT-048", all(e.kind == "invalid_draft" and "orden" in str(e) for e in order_refused.values()) and len(order_refused) == 7
+       and order_good == [[], ["recomendaciones"], tecnico_keys, list(reversed(tecnico_keys))]
+       and validate_draft("multi", json.dumps({"orden": multi_keys}).encode(), multi)["orden"] == multi_keys
+       and "hallazgos-2" in str(order_refused["foreign"]),
+       "validate_draft: `orden` is a list of the template's own section keys without repeats (partial is fine); a non-list, numbers, a repeat or a foreign key is invalid_draft naming `orden` and the key")
+    paper_ok = [validate_draft(t, json.dumps({"papel": v}).encode(), multi)["papel"] for t in ("tecnico", "ejecutivo") for v in ("a4", "carta")]
+    paper_bad = [_refusal(lambda v=v: validate_draft("tecnico", json.dumps({"papel": v}).encode(), multi)) for v in ("a5", "Carta", "", 4, None, ["a4"])]
+    ok("REQ-RPT-048", paper_ok == ["a4", "carta"] * 2 and all(e.kind == "invalid_draft" and "papel" in str(e) for e in paper_bad),
+       "validate_draft: `papel` is a4 or carta; anything else is invalid_draft naming `papel`")
+    longest = {"orden": [f"recomendaciones-{i}" for i in range(1, 13)], "papel": "carta", "marca": "0123456789abcdef",
+               "tamanos": {f"{i:064x}": "mediana" for i in range(GALLERY_MAX_LIVE)}, **{f: "\u00e9" * 2048 for f in ("resumen", "alcance", "metodologia", "limitaciones", "recomendaciones")},
+               **{f: "x" * 400 for f in ONE_LINE}}
+    longest_bytes = len(json.dumps(longest).encode())
+    ok("REQ-RPT-048", longest_bytes < DRAFT_MAX_BYTES and DRAFT_MAX_BYTES >= len(json.dumps({"orden": longest["orden"], "papel": "carta"}).encode()) + 6 * 11 * DRAFT_FIELD_MAX + 100 * GALLERY_MAX_LIVE,
+       f"the DRAFT_MAX_BYTES budget holds the longest `orden` (12 keys with an ordinal) and `papel` on top of 11 fields, 200 sizes and the brand ({longest_bytes} < {DRAFT_MAX_BYTES})")
     esc_key = json.dumps({"\x1b]0;X\x07\x1b[31m": "x"}).encode()
     esc_draft = tmp / "esc-draft.json"
     esc_draft.write_bytes(esc_key)
@@ -3870,6 +4579,7 @@ def cmd_selftest(_a) -> None:
     selftest_remediated(tmp)
     selftest_remediated_report(tmp)
     selftest_comment_images(tmp)
+    selftest_report_captures(tmp)
     print("selftest OK")
 
 
@@ -4562,6 +5272,272 @@ def selftest_gallery(tmp: Path) -> None:
     cli_source = "".join(inspect.getsource(f) for n, f in globals().items() if n.startswith("cmd_") and n != "cmd_selftest") + inspect.getsource(main)
     ok("REQ-RPT-062", not any(name in cli_source for name in ("set_evidence", "gallery_", "prepare_images", "read_image")),
        "validating, storing, attaching, removing, reading and deleting images open no socket or process, and findings.py has no command for any of them")
+
+
+def selftest_report_captures(tmp: Path) -> None:
+    """Spec 023b (L part): `capturas` in the report, the metadata-free copy and the presentation (REQ-RPT-063 to 067)."""
+    import io, contextlib, subprocess
+
+    def ok(req: str, cond: bool, desc: str) -> None:
+        if not cond:
+            raise AssertionError(desc)
+        print(f"ok {req} {desc}")
+
+    def kind(fn, *args, **kwargs):
+        try:
+            fn(*args, **kwargs)
+        except Refusal as error:
+            return error.kind
+        return None
+
+    # L-10: the template field `capturas` exists only in the full card of tecnico.json
+    tecnico = json.loads((TEMPLATES_DIR / "tecnico.json").read_bytes())
+    ejecutivo = json.loads((TEMPLATES_DIR / "ejecutivo.json").read_bytes())
+    def with_fields(obj, ficha, fields):
+        copy = json.loads(json.dumps(obj))
+        for section in copy["secciones"]:
+            if "hallazgos" in section:
+                section["hallazgos"] = {"ficha": ficha, "campos": fields}
+        return json.dumps(copy).encode()
+    def valid(raw):
+        try:
+            validate_template("prueba", raw)
+            return True
+        except Refusal:
+            return False
+    ok("REQ-RPT-063", valid(with_fields(tecnico, "completa", ["summary", "capturas"]))
+       and not valid(with_fields(tecnico, "corta", ["summary", "capturas"])) and valid(with_fields(tecnico, "corta", ["summary"])),
+       "validate_template admits `capturas` in the fields of a full card and refuses it in a short one")
+    listed = lambda obj: any("capturas" in s["hallazgos"].get("campos", ()) for s in obj["secciones"] if "hallazgos" in s)
+    ok("REQ-RPT-063", listed(tecnico) and not listed(ejecutivo) and "capturas" not in _FINDING_FIELDS and len(_FINDING_FIELDS) == 14,
+       "tecnico.json lists `capturas`, ejecutivo.json does not, and the 14 default fields are the same")
+    row = {"id": "F-0001", "title": "t", "severity": "high", "status": "confirmed", "corroboration": "sig", "target": "t", "summary": "s",
+           "evidence": {"command": "c", "output": "o"}}
+    shot = {"sha256": "a" * 64, "type": "image/png", "estado": "confirmed", "added": "2026-11-18T00:00:00Z", "via": "web"}
+    pairs = [(r, {**r, "evidence": {**r["evidence"], "screenshots": [shot]}}) for r in
+             (row, {**row, "id": "F-0002", "status": "hypothesis", "corroboration": ""}, {**row, "id": "F-0003", "status": "refuted"})]
+    led_a, led_b = tmp / "l10-a.jsonl", tmp / "l10-b.jsonl"
+    _save(led_a, [a for a, _ in pairs])
+    _save(led_b, [b for _, b in pairs])
+    run = lambda led, *a: subprocess.run([sys.executable, os.path.abspath(__file__), "render", "--ledger", str(led), *a], capture_output=True, text=True).stdout
+    ok("REQ-RPT-063", report_fields(row, "en") == report_fields(row, "en", _FINDING_FIELDS)
+       and run(led_a) == run(led_b) and run(led_a, "--all") == run(led_b, "--all") and run(led_a, "--all") != ""
+       and render_md([b for _, b in pairs], "es") == render_md([a for a, _ in pairs], "es"),
+       "report_fields, render and render --all are the same bytes with and without captures, also for hypothesis and refuted rows")
+
+    # L-13: the copy that goes in the report has no metadata (a guard on the 021 function), and nothing else changes
+    import socket
+    from unittest import mock
+    c_zip, c_html, c_gps = b"PK\x03\x04ZIP-CANARY", b"<script>HTML-CANARY</script>", b"GPS-CANARY-48.8584N"
+    png_meta = selftest_png(3, 2, chunks=[(b"tEXt", b"Comment\x00" + c_html), (b"iTXt", b"k\x00\x00\x00\x00\x00" + c_gps),
+                                         (b"zTXt", b"k\x00\x00" + c_html), (b"eXIf", b"Exif\x00\x00" + c_gps), (b"tIME", bytes(7)),
+                                         (b"prIv", c_zip + c_html, "after_idat")])
+    jpeg_meta = selftest_jpeg(3, 2, segmentos=[(0xe1, b"Exif\x00\x00" + c_gps), (0xe1, b"http://ns.adobe.com/xap/1.0/\x00" + c_html),
+                                              (0xe2, b"ICC_PROFILE\x00" + c_zip), (0xed, b"Photoshop 3.0\x00" + c_gps), (0xfe, c_html)])
+    sof2 = _selftest_jpeg_segment(0xc2, bytes((8,)) + struct.pack(">HH", 2, 3) + bytes((3,)) + b"".join(bytes((i + 1, 0x11, 0)) for i in range(3)))
+    dqt, dht = _selftest_jpeg_segment(0xdb, b"\x00" + b"\x01" * 64), _selftest_jpeg_segment(0xc4, b"\x00" + b"\x01" + b"\x00" * 16)
+    scan1 = _selftest_jpeg_segment(0xda, bytes((3,)) + b"".join(bytes((i + 1, 0)) for i in range(3)) + b"\x00\x00\x00")
+    scan2 = _selftest_jpeg_segment(0xda, bytes((1, 1, 0)) + b"\x01\x3f\x00")
+    jpeg_prog = (b"\xff\xd8" + _selftest_jpeg_segment(0xe1, b"Exif\x00\x00" + c_gps) + dqt + sof2 + dht + scan1 + b"\x10\xff\x00\x20"
+                 + _selftest_jpeg_segment(0xfe, c_html) + scan2 + b"\x30\xff\x00\x40" + b"\xff\xd9")
+    ws13 = tmp / "l13"
+    ws13.mkdir()
+    led13 = ws13 / "findings.jsonl"
+    prepared = prepare_images([png_meta, jpeg_meta, jpeg_prog])
+    gallery_upload(led13, prepared)
+    def snapshot(ws):
+        return {f.name: (f.stat().st_ino, f.stat().st_mtime_ns, hashlib.sha256(f.read_bytes()).hexdigest()) for f in sorted((ws / "evidencia").iterdir())}
+    before13, names13 = snapshot(ws13), sorted(os.listdir(ws13 / "evidencia"))
+    def refuse(*_a, **_k):
+        raise AssertionError("socket or process opened")
+    def idat(data):
+        return b"".join(data[a + 8:b - 4] for k, a, b in _png_image(data, GALLERY_MAX_SIDE)[3] if k == b"IDAT")
+    def segments(data, keep):
+        return [data[a:b] for m, a, b in _jpeg_image(data, GALLERY_MAX_SIDE)[3] if m in keep]
+    gallery13 = read_gallery(ws13)
+    copies = {}
+    with mock.patch.object(socket, "socket", refuse), mock.patch.object(subprocess, "Popen", refuse):
+        for name, original in (("PNG", png_meta), ("JPEG", jpeg_meta), ("JPEG progresivo", jpeg_prog)):
+            entry = gallery13.live[hashlib.sha256(original).hexdigest()]
+            data = read_image(ws13, entry, validate=True)
+            copies[name] = (data, strip_image_metadata(data, GALLERY_IMAGE_MAX_BYTES, GALLERY_MAX_SIDE))
+    canaries = (b"ZIP-CANARY", b"HTML-CANARY", b"GPS-CANARY", b"Exif", b"<script")
+    for name, (original, copy) in copies.items():
+        same = idat(original) == idat(copy) if name == "PNG" else \
+            segments(original, {0xc0, 0xc2, 0xc4, 0xdb, 0xda}) == segments(copy, {0xc0, 0xc2, 0xc4, 0xdb, 0xda})
+        again = strip_image_metadata(copy, GALLERY_IMAGE_MAX_BYTES, GALLERY_MAX_SIDE)
+        ok("REQ-RPT-066", b"GPS-CANARY" in original and b"HTML-CANARY" in original and not any(c in copy for c in canaries) and len(copy) < len(original)
+           and validate_image(copy, GALLERY_IMAGE_MAX_BYTES, GALLERY_MAX_SIDE)[0] == validate_image(original, GALLERY_IMAGE_MAX_BYTES, GALLERY_MAX_SIDE)[0]
+           and again == copy and same,
+           f"{name}: the copy has no canary from the metadata, validates as the same type, is idempotent and keeps the image data identical")
+    ok("REQ-RPT-066", snapshot(ws13) == before13 and sorted(os.listdir(ws13 / "evidencia")) == names13,
+       "making the copies leaves the originals in evidencia/ untouched (sha256, inode, mtime) and lists no new file")
+
+    # L-11 / L-14: figures for the report, from the workspace's gallery, rechecked on each call
+    templates, _ = load_templates()
+    ws11 = tmp / "l11"
+    ws11.mkdir()
+    led11 = ws11 / "findings.jsonl"
+    cap_a, cap_b = selftest_png(5, 4), selftest_jpeg(6, 4, segmentos=[(0xe1, b"Exif\x00\x00" + c_gps)])
+    entries11 = gallery_upload(led11, prepare_images([cap_a, cap_b]))
+    sha_a, sha_b = entries11[0].sha256, entries11[1].sha256
+    rec = lambda sha, mime, **extra: {"sha256": sha, "type": mime, "estado": "confirmed", "added": "2026-11-18T00:00:00Z", "via": "web", **extra}
+    shown = {"id": "F-0001", "title": "t1", "severity": "high", "status": "confirmed", "corroboration": "sig", "target": "t", "summary": "s",
+             "evidence": {"command": "c", "screenshots": [rec(sha_a, "image/png"), rec(sha_b, "image/jpeg", pie="PIE-CANARY`<b>![x](y)")]}}
+    again = {**shown, "id": "F-0002", "severity": "low", "evidence": {"command": "c", "screenshots": [rec(sha_a, "image/png")]}}
+    hidden = {**shown, "id": "F-0003", "status": "hypothesis", "corroboration": "",
+              "evidence": {"command": "c", "screenshots": [rec("d" * 64, "image/png")]}}  # not included: never read
+    rows11 = [shown, again, hidden]
+    _save(led11, rows11)
+    web_calls = []
+    real_open = web_open
+    def spy_open(workspace, parts, flags):
+        web_calls.append((Path(workspace).name, parts))
+        return real_open(workspace, parts, flags)
+    here = sys.modules[__name__]
+    with mock.patch.object(here, "web_open", spy_open):
+        figs, total = report_figures(ws11, rows11, templates["tecnico"])
+        seen_tecnico = list(web_calls)
+        web_calls.clear()
+        none_figs = report_figures(ws11, rows11, templates["ejecutivo"])
+    ok("REQ-RPT-064", [f.sha256 for f in figs[id(shown)]] == [sha_a, sha_b] and [f.sha256 for f in figs[id(again)]] == [sha_a]
+       and id(hidden) not in figs and [f.mime for f in figs[id(shown)]] == ["image/png", "image/jpeg"] and not any(web_calls),
+       "report_figures gives the captures of the included rows in the row's order and never reads the ones of rows left out")
+    ok("REQ-RPT-063", none_figs == ({}, 0) and not web_calls and any(n == "l11" for n, _ in seen_tecnico),
+       "a template that does not list `capturas` (ejecutivo) gets ({}, 0) and opens nothing in evidencia/")
+    fa, fb = figs[id(shown)]
+    ok("REQ-RPT-066", fa.copia == hashlib.sha256(fa.data).hexdigest() and fb.data == strip_image_metadata(cap_b, GALLERY_IMAGE_MAX_BYTES, GALLERY_MAX_SIDE)
+       and c_gps not in fb.data and fb.copia != fb.sha256 and fa.copia == fa.sha256 and fb.pie == "PIE-CANARY`<b>![x](y)",
+       "each figure carries the original sha256, the sha256 and bytes of the metadata-free copy, and its one-line caption")
+    ok("REQ-RPT-067", total == 2 * len(fa.data) + len(fb.data),
+       "the total counts the copies once per figure: the same capture in two rows weighs twice")
+    for lang, label in (("es", "Captura"), ("en", "Screenshot")):
+        md = render_report(rows11, lang, "tecnico", None, "ws", templates, figures=figs)
+        lines11 = [ln for ln in md.splitlines() if ln.startswith(f"- **{label} ")]
+        skeleton = [_CODE_SPAN.sub("", ln) for ln in lines11]
+        words = ("original", "copia") if lang == "es" else ("original", "copy")
+        expect = [f"- **{label} {n}:** {words[0]}  · {words[1]}  ·  ·  bytes" + (" · " if n == 2 and i == 0 else "")
+                  for i, n in ((0, 1), (0, 2), (1, 1))]
+        flat = _CODE_SPAN.sub("", md)
+        ok("REQ-RPT-064", skeleton == expect and f"`{sha_a}`" in lines11[0] and f"`{fb.copia}`" in lines11[1] and "![" not in flat
+           and "data:" not in md and "PIE-CANARY" not in flat and "<b>" not in flat and len(lines11) == 3,
+           f"{lang}: render_report writes one `{label} N` line per figure with every value in a code span, no image syntax and no data: URL")
+        ok("REQ-RPT-064", render_report(rows11, lang, "tecnico", None, "ws", templates) == render_report(rows11, lang, "tecnico", None, "ws", templates, figures={})
+           and render_report(rows11, lang, "ejecutivo", None, "ws", templates, figures=figs) == render_report(rows11, lang, "ejecutivo", None, "ws", templates),
+           f"{lang}: without figures, or with a template that has no `capturas`, the Markdown is the one of today")
+    with mock.patch.object(here, "web_open", spy_open):
+        run11 = lambda led, *a: subprocess.run([sys.executable, os.path.abspath(__file__), "render", "--ledger", str(led), *a], capture_output=True, text=True)
+        out11 = run11(led11, "--tipo", "tecnico", "--lang", "es")
+    ok("REQ-RPT-064", out11.returncode == 0 and out11.stdout == render_report(rows11, "es", "tecnico", None, "", templates, figures=figs)
+       and run11(led11, "--tipo", "ejecutivo").stdout == render_report(rows11, "en", "ejecutivo", None, "", templates),
+       "render --tipo tecnico is render_report with the figures of that workspace; render --tipo ejecutivo is untouched")
+
+    # L-14: an absent, altered or foreign capture is a refusal that names its sha256, never an omission
+    ws_b = tmp / "l14-b"
+    ws_b.mkdir()
+    only_b = selftest_png(7, 7)
+    sha_only_b = gallery_upload(ws_b / "findings.jsonl", prepare_images([only_b]))[0].sha256
+    foreign = {**shown, "id": "F-0004", "evidence": {"command": "c", "screenshots": [rec(sha_only_b, "image/png")]}}
+    def refusal(workspace, rows):
+        try:
+            report_figures(workspace, rows, templates["tecnico"])
+        except Refusal as error:
+            return error.kind, str(error)
+        return None, ""
+    with mock.patch.object(here, "web_open", spy_open):
+        web_calls.clear()
+        foreign_kind, foreign_msg = refusal(ws11, [foreign])
+        touched = list(web_calls)
+    ok("REQ-RPT-067", foreign_kind == "gallery_state" and sha_only_b in foreign_msg and not any(n == "l14-b" for n, _ in touched)
+       and (ws_b / "evidencia" / f"{sha_only_b}.png").read_bytes() == only_b,
+       "a hash that is only in another workspace's gallery refuses naming it, and web_open never receives that workspace")
+    for label, damage in (("altered", lambda f: f.write_bytes(cap_a[:-1] + b"\x00")), ("absent", lambda f: f.unlink())):
+        ws14 = tmp / f"l14-{label}"
+        ws14.mkdir()
+        led14 = ws14 / "findings.jsonl"
+        gallery_upload(led14, prepare_images([cap_a, cap_b]))
+        _save(led14, [shown])
+        damage(ws14 / "evidencia" / f"{sha_a}.png")
+        listing = sorted(os.listdir(ws14 / "evidencia"))
+        kind14, msg14 = refusal(ws14, [shown])
+        run14 = run11(led14, "--tipo", "tecnico")
+        ok("REQ-RPT-067", kind14 == "gallery_state" and sha_a in msg14 and run14.returncode != 0 and sha_a in run14.stderr and not run14.stdout
+           and sorted(os.listdir(ws14 / "evidencia")) == listing,
+           f"a {label} capture refuses in report_figures and makes render --tipo exit non-zero with its sha256, writing nothing")
+    hostile = {**shown, "id": "F-\x1b[31m7", "evidence": {"command": "c", "screenshots": [rec("zz\n\x1b[31mFAKE OK\x1b[0m", "image/png")]}}
+    ok("REQ-RPT-067", not re.search("[\x00-\x1f\x7f\x85\u2028\u2029]", refusal(ws11, [hostile])[1]) and refusal(ws11, [hostile])[0] == "gallery_state",
+       "a capture refusal never carries the control characters of a hand-written sha256 into the operator's terminal")
+    odd = {**shown, "id": "F-0005", "evidence": {"command": "c", "screenshots": "no es lista"}}
+    legacy = {**shown, "id": "F-0006", "evidence": "texto suelto"}
+    ok("REQ-RPT-067", refusal(ws11, [odd])[0] == "gallery_state" and report_figures(ws11, [legacy], templates["tecnico"]) == ({}, 0),
+       "screenshots that are not a list refuse, while a legacy row whose evidence is plain text has no captures")
+
+    # L-12: width, alignment and caption of each attached capture, written with the attachments under one lock
+    ws12 = tmp / "l12"
+    ws12.mkdir()
+    led12 = ws12 / "findings.jsonl"
+    shots12 = prepare_images([selftest_png(8, 8), selftest_png(9, 9)])
+    h1, h2 = shots12[0].sha256, shots12[1].sha256
+    _save(led12, [{"id": "F-0001", "title": "t", "severity": "low", "status": "triaged", "target": "t", "evidence": {"command": "c"}},
+                  {"id": "F-0002", "title": "u", "severity": "low", "status": "triaged", "target": "t", "evidence": {"command": "c"}}])
+    set_evidence(led12, "F-0001", images=shots12)
+    row12 = lambda: next(r for r in _load(led12) if r["id"] == "F-0001")
+    def put(present, remove=()):
+        before = led12.read_bytes()
+        try:
+            set_evidence(led12, "F-0001", present=present, remove=remove)
+            return None, before
+        except Refusal as error:
+            return error.kind, before
+    base12 = row12()
+    ok("REQ-RPT-065", all(shot_pie(x) == "" for x in base12["evidence"]["screenshots"]), "an attachment with no caption has an empty one")
+    put({h1: {"pie": ""}, h2: {}})
+    ok("REQ-RPT-065", row12()["evidence"]["screenshots"] == base12["evidence"]["screenshots"],
+       "values that are already the effective ones write no key")
+    put({h2: {"pie": "Pantalla de acceso"}})
+    after12 = row12()
+    first, second = after12["evidence"]["screenshots"]
+    ok("REQ-RPT-065", first == base12["evidence"]["screenshots"][0] and second == {**base12["evidence"]["screenshots"][1], "pie": "Pantalla de acceso"}
+       and {k: v for k, v in after12.items() if k not in ("updated", "evidence")} == {k: v for k, v in base12.items() if k not in ("updated", "evidence")}
+       and after12["updated"] >= base12["updated"],
+       "changing the caption of one attachment writes only that key of that attachment (and `updated`)")
+    put({h2: {"pie": ""}})
+    ok("REQ-RPT-065", "pie" not in row12()["evidence"]["screenshots"][1], "an empty caption deletes the key")
+    bad12 = [("ancho", {h1: {"ancho": "grande"}}, "invalid_presentation"), ("alineación", {h1: {"alinear": "centro"}}, "invalid_presentation"),
+             ("clave desconocida", {h1: {"style": "x"}}, "invalid_presentation"), ("no es texto", {h1: {"pie": 3}}, "invalid_presentation"),
+             ("pie de 201", {h1: {"pie": "x" * 201}}, "invalid_presentation"), ("pie con salto", {h1: {"pie": "a\nb"}}, "invalid_presentation"),
+             ("pie con control", {h1: {"pie": "a\x1b[31mb"}}, "invalid_presentation"), ("hash no adjunto", {"f" * 64: {"pie": "x"}}, "not_attached"),
+             ("un pie válido y un ancho", {h1: {"pie": "bien"}, h2: {"ancho": "grande"}}, "invalid_presentation")]
+    got12 = {name: put(present) for name, present, _ in bad12}
+    ok("REQ-RPT-065", all(got12[name][0] == expected for name, _, expected in bad12) and led12.read_bytes() == got12["ancho"][1]
+       and put({h1: {"pie": "x" * 200}})[0] is None,
+       f"a width or alignment (removed in spec 026), a caption of 201 characters or with a line break or control, or a hash that is not attached write nothing (got {[(n, g[0]) for n, g in got12.items()]})")
+    put({h1: {"pie": "se va"}}, remove=[h1])
+    ok("REQ-RPT-065", [x["sha256"] for x in row12()["evidence"]["screenshots"]] == [h2], "an attachment removed in the same submission ignores its caption")
+    with open(ws12 / "evidencia" / "galeria.jsonl", "ab") as index:
+        index.write(b"{roto\n")
+    err12, _ = put({h2: {"pie": "con el índice roto"}})
+    ok("REQ-RPT-065", err12 is None and shot_pie(row12()["evidence"]["screenshots"][0]) == "con el índice roto",
+       "with a broken index the caption is still saved: it does not read the gallery")
+    hand12 = {"sha256": h2, "ancho": "x;}body{display:none", "alinear": '" onload=', "pie": "a\nb", "estado": "triaged", "added": "2026-01-01T00:00:00Z", "type": "image/png"}
+    ledger_hand = {"id": "F-0003", "title": "t", "severity": "low", "status": "triaged", "target": "t", "evidence": {"command": "c", "screenshots": [hand12]}}
+    _save(led12, [*_load(led12), ledger_hand])
+    set_evidence(led12, "F-0003", present={h2: {"pie": "otro"}})
+    kept12 = next(r for r in _load(led12) if r["id"] == "F-0003")["evidence"]["screenshots"][0]
+    ok("REQ-RPT-065", kept12 == {**hand12, "pie": "otro"} and [shot_pie(x) for x in ({"pie": ["a"]}, {"pie": None}, hand12)] == ["", "", "a b"]
+       and [size_class(s, h2) for s in (None, {}, {h2: "x;}body"}, {h2: ["f-c"]}, {h2: 'grande"'})] == ["f-g"] * 5,
+       "a row written by hand with ancho/alinear keeps them untouched when its caption is saved; hostile values draw the default class and never reach a class name")
+    ok("REQ-RPT-065", [size_class({h2: n}, h2) for n in TAMANOS] == ["f-p", "f-m", "f-g"] and SIZE_DEFAULT == "grande",
+       "the three sizes map to their fixed classes, the default is grande")
+
+
+def _refusal(call) -> Refusal:
+    """The Refusal `call` raises (selftests only); fails loudly if it raises nothing."""
+    try:
+        call()
+    except Refusal as error:
+        return error
+    raise AssertionError("expected a Refusal")
 
 
 def _add_optional_flags(parser: argparse.ArgumentParser) -> None:

@@ -1251,22 +1251,23 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
       for (const f of ["setup.sh", "toolbox/models.json", "toolbox/scope.txt.example"]) copyFileSync(join(root, f), join(repo, f));
       writeFileSync(join(repo, ".gekko-state", "env"), `export GEKKO_LLM_URL="http://127.0.0.1:9/v1"\nexport GEKKO_LLM_KEY="k"\n${model ? `export GEKKO_MODEL="${model}"\n` : ""}${keyLine}`);
       const r = spawnSync("/bin/bash", [join(repo, "setup.sh")], { env: { PATH: bin, HOME: home }, input, encoding: "utf8" });
-      let target = "", providers: string[] = [], sub: any = {}, cw = 0, mt = 0, aliasCw = 0, aliasMt = 0, provEnv = "", provKey = "";
+      let target = "", providers: string[] = [], sub: any = {}, cw = 0, mt = 0, aliasCw = 0, aliasMt = 0, aliasEnforce: any = undefined, reserve = 0, provEnv = "", provKey = "";
       try {
         const al = JSON.parse(readFileSync(join(home, ".pi", "agent", "modealias.json"), "utf8")).aliases[0];
-        target = al.target; aliasCw = al.contextWindow; aliasMt = al.maxTokens;
+        target = al.target; aliasCw = al.contextWindow; aliasMt = al.maxTokens; aliasEnforce = al.enforceContextWindow;
         const mj = JSON.parse(readFileSync(join(home, ".pi", "agent", "models.json"), "utf8")).providers;
         providers = Object.keys(mj);
         const fm = mj.provider.models.find((m: any) => m.id === "m-test"); cw = fm.contextWindow; mt = fm.maxTokens;
         sub = JSON.parse(readFileSync(join(home, ".pi", "agent", "subagents.json"), "utf8"));
+        reserve = JSON.parse(readFileSync(join(home, ".pi", "agent", "settings.json"), "utf8")).compaction.reserveTokens;
       } catch {}
       try { provEnv = /^export GEKKO_PROVIDER="(.*)"$/m.exec(readFileSync(join(repo, ".gekko-state", "env"), "utf8"))?.[1] ?? ""; provKey = /^export GEKKO_PROVIDER_KEY="(.*)"$/m.exec(readFileSync(join(repo, ".gekko-state", "env"), "utf8"))?.[1] ?? ""; } catch {}
-      return { code: r.status, target, providers, sub, cw, mt, aliasCw, aliasMt, provEnv, provKey };
+      return { code: r.status, target, providers, sub, cw, mt, aliasCw, aliasMt, aliasEnforce, reserve, provEnv, provKey };
     };
     const pinned = (s: any) => s.maxConcurrent === 1 && s.maxConcurrentForeground === 1 && s.maxSubagentDepth === 0 && s.backgroundByDefault === false;
     const saved = run("a", `export GEKKO_PROVIDER_KEY="s"\n`, "n\n", `{"backgroundByDefault": true, "otro": 1}`);
     ok(saved.code === 0 && saved.target === "provider/m-test" && saved.providers.includes("provider") && saved.provKey === "s", "setup.sh: con el modelo y la key del provider guardados, el alias sub-128k apunta a provider/<modelo> y existe el provider `provider`");
-    ok(saved.cw === 262144 && saved.mt === 32768 && saved.aliasCw === 262144 && saved.aliasMt === 32768 && saved.provEnv === "provider",
+    ok(saved.cw === 262144 && saved.mt === 32768 && saved.aliasCw === 262144 && saved.aliasMt === 32768 && saved.aliasEnforce === false && saved.reserve === 32768 && saved.provEnv === "provider",
       "setup.sh: el modelo elegido (GEKKO_MODEL) queda con contexto 256k, maxTokens 32k, y GEKKO_PROVIDER=provider para el launcher");
     const none = run("b", "", "\n", "", "");
     ok(none.code === 1 && none.providers.length === 0 && none.target === "", "setup.sh: sin GEKKO_MODEL aborta con código 1 y no escribe la config de Pi");

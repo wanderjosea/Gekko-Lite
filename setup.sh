@@ -101,9 +101,9 @@ say "Pi $(pi_ver); config dir: $cfg_dir"
 # ${GEKKO_PROVIDER_KEY} en runtime). Respalda y reescribe sólo si el contenido cambió.
 # GEKKO_PROVIDER_KEY va explícita: guardada o tecleada es variable de shell y python3 no la hereda.
 GEKKO_LLM_URL="$GEKKO_LLM_URL" GEKKO_MODEL="$model" GEKKO_PROVIDER_KEY="$GEKKO_PROVIDER_KEY" python3 - \
-  "$cfg_dir/models.json" "$cfg_dir/modealias.json" "$repo_root/toolbox/models.json" "$cfg_dir/subagents.json" <<'PY'
+  "$cfg_dir/models.json" "$cfg_dir/modealias.json" "$repo_root/toolbox/models.json" "$cfg_dir/subagents.json" "$cfg_dir/settings.json" <<'PY'
 import json, os, shutil, sys, time
-models_path, aliases_path, catalog_path, subagents_path = sys.argv[1:]
+models_path, aliases_path, catalog_path, subagents_path, settings_path = sys.argv[1:]
 url, model = os.environ["GEKKO_LLM_URL"], os.environ["GEKKO_MODEL"]
 
 def load(path, default):
@@ -153,8 +153,10 @@ write(models_path, models)
 
 # Aliases estables. Los subagentes (modealias/sub-128k) le pegan al mismo provider que la sesión principal.
 # El id `sub-128k` se conserva (lo referencian los agentes) aunque ahora la ventana sea 256k.
+# enforceContextWindow=False: el tope duro de modealias (chars/4) con la ventana completa rechaza
+# la petición con un error que pi no reconoce como desborde, y entonces no compacta; el límite lo pone el servidor.
 sub_target = f"provider/{model}"
-aliases = [{"id": "sub-128k", "target": sub_target, "contextWindow": CTX_MODEL, "maxTokens": MAX_MODEL, "reasoning": True, "input": ["text", "image"]}]
+aliases = [{"id": "sub-128k", "target": sub_target, "contextWindow": CTX_MODEL, "maxTokens": MAX_MODEL, "enforceContextWindow": False, "reasoning": True, "input": ["text", "image"]}]
 write(aliases_path, {"aliases": aliases})
 
 # Un subagente a la vez junto al operador, sin anidar, SIEMPRE en foreground (backgroundByDefault=false).
@@ -162,6 +164,12 @@ write(aliases_path, {"aliases": aliases})
 subagents = load(subagents_path, {})
 subagents.update({"maxConcurrent": 1, "maxConcurrentForeground": 1, "maxSubagentDepth": 0, "backgroundByDefault": False})
 write(subagents_path, subagents)
+
+# pi compacta al pasar contextWindow - reserveTokens; su defecto (16384) es menor que maxTokens (32k)
+# y una respuesta larga no cabría. Merge: el resto de settings.json (paquetes, tema) queda intacto.
+settings = load(settings_path, {})
+settings.setdefault("compaction", {})["reserveTokens"] = MAX_MODEL
+write(settings_path, settings)
 PY
 
 # Credenciales en reposo (0600, gitignored). La key es un token del Provider: sin " $ \ ` embebidos.

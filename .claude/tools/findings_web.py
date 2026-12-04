@@ -17,18 +17,20 @@ from __future__ import annotations
 import argparse, atexit, base64, contextlib, copy, dataclasses, fcntl, hashlib, hmac, html, html.parser, http.client, http.server, ipaddress, json, math, os, re, secrets, select
 import shutil, signal, socket, ssl, stat, subprocess, sys, threading, time, traceback
 from collections.abc import Callable
+from itertools import accumulate
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from findings import (DOC, ACCENTS, BUILTIN, Plantilla, SELFTEST_TEMPLATE, SELFTEST_MARCA, selftest_png, selftest_jpeg,
-                      DRAFT_MAX_BYTES, TEMPLATES_DIR, ONE_LINE, Refusal, _blank, _hand_over, _oneline, render_report, validate_draft, validate_template, load_templates, SEVERITIES, STATUSES, LABELS, _CODE_SPAN, _read_regular, _scan, _scan_bytes, fingerprint,
-                      included, render_md, report_model, loc,
+from findings import (DOC, ACCENTS, BUILTIN, Plantilla, SELFTEST_TEMPLATE, SELFTEST_MARCA, SELFTEST_BRAND, Marca, validate_image, strip_image_metadata, selftest_png, selftest_jpeg,
+                      DRAFT_MAX_BYTES, MARCAS_MAX, TEMPLATES_DIR, ONE_LINE, Refusal, _blank, _hand_over, _oneline, render_report, validate_draft, validate_template, load_templates, SEVERITIES, STATUSES, LABELS, _CODE_SPAN, _read_regular, _scan, _scan_bytes, fingerprint,
+                      included, render_md, report_model, loc, PAPELES, section_keys,
                       COMMENTS_PARTS, COMMENT_MAX_BYTES, CVSS_METRICS, EDIT_FIELDS, comment_add, comment_delete, comment_edit, cvss31,
-                      read_comments_state, report_fields, set_evidence, set_fields, set_row, validate_field, web_open, web_unlink,
-                      gallery_upload, prepare_images, SHA_RE, IMAGE_EXT, delete_stamp, gallery_delete, read_gallery, read_image, row_shots)
+                      read_comments_state, report_fields, set_evidence, set_fields, set_row, validate_field, web_open, web_unlink, replace_file, brand_root, load_brands, save_brand, brand_file_sha, MARCA_ID,
+                      gallery_upload, prepare_images, SHA_RE, IMAGE_EXT, delete_stamp, gallery_delete, read_gallery, read_image, row_shots,
+                      report_figures, REPORT_IMAGES_MAX_BYTES, TAMANOS, SIZE_DEFAULT, PIE_MAX, shot_pie, size_class, figure_size, lists_captures, included_captures, GALLERY_MAX_LIVE, UPLOAD_MAX_FILES, GALLERY_IMAGE_MAX_BYTES, IMAGE_MAX_BYTES, read_client_logo, save_client_logo, read_brand_choice, save_brand_choice, effective_brand)
 from sanitize_target_content import DELIMITER_CLOSE, DELIMITER_OPEN, sanitize_counted, wrap_counted
 
 HERE = Path(__file__).resolve().parent
@@ -41,7 +43,7 @@ LEDGER_MAX_BYTES = 64 * 2**20  # every page view reads the whole ledger; evidenc
 SIN_CORROBORACION = "sin corroboración"
 MAX_BODY = 65536
 UNRENDERABLE = "(valor anidado que no se puede mostrar)"
-DETACHED_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
+DETACHED_ENV = ("PATH", "HOME", "XDG_CONFIG_HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
 
 # ---- the finding chat (spec 018): the only outbound connection the module makes is ask_provider, inside a "preguntar" POST
 CHAT_MODEL = "default"  # fixed placeholder id: the chat endpoint is a single-model server that ignores it
@@ -114,6 +116,7 @@ class Ctx:
     bar: str = ""  # the sidebar choice from the cookie: "plegada", "abierta" or "" (follow the width)
     draft_values: dict[str, str] = field(default_factory=dict)  # what the operator sent to the draft form, to draw it and the preview again
     draft_message: str = ""
+    draft_state: str = ""  # spec 029 D5: "error" when `accion=guardar` was refused, "parcial" when the text was saved and the brand was not
     comment_chosen: str = ""  # the boxes ticked in a rejected add-comment form
     comment_editing: str = ""  # the comment whose textarea is open ("" with comment_text: the add form)
 
@@ -195,7 +198,7 @@ def short_stamp(v: object) -> str:
     return f"{short_date(v)} {m[1]}:{m[2]}" + (" UTC" if zone and zone[1] == "Z" else f" {zone[1]}" if zone and zone[1] else "")
 
 
-OWN_SVG = re.compile(r'<svg class="ico" aria-hidden="true"><use href="#i-(?:grid|shield|file|arrow|download|circle-check|clock|alert|search|left|image)"/></svg>')
+OWN_SVG = re.compile(r'<svg class="ico" aria-hidden="true"><use href="#i-(?:grid|shield|file|arrow|download|circle-check|clock|alert|search|left|image|pencil|trash|fingerprint|eye|layers|expand)"/></svg>')
 
 
 def foreign_svg(body: str) -> str:
@@ -319,21 +322,23 @@ THEMES: dict[str, dict[str, str]] = {
         "accent": "#C0F425", "warn-text": "#F5B74A", "btn-bg": "#C0F425", "btn-fg": "#090D0C",
         "btn2-bg": "#1A221F", "btn2-fg": "#F2F6F3", "notice-bg": "#2A2110", "notice-border": "#6B5220",
         "shadow": "rgba(0,0,0,.55)", "accent-soft": "#1D2D1C", "sidebar": "#0D1310",
+        "field": "#050807", "field-border": "#27332B", "canvas": "#1A221F",
         "sev-critical": "#FF6E6E", "sev-high": "#FF9D52", "sev-medium": "#F2C744", "sev-low": "#62C0FF",
         "sev-info": "#A5B1A9", "sev-other": "#919F97",
         "st-confirmed": "#6AE28B", "st-triaged": "#62C0FF", "st-hypothesis": "#A5B1A9", "st-needs-validation": "#F5B74A",
         "st-refuted": "#FF7B72", "st-remediated": "#4FD1C5", "st-other": "#F2F6F3", "warn": "#F5B74A",
     },
     "light": {
-        "bg": "#F2F5F0", "surface": "#FFFFFF", "sunken": "#EDF1EA", "border": "#DDE3DB", "soft": "#E9EEE7",
-        "text": "#0B110F", "muted": "#1B2520", "faint": "#37433D", "link": "#0B110F", "focus": "#3B6600",
-        "accent": "#C0F425", "warn-text": "#8A5300", "btn-bg": "#C0F425", "btn-fg": "#090D0C",
-        "btn2-bg": "#E9EEE7", "btn2-fg": "#0B110F", "notice-bg": "#FFF4D6", "notice-border": "#E3C275",
-        "shadow": "rgba(11,17,15,.16)", "accent-soft": "#EEF8D0", "sidebar": "#F8FAF6",
+        "bg": "#F6F8F5", "surface": "#FFFFFF", "sunken": "#F1F4F1", "border": "#C9D3CA", "soft": "#EEF3EB",
+        "text": "#17251D", "muted": "#34443A", "faint": "#526359", "link": "#315C14", "focus": "#315C14",
+        "accent": "#315C14", "warn-text": "#8A5300", "btn-bg": "#C0F425", "btn-fg": "#090D0C",
+        "btn2-bg": "#EEF2EE", "btn2-fg": "#17251D", "notice-bg": "#FFF4D6", "notice-border": "#E3C275",
+        "shadow": "rgba(23,37,29,.12)", "accent-soft": "#E8F3DD", "sidebar": "#EFF2ED",
+        "field": "#FFFFFF", "field-border": "#839286", "canvas": "#E5EAE5",
         "sev-critical": "#C4252B", "sev-high": "#B24A06", "sev-medium": "#7F5B00", "sev-low": "#0A5FB4",
         "sev-info": "#45524B", "sev-other": "#5E6B64",
         "st-confirmed": "#14724A", "st-triaged": "#0A5FB4", "st-hypothesis": "#45524B", "st-needs-validation": "#8A5300",
-        "st-refuted": "#C4252B", "st-remediated": "#0F766E", "st-other": "#0B110F", "warn": "#8A5300",
+        "st-refuted": "#C4252B", "st-remediated": "#0F766E", "st-other": "#17251D", "warn": "#8A5300",
     },
 }
 # (foreground token, background token): every text/background pair the stylesheet draws; the selftest checks each in both themes
@@ -345,6 +350,7 @@ CONTRAST_PAIRS = (
     + [(t, bg) for t in STATUS_TOKENS for bg in ("bg", "surface")]
     + [("focus", bg) for bg in ("bg", "surface", "soft", "accent-soft", "notice-bg")]
     + [(t, "sidebar") for t in ("text", "muted", "faint")] + [("warn-text", "notice-bg")]
+    + [(t, bg) for t in ("text", "muted", "faint") for bg in ("field", "canvas")] + [("accent", bg) for bg in ("bg", "surface", "accent-soft")]
 )
 
 
@@ -390,7 +396,6 @@ DOC_CSS = """
 .doc h1{font-size:34px;line-height:1.15;letter-spacing:-.02em;margin:0 0 10px;color:#16201c}.doc-sub{margin:0 0 22px;color:#4a554f;font-size:15px}
 .cover{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 28px;margin:0 0 20px;padding:18px 0;border-top:1px solid #cfd6d2;border-bottom:1px solid #cfd6d2}
 .cover div{min-width:0}.cover dt{color:#4a554f;font-size:10px;font-weight:700;letter-spacing:.1em;text-transform:uppercase}.cover dd{margin:2px 0 0;font-weight:700}
-.doc-note{margin:0 0 8px;padding:10px 14px;background:#fbf4e6;border-left:3px solid #d9b45f;color:#6b5311;font-size:12px}
 .doc h2{display:flex;align-items:baseline;gap:10px;font-size:19px;margin:28px 0 12px;padding-bottom:6px;border-bottom:1px solid #cfd6d2;color:#16201c}.num{color:#6a756f;font-size:11px;font-weight:700}
 .doc h3{font-size:16px;margin:0 0 8px;color:#16201c}.doc p{margin:0 0 10px}.prose,.doc pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .doc pre{margin:6px 0 10px;padding:10px 12px;background:#f1f4f2;border:1px solid #cfd6d2;border-radius:4px;font-size:12px}
@@ -412,7 +417,7 @@ CSS = (
     + "".join(f".{t}{{color:var(--{t})}}\n" for t in STATUS_TOKENS)
     + """
 *{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--text);font:400 15px/1.6 "Space Grotesk",system-ui,sans-serif}
-a{color:var(--link)}a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+a{color:var(--link)}a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible,.divisor:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 code,pre,.mono,.finding-id{font-family:"JetBrains Mono",ui-monospace,monospace}code{font-size:13px;background:var(--sunken);border:1px solid var(--border);border-radius:6px;padding:1px 6px;overflow-wrap:anywhere}
 pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--sunken);border:1px solid var(--border);border-radius:10px;padding:16px;font-size:13px;line-height:20px}
 .app{display:flex;min-height:100vh}.shell{flex:1;min-width:0}
@@ -439,7 +444,7 @@ pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--sunken
 .menu button{width:100%;background:var(--btn2-bg);color:var(--btn2-fg);border:1px solid var(--border);font-size:13px}.menu button[aria-pressed="true"]{background:var(--btn-bg);color:var(--btn-fg)}
 .label{color:var(--muted);font-size:13px;line-height:20px}
 button{background:var(--btn-bg);color:var(--btn-fg);border:1px solid transparent;border-radius:9px;padding:0 15px;min-height:40px;font:inherit;font-size:14px;font-weight:700;cursor:pointer}
-input,select{background:var(--sunken);color:var(--text);border:1px solid var(--border);border-radius:9px;padding:8px 12px;font:inherit;font-size:14px}
+input,select{background:var(--field);color:var(--text);border:1px solid var(--field-border);border-radius:9px;padding:8px 12px;font:inherit;font-size:14px}
 main{padding:24px 28px 40px}
 h1{font-size:30px;line-height:1.2;letter-spacing:-.035em;font-weight:700;margin:10px 0 8px;overflow-wrap:anywhere}
 .eyebrow{display:flex;align-items:center;gap:9px;margin:0;font-family:"Michroma","Space Grotesk",system-ui,sans-serif;color:var(--focus);font-size:12px;letter-spacing:.15em;text-transform:uppercase;font-weight:700}.eyebrow::before{content:"";width:6px;height:6px;border-radius:2px;background:var(--accent)}
@@ -499,36 +504,30 @@ progress::-webkit-progress-bar{background:var(--soft)}progress::-webkit-progress
 #estado fieldset{display:grid;gap:6px;margin:0;padding:12px;border:1px solid var(--border);border-radius:10px}#estado legend{padding:0 6px;color:var(--faint);font-size:11px;letter-spacing:.1em;text-transform:uppercase;font-weight:700}
 #estado label{display:grid;gap:6px;color:var(--muted);font-size:13px}#estado fieldset label{display:flex;align-items:center;gap:8px;color:var(--text)}
 #estado input[type=radio]{accent-color:var(--accent);margin:0}
-#estado textarea{min-height:88px;width:100%;resize:vertical;background:var(--sunken);color:var(--text);border:1px solid var(--border);border-radius:9px;padding:10px 12px;font:inherit;font-size:14px}#estado textarea:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+#estado textarea{min-height:88px;width:100%;resize:vertical;background:var(--field);color:var(--text);border:1px solid var(--field-border);border-radius:9px;padding:10px 12px;font:inherit;font-size:14px}#estado textarea:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 #estado label .current{color:var(--muted);font-size:12px;overflow-wrap:anywhere}#estado label small{color:var(--faint);font-size:12px;font-weight:400}#estado textarea{min-height:0}
 @supports selector(:has(*)){#estado .need-confirmed,#estado .need-blocked,#estado .need-retest{display:none}#estado form:has(input[value=confirmed]:checked) .need-confirmed{display:grid}#estado form:has(input[value=needs_validation]:checked) .need-blocked{display:grid}#estado form:has(input[value=remediated]:checked) .need-retest{display:grid}}
 #estado .state-actions{display:flex;align-items:center;gap:10px}#estado .state-actions .button,#estado .state-actions button{min-height:38px}
-.report{max-width:none}.report>.page-head{margin-bottom:16px}.report-col>p{color:var(--muted)}.report-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:18px;align-items:start}.report-col{min-width:0}
-.page-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}@media(min-width:1100px){.report>.page-head>div:first-child{flex:1;min-width:0}.page-actions{flex:none;flex-wrap:nowrap}}.page-actions .button,.page-actions button{min-height:36px;padding:0 13px;font-size:13px;gap:7px}
-.report-opts{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin:10px 0 14px}.seg-group{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.report{max-width:none}.report-col>p{color:var(--muted)}.report-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:18px;align-items:start}.report-col{min-width:0}
+.top{position:relative}.top-t{flex:1;min-width:160px;display:grid}.top-t>*{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.top-t .crumbs{font-size:12px;order:0}.top-t h1{margin:0;font-size:15px;letter-spacing:-.01em}.top-end>.button,.top-end>button{display:inline-flex;align-items:center;min-height:34px;padding:0 12px;font-size:13px;gap:7px;flex:none;white-space:nowrap}.estado{display:flex;align-items:center;gap:6px;margin:0;color:var(--muted);font-size:12px;white-space:nowrap;min-width:0}.estado span{overflow:hidden;text-overflow:ellipsis}.estado .ico{flex:none}.top-end:has(>.estado){min-width:0}.retenida{position:absolute;right:28px;top:calc(100% + 6px);z-index:20;display:flex;align-items:center;gap:10px;margin:0;max-width:480px}.top-t .crumbs a:focus-visible,.report-right>.bar>.tabs>a:focus-visible{outline-offset:-2px}@media(max-width:1099px){.top:has(.top-t){height:auto;min-height:54px;flex-wrap:wrap;padding-block:8px}.top:has(.top-t) .top-end{flex-wrap:wrap;margin-left:auto}.report-left{width:auto!important}}
 .segmented{display:inline-flex;gap:3px;padding:3px;background:var(--sunken);border:1px solid var(--border);border-radius:10px}.segmented a{display:inline-flex;align-items:center;justify-content:center;padding:5px 11px;border-radius:7px;color:var(--muted);font-size:12px;font-weight:700;text-decoration:none}
 .seg-full{display:flex}.seg-full a{flex:1;padding:8px 11px;font-size:13px}.segmented a[aria-current=true]{background:var(--accent-soft);color:var(--focus)}
-.draft-form ::placeholder{color:var(--faint)}@media(min-width:1280px){.report-left{position:sticky;top:16px;max-height:calc(100vh - 32px);overflow:auto}}
-.report-left{padding:20px;background:var(--surface);border:1px solid var(--border);border-radius:14px}.report-left .panel-title{margin:0 0 12px}
-.draft-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px;align-items:start}.draft-form>.wide,.draft-form>p{grid-column:1/-1}.draft-form>p{margin:0;font-size:12px}
-.report-left .draft-form label{gap:5px;font-size:11px;font-weight:700}.report-left .draft-form :is(input,textarea){font-weight:400}.report-left .draft-form input[type=text]{min-height:38px;padding:0 12px}.report-left .draft-form textarea{min-height:76px;padding:8px 12px}
-.draft-form summary{cursor:pointer;font-size:12px;font-weight:700;margin:4px 0 10px}.draft-form details label{margin:0 0 10px}
-.prov{margin:12px 0 0;padding:9px 14px;background:var(--surface);border:1px solid var(--border);border-radius:10px;font-size:12px}.prov summary{cursor:pointer;font-weight:700}.prov p{margin:8px 0 0;color:var(--muted);overflow-wrap:anywhere}
+.draft-form ::placeholder{color:var(--faint)}
+
 .report-col>ul{padding:14px 18px 14px 36px;background:var(--notice-bg);border:1px solid var(--notice-border);border-radius:12px}.report-col>pre,.preview>pre{max-height:none}
 .flash{overflow:hidden;animation:flash 4.5s ease forwards}@keyframes flash{0%,85%{opacity:1;max-height:6em}100%{opacity:0;max-height:0;margin:0;padding-block:0;border-width:0;visibility:hidden}}
 @media(prefers-reduced-motion:reduce){.flash{animation-timing-function:steps(1,end)}}
-@media(min-width:1280px){.report-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}}
 .back-link{display:inline-flex;align-items:center;gap:8px;color:var(--muted);text-decoration:none;font-size:14px;font-weight:600}.back-link:hover{color:var(--focus)}
 .detail-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:24px;margin:20px 0 22px}.detail-heading h1{font-size:30px;margin:0 0 12px}
 .detail-labels{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}.detail-id{color:var(--faint);font-size:12px;letter-spacing:.1em;font-weight:700}
 .detail-sub{display:flex;flex-wrap:wrap;gap:6px 18px;color:var(--muted);font-size:13px;margin:0}.detail-sub .target{color:var(--text)}
-.detail-actions{display:flex;flex-wrap:wrap;gap:8px;flex:none}
+.detail-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;flex:none}.button[aria-disabled]{opacity:.45}
 .detail-nav{display:flex;gap:24px;padding:0 22px;border-bottom:1px solid var(--border);overflow-x:auto}
 .detail-nav a{padding:16px 2px 13px;color:var(--muted);text-decoration:none;font-size:14px;font-weight:600;white-space:nowrap;border-bottom:2px solid transparent}.detail-nav a:hover{color:var(--text)}.detail-nav a:focus-visible{outline-offset:-2px}
 """ + CURRENT_TAB + """{color:var(--focus);border-color:var(--accent)}
 .detail-panels{padding:24px}.detail-panels section{scroll-margin-top:16px}
 .detail-panels h2{font-size:15px;line-height:1.4;font-weight:700;margin:0 0 10px}.detail-panels h2:not(:first-child){margin-top:24px;padding-top:20px;border-top:1px solid var(--border)}
-.detail-panels p,.detail-panels ol{color:var(--muted);line-height:1.7;overflow-wrap:anywhere;margin:0 0 8px}.detail-panels ol{padding-left:20px}
+.detail-panels p,.detail-panels ol{color:var(--muted);line-height:1.7;overflow-wrap:anywhere;margin:0 0 8px}.detail-panels ol{padding-left:20px}.detail-panels p{white-space:pre-wrap}
 .detail-panels .empty{border:1px dashed var(--border);border-radius:10px;padding:14px;color:var(--faint)}.field .empty{border:0;padding:0}
 .fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:20px 0 0}.field{background:transparent;border:1px solid var(--border);border-radius:10px;padding:18px;min-width:0}.fields h2:not(:first-child),.field h2{margin:0 0 10px;padding:0;border:0}
 .detail-panels dl{display:grid;grid-template-columns:180px minmax(0,1fr);margin:0}.detail-panels dt,.detail-panels dd{padding:10px 0;border-bottom:1px solid var(--border)}
@@ -547,7 +546,7 @@ progress::-webkit-progress-bar{background:var(--soft)}progress::-webkit-progress
 .proposal{display:grid;gap:8px;margin-top:10px;padding:12px;background:var(--sunken);border:1px solid var(--border);border-radius:10px}.proposal p{margin:0;font-size:13px;overflow-wrap:anywhere}.proposal-head{font-weight:700}
 .proposal button,.assistant .composer button[type=submit]:not(.secondary){background:var(--btn-bg);color:var(--btn-fg)}
 .assistant button.secondary{background:var(--btn2-bg);color:var(--btn2-fg);border:1px solid var(--border)}
-.composer{display:grid;grid-template-columns:1fr auto;align-items:end;gap:10px;padding-top:18px;border-top:1px solid var(--border)}.composer textarea{width:100%;min-height:52px;resize:vertical;background:var(--sunken);color:var(--text);border:1px solid var(--border);border-radius:9px;padding:10px 12px;font:inherit;font-size:14px}
+.composer{display:grid;grid-template-columns:1fr auto;align-items:end;gap:10px;padding-top:18px;border-top:1px solid var(--border)}.composer textarea{width:100%;min-height:52px;resize:vertical;background:var(--field);color:var(--text);border:1px solid var(--field-border);border-radius:9px;padding:10px 12px;font:inherit;font-size:14px}
 .composer .hint{margin:0;color:var(--faint);font-size:12px}.shortcuts{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:6px}.shortcuts button{min-height:28px;font-size:12px}.composer .hint{grid-column:1/-1;font-size:11px}.context-line{font-size:12px;line-height:1.5}.context-line code{font-size:11px}.composer textarea{grid-row:2}.composer button[type=submit]{grid-row:2;grid-column:2}.composer .hint{grid-row:3}.chat-clear{text-align:right}
 .via-chat{margin-left:8px;color:var(--focus);font-size:12px;font-weight:600}
 @media(min-width:1280px){.detail-layout.con-asistente{grid-template-columns:minmax(0,1fr) minmax(330px,32%)}.assistant{position:sticky;top:16px;max-height:calc(100vh - 32px);overflow:hidden}.chat-log{flex:1 1 auto;min-height:0;max-height:none;overflow:auto}.chat-log>*,.composer{flex:none}}
@@ -556,15 +555,15 @@ progress::-webkit-progress-bar{background:var(--soft)}progress::-webkit-progress
 @media(max-width:1279px){main{padding:24px 28px 44px}.detail-layout{grid-template-columns:1fr}.data-layout{grid-template-columns:1fr}.rail{grid-template-columns:repeat(2,minmax(0,1fr))}.workspace-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.finding-table th:nth-child(4),.target-cell{display:none}.target-inline{display:block}}
 @media(max-width:959px){.sidebar{display:none}.top-brand{display:block}.top{padding:0 24px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.filters{grid-template-columns:1fr 1fr}.filters .search-field{grid-column:1/-1}.change-cell,.finding-table th:nth-child(5){display:none}}
 @media(max-width:639px){.top{height:auto;min-height:60px;flex-wrap:wrap;padding:10px 16px;gap:12px}.crumbs{order:3;flex-basis:100%}.top-end{margin-left:auto}main{padding:24px 16px 44px}h1,.detail-heading h1{font-size:26px}
-.page-head,.detail-heading{flex-direction:column;align-items:stretch}.metrics{gap:9px}.metric{padding:16px}.metric-value{font-size:28px}.workspace-grid,.rail,.fields,.draft-form{grid-template-columns:1fr}
+.page-head,.detail-heading{flex-direction:column;align-items:stretch}.metrics{gap:9px}.metric{padding:16px}.metric-value{font-size:28px}.workspace-grid,.rail,.fields{grid-template-columns:1fr}
 .panel-head{padding:18px 16px 14px}.filters{grid-template-columns:1fr;padding:0 16px 16px}.filters input,.filters select,.filters button{min-height:44px}.settings summary{width:44px;height:44px}
 .finding-table th:nth-child(2),.severity-cell{display:none}.finding-table th:nth-child(3){width:156px}.finding-table td{padding:14px 10px}.finding-table th:first-child,.finding-table td:first-child{padding-left:16px}.finding-table th:last-child,.finding-table td:last-child{padding-right:12px}.finding-table th:nth-child(6){width:30px}
 .mobile-severity{display:block}.detail-nav{gap:16px;padding:0 16px}.detail-panels{padding:20px 16px}.detail-panels dl{grid-template-columns:1fr}.detail-panels dt{border:0;padding-bottom:0}}
-@media print{.paper-head,.report-left,.report-right>:not(.preview):not(.paper),.report .page-head,.report .eyebrow{display:none!important}.report-grid{display:block}.sidebar,.top,.detail-nav,#asistente{display:none!important}.detail-panels section{display:block!important}.literal pre{max-height:none;overflow:visible}}
+@media print{.report-left,.divisor,.report-right>:not(.preview):not(.paper){display:none!important}.report-grid{display:block}.sidebar,.top,.detail-nav,#asistente{display:none!important}.detail-panels section{display:block!important}.literal pre{max-height:none;overflow:visible}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition:none!important}}
 .comment{padding:14px 0;border-top:1px solid var(--border)}.comment:first-of-type{border-top:0}.comment-meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 6px;color:var(--faint);font-size:12px}
 .comment-text{white-space:pre-wrap;color:var(--text)!important}.comment-actions{display:flex;gap:12px;align-items:center}.comment-actions form{margin:0}.comment-actions a{font-size:13px;font-weight:700}
-.comment-form,.edit-form label,.edit-field{display:grid;gap:8px}.comment-form{margin-top:14px}.comment-form textarea,.edit-form textarea,.edit-form input[type=text]{width:100%;background:var(--sunken);color:var(--text);border:1px solid var(--border);border-radius:9px;padding:10px 12px;font:inherit;font-size:14px}
+.comment-form,.edit-form label,.edit-field{display:grid;gap:8px}.comment-form{margin-top:14px}.comment-form textarea,.edit-form textarea,.edit-form input[type=text]{width:100%;background:var(--field);color:var(--text);border:1px solid var(--field-border);border-radius:9px;padding:10px 12px;font:inherit;font-size:14px}
 .edit-form textarea{min-height:120px;resize:vertical}.edit-form .field textarea{min-height:160px}.edit-form label{color:var(--muted);font-size:13px}
 .edit-bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;position:sticky;bottom:0;padding:14px 24px;background:var(--surface);border-top:1px solid var(--border);border-radius:0 0 14px 14px}
 button.secondary,.edit-form button.secondary,.comment button.secondary{background:var(--btn2-bg);color:var(--btn2-fg);border:1px solid var(--border)}
@@ -572,7 +571,7 @@ button.secondary,.edit-form button.secondary,.comment button.secondary{backgroun
 .metric-group{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center;margin:0;padding:0;border:0}.metric-group legend{float:left;min-width:150px;padding:0;color:var(--muted);font-size:13px;letter-spacing:0;text-transform:none;font-weight:600}
 .metric-group label{display:inline-flex;align-items:center;gap:6px;color:var(--text);font-size:13px}.metric-group input{accent-color:var(--accent);margin:0}
 .cvss-result{margin:0!important;font-weight:700;color:var(--text)!important}.now{margin:6px 0 4px!important;color:var(--warn-text)!important;font-size:13px}
-.paper{padding:16px 18px 20px;background:var(--surface);border:1px solid var(--border);border-radius:14px}.paper-head{display:flex;justify-content:space-between;gap:12px;margin:0 0 14px;color:var(--faint);font-size:11px;letter-spacing:.1em;text-transform:uppercase;font-weight:700}
+.paper{padding:16px 18px 20px;background:var(--surface);border:1px solid var(--border);border-radius:14px}
 .sheet{background:#fff;padding:40px 44px 48px;border-radius:4px;box-shadow:0 2px 14px rgba(0,0,0,.28)}
 @media(max-width:860px){.sheet{padding:22px 18px 28px}}
 """.replace("@@LOGO@@", BRAND_PNG["horizontal-claro"])
@@ -597,13 +596,52 @@ def _accent_css() -> str:
 ACCENT_CSS = _accent_css()
 CSS += DOC_CSS + ACCENT_CSS
 CSS += ".dmarca{display:block;max-width:170px;max-height:36px;width:auto;height:auto}"
+# Specs 023b, 026: figures of the report. Fixed class names only (findings.TAMANOS), always centered; grande never exceeds the image's own size,
+# each size has its own height cap in print (A4 leaves ~265 mm).
+FIGURE_CSS = (".fig{margin:12px auto;break-inside:avoid}.fig img{display:block;margin:0 auto;max-width:100%;height:auto;object-fit:contain}"
+              ".fig figcaption{margin-top:4px;color:#4a554f;font-size:12px;text-align:center}.fig.f-m{width:66%}.fig.f-p{width:40%}"
+              "@media print{.f-p img{max-height:70mm}.f-m img{max-height:110mm}.f-g img{max-height:220mm}}")
+CSS += FIGURE_CSS
+# page only (never in downloads): the checked radio under a figure resizes it at once, before saving; :has() outranks .fig.f-*
+LIVE_SIZE_CSS = (".fig:has(+.tam [value^=peque]:checked){width:40%}.fig:has(+.tam [value=mediana]:checked){width:66%}"
+                 ".fig:has(+.tam [value=grande]:checked){width:auto}")
+CSS += LIVE_SIZE_CSS
+CLIENT_CSS = ".dcliente{display:block;max-width:170px;max-height:48px;width:auto;height:auto;margin-bottom:6px}"
+CSS += CLIENT_CSS
+CSS_MAX_BYTES = 115000  # REQ-RPT-054; 100 000 until spec 027 D9, 104 000 until spec 028 T5, 109 000 until the UI alignment review, 111 000 until spec 029 T2, 113 000 until spec 029 T3 (D12: measured 113 831 B, rounded up to the next thousand, plus 1 000)
+# Spec 027 D11 (T14): «Identidad del reporte» as the mockup draws it: two slots side by side (one column under 480px), the logo in a light framed box
+# with «Cambiar» / «Quitar», the open slot taking the whole width (:has; without it the slot just stays narrow and wraps). Existing variables only.
+CSS += (".identidad{padding:20px;margin:0 0 16px;min-width:0}.id-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 24px}"
+        ".id-slot{min-width:0;font-size:12px}.id-slot+.id-slot{border-left:1px solid var(--border);padding-left:24px}"
+        ".id-slot:has(details[open]){grid-column:1/-1;border-left:0;padding-left:0}.id-grid:has(.id-slot:first-child details[open]) .id-slot+.id-slot{border-left:0;padding-left:0}"
+        ".id-slot h3{margin:0 0 8px;font-size:12px}.id-slot h3 span{font-weight:400;color:var(--muted)}"
+        ".id-row{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start}"
+        ".id-box{display:flex;align-items:center;justify-content:center;flex:none;box-sizing:border-box;width:150px;height:72px;padding:8px;background:#fff;color:#4a554f;border:1px solid var(--border);border-radius:10px}"
+        ".id-box .dlogo{width:100%;height:100%}.id-box .dmarca,.id-box .dcliente{max-width:100%;max-height:100%;margin:0}"
+        ".id-actions{display:grid;gap:8px;flex:1 1 110px;min-width:0;align-content:start}.id-slot:has(details[open]) .id-actions{flex-basis:100%}"
+        ".id-actions>button,.id-actions>form>button,.id-change>summary{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:32px;padding:0 12px;box-sizing:border-box;font-size:12px;font-weight:700;width:max-content;max-width:100%;margin:0}"
+        ".id-change>summary{list-style:none;cursor:pointer;background:var(--btn2-bg);color:var(--btn2-fg);border:1px solid var(--border);border-radius:9px;width:max-content;max-width:100%}"
+        ".id-change>summary::-webkit-details-marker{display:none}.id-actions form{margin:0}"
+        ".id-list{list-style:none;margin:10px 0;padding:0;display:grid;gap:6px}.id-item{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;min-width:0}"
+        ".id-item>button{display:flex;align-items:center;gap:8px;flex:1 1 140px;min-width:0;min-height:36px;padding:4px 10px;text-align:left;font-size:12px;"
+        "background:var(--btn2-bg);color:var(--btn2-fg);border:1px solid var(--border);border-radius:9px}"
+        ".id-item>button[aria-pressed=true]{background:var(--accent-soft);color:var(--focus);border-color:var(--focus)}.id-item>button span{min-width:0;overflow-wrap:anywhere}"
+        ".id-item .dmarca{flex:none;max-width:56px;max-height:24px;padding:2px;background:#fff;border-radius:4px}"
+        ".id-del{display:flex;align-items:center;gap:8px;margin:0;flex:none}.id-del label{display:flex;align-items:center;gap:4px;font-size:11px;font-weight:400}.id-del button{min-height:30px;padding:0 10px;font-size:12px}"
+        ".id-up{display:grid;gap:8px;max-width:340px;margin:10px 0 0}.id-up label{display:grid;gap:4px;min-width:0;font-size:11px;font-weight:700}"
+        ".id-up input{box-sizing:border-box;max-width:100%;min-width:0}.id-up button{justify-self:start;min-height:34px;font-size:12px}.id-up input[type=file]{min-height:0;padding:6px 8px;font-size:12px}.id-del button{display:inline-flex;align-items:center;gap:6px}"
+        ".id-up input[type=text]{min-height:36px;padding:0 10px;background:var(--field);color:var(--text);border:1px solid var(--field-border);border-radius:9px;font:inherit;font-size:13px}"
+        "input[type=file]::file-selector-button{margin-right:8px;padding:4px 10px;background:var(--btn2-bg);color:var(--btn2-fg);border:1px solid var(--border);border-radius:7px;font:inherit;font-size:12px;cursor:pointer}"
+        ".id-hint,.id-slot>p{margin:8px 0 0;color:var(--muted);font-size:11px}.id-actions>.id-pending{margin:0;color:var(--focus);font-size:12px;font-weight:700}.id-slot .notice{font-size:12px;overflow-wrap:anywhere}"
+        "@container ed (max-width:519px){.id-grid{grid-template-columns:minmax(0,1fr)}.id-slot+.id-slot{border-left:0;padding-left:0;border-top:1px solid var(--border);padding-top:14px}}")
+CSS += ".tam{display:flex;flex-wrap:wrap;justify-content:center;gap:2px 14px;margin:-6px 0 12px;font-size:12px;color:#4a554f}.tam label{display:flex;align-items:center;gap:4px;cursor:pointer}"
 CSS += (".gal-up{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:0 0 18px}"
         ".gal{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:16px;margin:0;padding:0;list-style:none}"
         ".gal>li{display:grid;gap:8px;align-content:start;padding:12px;border:1px solid var(--border);border-radius:10px;background:var(--surface)}"
         ".gal img{display:block;width:100%;height:150px;object-fit:contain;background:var(--sunken);border-radius:6px}"
         ".gal dl{display:grid;grid-template-columns:auto 1fr;gap:2px 8px;margin:0;font-size:12px;overflow-wrap:anywhere}.gal dt{color:var(--faint)}.gal dd{margin:0}"
         ".gal form{display:grid;gap:6px;font-size:12px}"
-        ".evi{display:grid;gap:8px}.evi-q{display:flex;gap:8px;align-items:center;font-size:13px}.evi-q span{color:var(--faint)}"
+        ".evi{display:grid;gap:8px}.evi-q{display:flex;gap:8px;align-items:center;font-size:13px}.evi-q span{color:var(--faint)}.evi-p input[type=text]{width:100%}"
         ".adjuntar summary{cursor:pointer;font-weight:700}.adj-op{display:flex;align-items:center;gap:8px;margin:6px 0}.adj-op img{width:72px;height:54px;object-fit:contain;background:var(--sunken)}"
         ".comment .captura{margin:8px 0 0}.captura{margin:0 0 12px}.ampliar summary{list-style:none;cursor:zoom-in}.ampliar img{max-width:200px;max-height:120px;object-fit:contain;background:var(--sunken);border-radius:6px}"
         ".ampliar[open] img{max-width:100%;max-height:none}")
@@ -620,18 +658,424 @@ def fold_css(prefix: str) -> str:
 
 CSS += ("@media(min-width:960px) and (max-width:1279px){" + fold_css(":root:not(.barra-abierta)") + "}"
         "@media(min-width:960px){" + fold_css(":root.barra-plegada") + "}\n")
+PAPER_CLASS = {"a4": "p-a4", "carta": "p-carta"}  # spec 029 D7: the sheet's class, from the fixed table of papers
+# spec 029 D7: the sheet at its real width fits the panel by @container steps (the same in Chromium and Firefox, which takes no calc() of lengths in zoom):
+# ("w", px, z) = a content box at most px wide takes z (it fits a Carta sheet, the wider, with 2 px to spare); ("h", px, z) = the page mode also takes z
+# when the box is at most px high (an A4 page, the taller). Each step is 0.9 of the one before; the last matching rule wins, so the page mode gets the smaller.
+ZOOM_LEVELS = (1, .9, .81, .73, .66, .59, .53, .48, .43, .39, .35, .31)
+ZOOM_STEPS = [step for big, small in zip(ZOOM_LEVELS, ZOOM_LEVELS[1:]) for step in (("w", round(816 * big) + 2, small), ("h", round(1123 * big) + 2, small))]
+EDITOR_CSS = (
+    "[hidden]{display:none!important}"
+    # spec 029 D2: the editor folds as one <details>; its summary is the head «Editor» (and folded, the «›» strip); the two grids follow the editor's width
+    ".editor>summary{display:flex;align-items:center;gap:8px;min-height:44px;padding:0 4px;list-style:none;cursor:pointer;font-weight:700;border-bottom:1px solid var(--border)}"
+    ".editor>summary::-webkit-details-marker{display:none}.editor>summary:focus-visible{outline-offset:-2px}.ed-t{flex:1}.ed-c{color:var(--focus);font-size:20px;line-height:1}.editor[open] .ed-c{transform:scaleX(-1)}"
+    ".editor-body{container:ed/inline-size;padding:12px 0 0}.divisor{display:none}.report-grid:has(.editor[open]) .ed-abrir{display:none}.ed-abrir{display:inline-flex;align-items:center;gap:4px;align-self:center;margin-right:12px}.report-right:fullscreen .ed-abrir{display:none}"
+    ".bloque{margin:0 0 12px;background:var(--surface);border:1px solid var(--border);border-radius:14px}"
+    ".bloque>summary,.fila summary{display:flex;align-items:center;gap:10px;cursor:pointer;list-style:none;font-weight:700}"
+    ".bloque>summary::-webkit-details-marker,.fila summary::-webkit-details-marker{display:none}"
+    ".bloque>summary{min-height:52px;padding:0 16px;font-size:14px;border-radius:14px}.bloque>summary:hover{background:var(--soft)}"
+    ".bloque>summary>span:first-of-type,.fila summary>span:first-of-type,.fila-t>span:first-child{flex:1;min-width:0;overflow-wrap:break-word;hyphens:auto}"
+    ".bloque>summary>.ico{color:var(--muted)}"
+    ".bloque>summary::after,.fila summary::after{content:\"\";flex:none;width:7px;height:7px;margin:0 3px 3px 4px;border:solid var(--muted);border-width:0 2px 2px 0;transform:rotate(45deg);transition:transform .15s}"
+    ".bloque[open]>summary::after,.fila details[open]>summary::after{margin-bottom:-3px;transform:rotate(-135deg)}"
+    ".bloque-c{padding:2px 16px 16px}.bloque .identidad{padding:0;margin:0}.bloque ul.inc{margin:0;padding:0;list-style:none;display:grid;gap:8px;background:none;border:0}"
+    ".inc li{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;font-size:13px;overflow-wrap:anywhere}.fila-ayuda{margin:10px 0 0;color:var(--muted);font-size:12px}"
+    ".cfg-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 14px;align-items:start}"
+    ".cfg-field,.cfg-grid>label{display:grid;gap:5px;min-width:0;color:var(--muted);font-size:11px;font-weight:700}"
+    ".cfg-grid input[type=text],.fila textarea{width:100%;background:var(--field);color:var(--text);border:1px solid var(--field-border);border-radius:9px;font:inherit;font-size:14px;font-weight:400}"
+    ".cfg-grid input[type=text]{min-height:38px;padding:0 12px;text-overflow:ellipsis}"
+    "@container ed (max-width:359px){.cfg-grid{grid-template-columns:minmax(0,1fr)}}"
+    ".filas{list-style:none;margin:0;padding:0;display:grid;gap:8px}"
+    ".fila{position:relative;padding:0 12px;background:var(--surface);border:1px solid var(--border);border-radius:10px}"
+    ".fila summary,.fila-t{min-height:42px;padding-right:76px;font-size:14px}.fila-t{display:flex;align-items:center;gap:10px;font-weight:700}.asa~details,.asa~.fila-t{margin-left:22px}"
+    ".fila summary>.ico{color:var(--muted)}.fila textarea{display:block;min-height:120px;margin:2px 0 10px;padding:10px 12px;resize:vertical}"
+    ".fila-nota{margin:0 0 10px;color:var(--faint);font-size:12px}.fila:has([data-ficha-viva]:not([hidden])) .fila-nota{display:none}.fila.fija{background:var(--sunken)}"
+    ".mover{position:absolute;right:10px;top:6px;display:flex;gap:4px}.mover button{min-width:30px;min-height:30px;padding:0;background:var(--btn2-bg);color:var(--btn2-fg);border:1px solid var(--border);font-size:14px}"
+    ".mover button:disabled{opacity:.4;cursor:default}.asa{position:absolute;left:6px;top:8px;padding:4px;color:var(--faint);font-size:18px;line-height:1;cursor:grab;user-select:none}"
+    ".chip{display:inline-flex;align-items:center;gap:5px}.chip .ico{width:13px;height:13px}.chip-completado{background:var(--accent-soft);border-color:var(--focus);color:var(--focus)}"
+    ".chip-edicion{background:var(--notice-bg);border-color:var(--notice-border);color:var(--warn-text)}"
+    ".bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 16px;margin:0 0 14px}.bar-tools,.vista-js,.zoom{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.zoom{gap:0;border:1px solid var(--border);border-radius:9px;overflow:hidden}"
+    ".tabs{display:flex;gap:18px}.tabs a{display:inline-flex;align-items:center;gap:7px;padding:8px 2px;color:var(--muted);font-size:14px;font-weight:600;text-decoration:none;border-bottom:2px solid transparent}"
+    ".tabs a[aria-current],.report-right:has(#fuera:target) :is(.tabs,.pv-mas) a[href$=fuera],.report-right:has(#fuera:target) .pv-mas>summary{color:var(--focus);font-weight:700;border-color:var(--accent)}"
+    ".report-right:has(#fuera:target) .tabs a[href$=previa]{color:var(--muted);font-weight:600;border-color:transparent}"
+    ".report-right:has(#fuera:target) :is(.paper,.preview,.empty-state,.bar-tools>:not(.pv-prov,.pv-mas)),.report-right:not(:has(#fuera:target)) .fuera{display:none}"
+    ".segmented button{min-height:0;padding:5px 11px;border:0;border-radius:7px;background:transparent;color:var(--muted);font-size:12px}.segmented button[aria-pressed=true]{background:var(--accent-soft);color:var(--focus)}"
+    ".vista-js button,.ed-abrir{min-width:32px;min-height:30px;padding:0 9px;background:var(--btn2-bg);color:var(--btn2-fg);border:1px solid var(--border);border-radius:9px;font-size:12px}.zoom button{border:0;border-radius:0}.zoom button:focus-visible{outline-offset:-2px}"
+    # spec 029 D7: the sheet at its real size (the class comes from the fixed table of papers), centred by margins so a zoom over the panel still reaches its left edge;
+    # «ajustar al ancho» by default (--a), «ajustar página» with data-modo=pagina (--p), a fixed scale with data-escala (the script sets one of them)
+    ".paper{overflow:auto;container:pv/inline-size}.sheet{box-sizing:border-box;width:210mm;margin-inline:auto;zoom:var(--a,1)}.sheet.p-carta{width:8.5in}"
+    ".paper[data-modo=pagina] .sheet{zoom:var(--p,1)}.report-right:fullscreen{padding:20px;overflow:auto;background:var(--bg)}"
+    + "".join(f'.paper[data-escala="{n}"] .sheet{{zoom:{n / 100:g}}}' for n in (50, 75, 90, 100, 110, 125, 150))
+    + "".join(f"@container pv (max-width:{px}px){{.sheet{{--a:{z:g};--p:{z:g}}}}}" if axis == "w" else f"@container pv (max-height:{px}px){{.sheet{{--p:{z:g}}}}}"
+              for axis, px, z in ZOOM_STEPS)
+    # spec 029 D6: the provenance drawer (a native popover: no display of ours but open), its hashes selected at one click
+    + "#procedencia{box-sizing:border-box;inset:0 0 0 auto;width:min(520px,100vw);height:100dvh;max-height:none;margin:0;padding:18px 20px;overflow:auto;"
+    "background:var(--surface);color:var(--text);border:0;border-left:1px solid var(--border);font-size:13px}#procedencia::backdrop{background:rgba(0,0,0,.35)}"
+    "#procedencia p{margin:0 0 10px;overflow-wrap:anywhere}#procedencia code{user-select:all;overflow-wrap:anywhere}.cajon-h{display:flex;align-items:center;justify-content:space-between;gap:12px}"
+    ".cajon-ctx{color:var(--muted)}.pv-prov .chip{padding:1px 6px}.pv-prov{display:inline-flex;align-items:center;gap:6px;box-sizing:border-box;height:32px;min-height:32px;padding:0 9px;background:var(--btn2-bg);color:var(--btn2-fg);border:1px solid var(--border);border-radius:9px;font-size:12px}"
+    ".pv-mas summary{box-sizing:border-box;width:32px;height:32px}.pv-mas .menu{justify-items:start}.pv-mas .menu>a{display:flex;align-items:center;gap:7px;white-space:nowrap;font-size:13px}.settings.mas summary{font-size:20px;line-height:1}.settings.mas .menu{width:auto;min-width:170px;gap:8px;padding:10px}.menu a.button{justify-content:flex-start}"
+    ".id-elegir{display:flex;flex-direction:column;gap:6px;width:150px;height:auto;min-height:72px;border-style:dashed;cursor:pointer}"
+    ".id-row>.id-up{position:relative;margin:0}.id-file{position:absolute;top:0;left:0;width:1px;height:1px;opacity:0;overflow:hidden}"
+    ".id-up:has(.id-file:focus-visible) .id-elegir{outline:2px solid var(--focus);outline-offset:2px}.id-up .adj-op{flex-wrap:wrap}"
+    "@media(min-width:1100px){"
+    ".app:has(.report-grid){height:100dvh;min-height:0;overflow:hidden}.shell:has(.report-grid){display:flex;flex-direction:column;height:100dvh;min-height:0}"
+    "main:has(>.report){flex:1;min-height:0;display:flex;flex-direction:column}.report{flex:1;min-height:0;display:flex;flex-direction:column}"
+    ".report-grid{flex:1;min-height:0;container-type:inline-size;grid-template-columns:auto auto minmax(0,1fr);align-items:stretch;gap:0}"
+    # spec 029 D3: only technical minimums (editor 320 px, preview 400 px + the 6 px separator); without JS the resize corner, with it the separator
+    ".report-left{position:relative;width:40cqw;min-width:320px;max-width:calc(100cqw - 406px);resize:horizontal;overflow:hidden;box-sizing:border-box;border-right:1px solid var(--border)}"
+    ".report-left,.report-right{min-height:0;height:100%}.report-right{grid-column:-2}main:has(>.report){padding:0}"
+    # the scroll body is positioned inside the <details>: folding keeps its scrollTop (measured; with display:flex on the details it was lost)
+    ".editor{position:absolute;inset:0}.editor>summary{box-sizing:border-box;height:44px;padding:0 16px}.editor-body{position:absolute;inset:44px 0 0;overflow-y:auto;padding:16px;scrollbar-gutter:stable}"
+    ".report-left:has(>.editor:not([open])){width:40px!important;min-width:0;max-width:none;resize:none}"
+    ".editor:not([open])>summary{height:100%;flex-direction:column;padding:12px 0;border:0}.editor:not([open]) .ed-t{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}"
+    ".divisor{display:block;width:6px;cursor:col-resize;touch-action:none;background:linear-gradient(var(--border),var(--border)) 50%/1px 100% no-repeat}.divisor:hover,.divisor:focus-visible{background-color:var(--soft)}"
+    ".report-grid:has(>.divisor:not([hidden])) .report-left{resize:none;border-right:0}.report-grid:has(.editor:not([open]))>.divisor{display:none}"
+    ".editor-body,.report-right>:is(.paper,.preview,.fuera){scrollbar-width:thin;scrollbar-color:var(--faint) transparent;overscroll-behavior:contain}"
+    ".report-right{box-sizing:border-box;display:flex;flex-direction:column;overflow:hidden;padding:0 16px;background:var(--canvas);container:vp/inline-size}"
+    ".report-right>*{flex:none}.report-right>:is(.paper,.preview,.fuera){flex:1 1 auto;min-height:0;overflow:auto}"
+    ".report-right>.paper{padding:0 0 16px;border:0;border-radius:0;background:none;container-type:size}.bar-n{align-self:center;color:var(--faint);font-size:12px;white-space:nowrap}"
+    ".report-right>.bar{margin:0 0 14px;padding:0;height:44px;flex-wrap:nowrap;align-items:stretch;gap:0 10px;border-bottom:1px solid var(--border)}"
+    ".report-right>.bar>.tabs>a{padding:0 2px;margin-bottom:-1px}.report-right>.bar>.bar-tools{align-self:center;margin-left:auto;flex-wrap:nowrap;gap:6px}"
+    ".report-right>.bar>:is(.tabs,.bar-tools),.bar-tools>*{flex:none;flex-wrap:nowrap}.report-right>.bar>.tabs .ico{display:none}"
+    ".report-right>.bar>.bar-n{flex:0 1 auto;min-width:0;max-height:42px;overflow:hidden;white-space:normal;line-height:14px;font-size:11px}"
+    # the count is the only part that gives way: where it would be cut into pieces it leaves (folded or wider it is back; it stays in the DOM)
+    "@container vp (max-width:659px){.report-right>.bar>.bar-n,.pv-prov .chip{display:none}}"
+    ".report-right:fullscreen{padding:0 20px 20px;border:0;border-radius:0}.retenida{top:calc(100% + 50px)}}"
+    ".id-grid{container-type:inline-size}.id-actions{flex:1 1 100%}@container (min-width:600px){.id-actions{flex:1 1 98px}}"
+    ".id-box,.id-elegir{max-width:100%}.id-slot h3{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.id-up button{min-height:32px}"
+    "@media screen{.report-right .sheet{outline:1px solid var(--border);outline-offset:-1px}}"
+    ".bar-tools .segmented{padding:2px;box-sizing:border-box;height:32px;align-items:stretch}.bar-tools .segmented a,.bar-tools .segmented button{padding:0 7px;display:inline-flex;align-items:center}"
+    ".bar-tools .zoom{box-sizing:border-box;height:32px}.bar-tools .zoom button{min-height:0;height:100%}.vista-js [data-completa]{box-sizing:border-box;height:32px;min-height:32px}"
+    "@media print{.paper{display:block!important;overflow:visible}.sheet{zoom:1!important;width:auto!important}.tam{display:none}}"
+    "@media(prefers-reduced-motion:reduce){.bloque>summary::after,.fila summary::after{transition:none}}\n")
+CSS += EDITOR_CSS
 CSS_HASH = base64.b64encode(hashlib.sha256(CSS.encode()).digest()).decode()
 CSP = (f"default-src 'none'; style-src 'sha256-{CSS_HASH}'; font-src data:; img-src 'self' data:; form-action 'self'; "
        "base-uri 'none'; frame-ancestors 'none'")
 
 
-# The only script of the module (spec 024, REQ-RPT-071): warns before leaving the report page with an unsaved draft. It runs
-# only because the CSP of /w/<ws>/reporte pins its sha256; it reads and sends nothing.
-UNSAVED_JS = ('(()=>{const f=document.getElementById("borrador");if(!f)return;let d=f.hasAttribute("data-sin-guardar");'
-              'f.addEventListener("input",()=>{d=true});f.addEventListener("submit",()=>{d=false});'
-              'addEventListener("beforeunload",e=>{if(d){e.preventDefault();e.returnValue=""}})})()')
-UNSAVED_JS_HASH = base64.b64encode(hashlib.sha256(UNSAVED_JS.encode()).digest()).decode()
-CSP_REPORT = CSP + f"; script-src 'sha256-{UNSAVED_JS_HASH}'"
+# The only script of the module (spec 024, REQ-RPT-071; spec 025 grows it): one text, pinned by its sha256 in CSP_JS and served only on
+# the list, the detail, «Adjuntos» and the report. It draws nothing from the server and sends nothing: every part wakes up only if its
+# data-… hook is in the page, and with the script off every form and link keeps working as plain HTML.
+PAGE_JS = r"""(() => {
+const all = selector => [...document.querySelectorAll(selector)];
+const dirty = form => form.hasAttribute("data-sin-guardar") || [...form.elements].some(field =>
+  field.type === "file" ? field.files.length > 0
+  : field.type === "checkbox" || field.type === "radio" ? field.checked !== field.defaultChecked
+  : field.defaultValue !== undefined && field.value !== field.defaultValue);
+const clock = seconds => Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+
+let sending = null;
+const sent = new Set();
+let release = () => {};
+const unlock = () => { sent.clear(); sending = null; release(); release = () => {}; };
+
+const wait = form => setTimeout(() => {
+  if (sending !== form) return;
+  const limit = Number(form.dataset.tope);
+  const fields = [...form.elements];
+  for (const field of fields) field.disabled = true;
+  const note = form.querySelector(".hint");
+  const idle = note.textContent;
+  note.setAttribute("role", "status");
+  const stop = document.createElement("button");
+  stop.className = "secondary";
+  stop.type = "button";
+  stop.textContent = "Detener";
+  form.append(stop);
+  const started = Date.now();
+  const tick = () => { note.textContent = "Consultando al Provider… " + clock(Math.min(limit, Math.floor((Date.now() - started) / 1000))) + " / " + clock(limit); };
+  tick();
+  const timer = setInterval(tick, 1000);
+  release = () => { clearInterval(timer); note.textContent = idle; note.removeAttribute("role"); stop.remove(); for (const field of fields) field.disabled = false; };
+  stop.addEventListener("click", () => { window.stop(); unlock(); });
+}, 0);
+
+document.addEventListener("submit", event => {
+  const form = event.target;
+  if (sent.has(form)) { event.preventDefault(); return; }
+  sent.add(form);
+  sending = form;
+  if (form.hasAttribute("data-espera")) wait(form);
+});
+document.addEventListener("keydown", event => { if (event.key === "Escape") unlock(); });
+addEventListener("beforeunload", event => {
+  if (all("form[data-guard]").some(form => form !== sending && dirty(form))) { event.preventDefault(); event.returnValue = ""; unlock(); }  // «Quedarse» cancels the send: never leave it locked
+});
+
+const fileInput = node => (node.closest("form") || document.querySelector("form.gal-up"))?.querySelector("input[type=file][data-max-archivos]");
+const boxes = new Map();
+const draw = (input, alerts) => {
+  boxes.get(input)?.remove();
+  const box = document.createElement("div");
+  for (const text of alerts) {
+    const alert = document.createElement("p");
+    alert.className = "notice";
+    alert.setAttribute("role", "alert");
+    alert.textContent = text;
+    box.append(alert);
+  }
+  for (const file of input.files) {
+    const row = document.createElement("div");
+    row.className = "adj-op";
+    const picture = document.createElement("img");
+    picture.alt = file.name;
+    const reader = new FileReader();
+    reader.addEventListener("load", () => { picture.src = reader.result; });
+    reader.readAsDataURL(file);
+    const label = document.createElement("span");
+    label.textContent = file.name + " · " + Math.round(file.size / 102.4) / 10 + " KiB";
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "quitar";
+    remove.addEventListener("click", () => take(input, [...input.files].filter(kept => kept !== file), []));
+    row.append(picture, label, remove);
+    box.append(row);
+  }
+  if (box.childElementCount) { input.after(box); boxes.set(input, box); } else boxes.delete(input);
+  const holder = input.closest("details");
+  if (holder && input.files.length) holder.open = true;
+};
+const take = (input, kept, incoming) => {
+  const most = Number(input.dataset.maxArchivos);
+  const bytes = Number(input.dataset.maxBytes);
+  const files = [...kept];
+  const alerts = [];
+  for (const file of incoming) {
+    if (!/^image\/(png|jpeg)$/.test(file.type)) alerts.push("«" + file.name + "» no es PNG ni JPEG");
+    else if (file.size > bytes) alerts.push("«" + file.name + "» pesa más de " + bytes / 1048576 + " MiB");
+    else if (files.length >= most) alerts.push("«" + file.name + "» no entra: máximo " + most + " archivos por envío");
+    else files.push(file);
+  }
+  const transfer = new DataTransfer();
+  for (const file of files) transfer.items.add(file);
+  input.files = transfer.files;
+  draw(input, alerts);
+};
+document.addEventListener("change", event => { if (event.target.matches("input[type=file][data-max-archivos]")) take(event.target, [], [...event.target.files]); });
+document.addEventListener("paste", event => {
+  const images = [...event.clipboardData.files].filter(file => file.type.startsWith("image/"));
+  const input = images.length && fileInput(event.target);
+  if (!input) return;
+  event.preventDefault();
+  take(input, input.files, images);
+});
+const carriesFiles = event => [...event.dataTransfer.types].includes("Files");
+document.addEventListener("dragover", event => { if (carriesFiles(event)) event.preventDefault(); });
+document.addEventListener("drop", event => {
+  if (!carriesFiles(event)) return;
+  event.preventDefault();
+  const input = event.target.closest("form")?.querySelector("input[type=file][data-max-archivos]");
+  if (input) take(input, input.files, [...event.dataTransfer.files]);
+});
+
+const needed = { confirmed: "corroboracion", needs_validation: "bloqueo", remediated: "retest" };
+const demand = radio => { for (const area of radio.form.querySelectorAll("textarea[data-requerido]")) area.required = needed[radio.value] === area.name; };
+document.addEventListener("change", event => { if (event.target.name === "estado") demand(event.target); });
+for (const radio of all('input[name="estado"]:checked')) demand(radio);
+
+const held = document.querySelector("[data-retenida]");
+const lock = on => { for (const link of all("a[data-descarga]")) { if (on) link.setAttribute("aria-disabled", "true"); else link.removeAttribute("aria-disabled"); } };
+document.addEventListener("click", event => {
+  const draft = document.getElementById("borrador");
+  if (!held || !event.target.closest("a[data-descarga]") || !draft || !dirty(draft)) return;
+  event.preventDefault();
+  lock(true);
+  held.removeAttribute("hidden");
+});
+document.addEventListener("input", event => {
+  const draft = document.getElementById("borrador");
+  if (!held || event.target.form !== draft) return;
+  lock(dirty(draft));  // a dirty draft shows its downloads disabled before any click (spec 029 D5)
+  if (!dirty(draft)) held.setAttribute("hidden", "");
+});
+document.addEventListener("keydown", event => { if (held && event.key === "Escape") held.setAttribute("hidden", ""); });
+
+const stamp = document.querySelector("time[data-guardado]");
+const saidAt = stamp ? Date.parse(stamp.getAttribute("datetime")) : NaN;
+const ago = () => {
+  const minutes = Math.floor((Date.now() - saidAt) / 60000);
+  stamp.textContent = minutes < 1 ? "hace instantes" : minutes < 60 ? "hace " + minutes + " min" : minutes < 1440 ? "hace " + Math.floor(minutes / 60) + " h" : "hace " + Math.floor(minutes / 1440) + " d";
+};
+if (saidAt > 0) { ago(); setInterval(ago, 60000); }
+
+document.addEventListener("input", event => {
+  const row = event.target.closest("[data-fila]");
+  const spare = row && row.querySelector("[data-ficha-viva]");  // a row the server drew «En edición» has no spare chip: it stays as drawn
+  if (!spare) return;
+  const changed = event.target.value !== event.target.defaultValue;
+  for (const [chip, on] of [[spare, changed], [row.querySelector("[data-ficha]"), !changed]]) { if (on) chip.removeAttribute("hidden"); else chip.setAttribute("hidden", ""); }
+});
+
+let moving = null, start = -1;
+for (const row of all("[data-fila]")) {
+  const grip = document.createElement("span");
+  grip.className = "asa";
+  grip.textContent = "⠿";
+  grip.setAttribute("draggable", "true");
+  grip.setAttribute("aria-hidden", "true");
+  row.prepend(grip);
+}
+document.addEventListener("dragstart", event => {
+  if (event.target.className !== "asa") return;
+  moving = event.target.parentNode;
+  start = [...moving.parentNode.children].indexOf(moving);
+  event.dataTransfer.setData("text/plain", "");  // Firefox starts no drag without data
+});
+document.addEventListener("dragover", event => {
+  const over = moving && event.target instanceof Element && event.target.closest("[data-fila]");
+  if (!over || over.parentNode !== moving.parentNode) return;
+  event.preventDefault();
+  const box = over.getBoundingClientRect();
+  if (over !== moving) { if (event.clientY < box.top + box.height / 2) over.before(moving); else over.after(moving); }
+});
+document.addEventListener("drop", event => {
+  if (!moving) return;
+  event.preventDefault();
+  const row = moving;
+  moving = null;  // sent here, not on dragend: a browser may skip dragend once the source node moved
+  const send = [...row.parentNode.children].indexOf(row) !== start && row.querySelector("[data-soltar]");
+  if (send) send.form.requestSubmit(send);
+});
+document.addEventListener("dragend", () => {
+  if (!moving) return;
+  const row = moving, list = row.parentNode;
+  moving = null;
+  const place = [...list.children].filter(child => child !== row)[start];
+  if (place) place.before(row); else list.append(row);
+});
+
+const pane = document.getElementById("vista-previa");
+const tools = document.querySelector("[data-vista-js][hidden]");
+if (pane && tools) {
+  tools.removeAttribute("hidden");
+  const paper = pane.querySelector(".paper");
+  const sheet = paper && paper.querySelector(".sheet");
+  const shown = tools.querySelector('[data-zoom="0"]');
+  const levels = [50, 75, 90, 100, 110, 125, 150];
+  let label = "Ancho";
+  if (sheet && shown) for (const button of tools.querySelectorAll("[data-zoom]")) button.addEventListener("click", () => {
+    const step = +button.getAttribute("data-zoom");
+    const now = Math.round(sheet.getBoundingClientRect().width / (sheet.matches(".p-carta") ? 816 : 793.7) * 100);  // 210 mm or 8.5 in at 96 px per inch
+    const next = step < 0 ? levels.filter(n => n < now - 2).pop() || levels[0] : levels.filter(n => n > now + 2)[0] || levels[levels.length - 1];
+    label = step ? next + "%" : label === "Ancho" ? "Página" : "Ancho";
+    paper.removeAttribute("data-escala");
+    paper.removeAttribute("data-modo");
+    if (step) paper.setAttribute("data-escala", next);
+    else if (label === "Página") paper.setAttribute("data-modo", "pagina");
+    shown.textContent = label;
+  });
+  tools.querySelector("[data-completa]").addEventListener("click", () => { if (document.fullscreenElement) document.exitFullscreen(); else pane.requestFullscreen(); });
+}
+
+const draft = document.getElementById("borrador");
+const said = document.querySelector(".top .estado");
+const chips = [said, document.querySelector("[data-estado-sucio]"), document.querySelector("[data-estado-guardando]")];
+const state = on => { for (const chip of chips) { if (chip === on) chip.removeAttribute("hidden"); else chip.setAttribute("hidden", ""); } };
+if (draft && chips.every(Boolean)) {
+  if (!draft.hasAttribute("data-sin-guardar")) document.addEventListener("input", event => { if (event.target.form === draft) state(dirty(draft) ? chips[1] : said); });
+  document.addEventListener("submit", event => { if (!event.defaultPrevented && event.target === draft && event.submitter && event.submitter.value === "guardar") state(chips[2]); });
+  addEventListener("beforeunload", event => { if (event.defaultPrevented) state(dirty(draft) ? chips[1] : said); });  // «Quedarse» cancels the save: the saving chip never stays
+}
+
+const editor = document.getElementById("editor");
+const divider = document.querySelector("[data-divisor]");
+const opener = document.querySelector("[data-editor-abrir]");
+if (editor && divider && opener) {
+  const left = editor.parentNode, grid = left.parentNode;
+  const memo = "editor:";
+  let chosen = 0, from = null, base = 0;
+  const keep = folded => {
+    try { sessionStorage.setItem(memo, JSON.stringify({ w: chosen, c: folded ? 1 : 0 })); } catch { /* storage blocked: the width is only a convenience */ }
+  };
+  const mark = width => {
+    const room = grid.clientWidth;
+    divider.setAttribute("aria-valuemin", Math.round(320 / room * 100));
+    divider.setAttribute("aria-valuemax", Math.round((room - 400 - divider.offsetWidth) / room * 100));
+    divider.setAttribute("aria-valuenow", Math.round(width / room * 100));
+  };
+  const size = wanted => {
+    const most = grid.clientWidth - 400 - divider.offsetWidth;
+    chosen = Math.round(Math.min(most, wanted < 320 ? 320 : wanted));
+    left.style.width = chosen + "px";
+    mark(chosen);
+  };
+  divider.removeAttribute("hidden");
+  opener.removeAttribute("hidden");
+  let saved = null;
+  try { saved = JSON.parse(sessionStorage.getItem(memo)); } catch { /* storage blocked or not JSON: the defaults */ }
+  if (saved && Number.isInteger(saved.w) && saved.w > 0) chosen = saved.w;
+  if (chosen && divider.offsetWidth) size(chosen); else mark(left.getBoundingClientRect().width);
+  if (saved && saved.c === 1 && !document.querySelector(".editor-body > [role=alert], #identidad-p[open]") && !location.hash.startsWith("#fila-")) editor.open = false;
+  divider.addEventListener("pointerdown", event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    from = event.clientX;
+    base = left.getBoundingClientRect().width;
+  });
+  document.addEventListener("pointermove", event => {
+    if (from === null) return;
+    if (!event.buttons) { from = null; keep(false); return; }  // the release happened where no pointerup reached the page
+    size(base + event.clientX - from);
+  });
+  document.addEventListener("pointerup", () => { if (from !== null) { from = null; keep(false); } });
+  divider.addEventListener("keydown", event => {
+    const now = left.getBoundingClientRect().width;
+    const to = event.key === "ArrowLeft" ? now - 16 : event.key === "ArrowRight" ? now + 16 : event.key === "Home" ? 320 : event.key === "End" ? grid.clientWidth : null;
+    if (to === null) return;
+    event.preventDefault();
+    size(to);
+    keep(false);
+  });
+  document.addEventListener("click", event => {
+    if (event.target.closest("#editor > summary")) keep(editor.open);  // the toggle comes after the click: open now means folded next
+    else if (event.target.closest("[data-editor-abrir]")) { editor.open = true; keep(false); editor.querySelector("summary").focus(); }
+  });
+}
+
+addEventListener("load", () => {
+  const log = document.querySelector(".chat-log");
+  const mine = all(".chat-log .msg-user").pop();
+  if (mine) log.scrollTop += mine.getBoundingClientRect().top - log.getBoundingClientRect().top;
+  if (location.hash === "#asistente") {
+    const question = document.querySelector(".composer textarea");
+    if (question) question.focus({ preventScroll: true });
+  }
+});
+
+const here = location.pathname.match(/^\/w\/([A-Za-z0-9][A-Za-z0-9._-]{0,30})\/(?:f\/([1-9][0-9]{0,9}))?/);
+if (here) {
+  const key = "lista:" + here[1];
+  const lines = all("a.finding-title").map(link => Number(link.getAttribute("href").split("/").pop()));
+  if (lines.length) {
+    try { sessionStorage.setItem(key, JSON.stringify({ q: location.search, f: lines })); } catch { /* storage blocked: the triage links are optional */ }
+  } else if (here[2]) {
+    let photo = null;
+    try { photo = JSON.parse(sessionStorage.getItem(key)); } catch { /* storage blocked or not JSON: no triage links */ }
+    if (photo && /^(\?[A-Za-z0-9_.~%+=&-]*)?$/.test(photo.q) && Array.isArray(photo.f) && photo.f.every(line => Number.isInteger(line) && line > 0)) {
+      const back = document.querySelector(".detail>a.back-link");
+      if (back) back.href = "/w/" + here[1] + "/" + photo.q;
+      const at = photo.f.indexOf(Number(here[2]));
+      const actions = document.querySelector(".detail-actions");
+      if (at >= 0 && actions) {
+        const step = (label, line) => {
+          const link = document.createElement(line ? "a" : "span");  // both always drawn, so k/N never moves
+          link.className = "button button-secondary";
+          if (line) link.href = "/w/" + here[1] + "/f/" + line; else link.setAttribute("aria-disabled", "true");
+          link.textContent = label;
+          return link;
+        };
+        const count = document.createElement("span");
+        count.className = "mono";
+        count.textContent = at + 1 + "/" + photo.f.length;
+        actions.prepend(step("‹ Anterior", photo.f[at - 1]), count, step("Siguiente ›", photo.f[at + 1]));
+      }
+    }
+  }
+}
+})();"""
+PAGE_JS_HASH = base64.b64encode(hashlib.sha256(PAGE_JS.encode()).digest()).decode()
+CSP_JS = CSP + f"; script-src 'sha256-{PAGE_JS_HASH}'"
 
 
 def response_headers(ctx: Ctx, identify: bool = True, csp: str = CSP) -> list[tuple[str, str]]:
@@ -686,7 +1130,13 @@ SPRITE = ('<svg class="sprite" width="0" height="0" aria-hidden="true" focusable
     "alert": '<path d="M12 4 3 20h18z"/><path d="M12 10v4M12 17h.010"/>',
     "search": '<circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>',
     "left": '<path d="M19 12H5M11 6l-6 6 6 6"/>',
-    "image": '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="m21 16-5-5-8 9"/>'}.items()) + '</svg>')
+    "pencil": '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.500 6.500 4 4"/>',
+    "trash": '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
+    "image": '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="m21 16-5-5-8 9"/>',
+    "fingerprint": '<path d="M12 11v3c0 3-1 5-2 7M8 15c0-3 1-4 1-4a3 3 0 0 1 6 0c0 4-1 7-2 9M5 12a7 7 0 0 1 14 0c0 2 0 4-1 6M7 6a7 7 0 0 1 5-1"/>',
+    "eye": '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+    "layers": '<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/>',
+    "expand": '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>'}.items()) + '</svg>')
 
 
 def sidebar(workspace: str | None, nav: str = "", back: str = "/") -> str:
@@ -709,7 +1159,8 @@ def sidebar(workspace: str | None, nav: str = "", back: str = "/") -> str:
 
 
 def page(ctx: Ctx, title: str, crumbs: list[tuple[str, str | None]], body: str, refresh: str = "",
-         workspace: str | None = None, nav: str = "", script: bool = False) -> Response:
+         workspace: str | None = None, nav: str = "", script: bool = False, head: tuple[str, str] = ("", "")) -> Response:
+    """`head` (spec 029): the report page's `<h1>` under the breadcrumb and its actions before the gear, all in the one bar."""
     trail = " / ".join(f'<a href="{href}">{esc(label)}</a>' if href else f'<span aria-current="page">{esc(label)}</span>'
                        for label, href in crumbs)
     stale = code_hash(ctx.code_files) != ctx.loaded_hash
@@ -721,10 +1172,10 @@ def page(ctx: Ctx, title: str, crumbs: list[tuple[str, str | None]], body: str, 
            f'<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light">'
            f'<style>{CSS}</style></head><body>{SPRITE}<div class="app">{sidebar(workspace, nav, ctx.back)}<div class="shell">'
            f'<header class="top"><a class="top-brand" href="/" aria-label="GEKKO · reportes"><span class="brand-logo" aria-hidden="true"></span></a>'
-           f'<nav class="crumbs" aria-label="Ruta">{trail}</nav>'
-           f'<div class="top-end">{short_notice}{settings_menu(ctx, stale)}</div></header>'
-           f'<main>{body}</main></div></div>{f"<script>{UNSAVED_JS}</script>" if script else ""}</body></html>')
-    return 200, response_headers(ctx, csp=CSP_REPORT if script else CSP), doc.encode("utf-8", errors="replace")
+           + (f'<div class="top-t"><nav class="crumbs" aria-label="Ruta">{trail}</nav>{head[0]}</div>' if head[0] else f'<nav class="crumbs" aria-label="Ruta">{trail}</nav>')
+           + f'<div class="top-end">{head[1]}{short_notice}{settings_menu(ctx, stale)}</div></header>'
+           f'<main>{body}</main></div></div>{f"<script>{PAGE_JS}</script>" if script else ""}</body></html>')
+    return 200, response_headers(ctx, csp=CSP_JS if script else CSP), doc.encode("utf-8", errors="replace")
 
 
 def fmt_time(mtime: float | None) -> str:
@@ -857,7 +1308,7 @@ def list_page(ctx: Ctx, name: str, query: dict[str, list[str]]) -> Response:
             f'<span class="chip">{len(shown)} resultado{"" if len(shown) == 1 else "s"}</span></div>'
             f'{form}{"<p class=\"active-filters\">Filtros activos</p>" if active else ""}{table}</section>'
             f'{list_rail(name, led)}</div>')
-    return page(ctx, name, [("Workspaces", "/"), (name, None)], body, workspace=name)
+    return page(ctx, name, [("Workspaces", "/"), (name, None)], body, workspace=name, script=True)
 
 
 def list_actions(ctx: Ctx, name: str) -> str:
@@ -939,6 +1390,9 @@ def shot_records(row: dict) -> tuple[list[dict], bool]:
     return ([], True) if shots is None else (shots, False)
 
 
+FILE_LIMITS = f'data-max-archivos="{UPLOAD_MAX_FILES}" data-max-bytes="{GALLERY_IMAGE_MAX_BYTES}"'  # the limits of the server, for the script to check before sending
+
+
 def adjuntar_block(name: str, gallery, chosen: set, opened: bool, have: set, none_left: str) -> str:
     """«Adjuntar imagen»: a box per live image of Adjuntos (but `have`) and a file input; shared by the state form and the comment form."""
     if gallery.error or gallery.bad:
@@ -947,7 +1401,14 @@ def adjuntar_block(name: str, gallery, chosen: set, opened: bool, have: set, non
                       f'<span>{e.sha256[:12]} · {esc(e.added)}</span></label>' for n, e in enumerate([e for e in gallery.live.values() if e.sha256 not in have], 1))
     none = "Adjuntos está vacío." if not gallery.live else none_left
     return (f'<details class="adjuntar"{" open" if opened else ""}><summary>Adjuntar imagen</summary><p>Usar una imagen de Adjuntos</p>{options or f"<p>{none}</p>"}'
-            '<p>Subir desde el equipo</p><input type="file" name="archivo" accept="image/png,image/jpeg" multiple></details>')
+            f'<p>Subir desde el equipo</p><input type="file" name="archivo" accept="image/png,image/jpeg" multiple {FILE_LIMITS}></details>')
+
+
+def presentation_fieldset(values: dict, record: dict) -> str:
+    """The caption of one attachment: the record's, or the one just sent."""
+    sha = record["sha256"]
+    return (f'<fieldset class="evi-p"><legend>Captura {sha[:12]}</legend>'
+            f'<label>Pie <input type="text" name="pie-{sha}" maxlength="{PIE_MAX}" value="{esc(values.get(f"pie-{sha}", shot_pie(record)))}"></label></fieldset>')
 
 
 def evidence_block(ctx: Ctx, name: str, row: dict, gallery) -> str:
@@ -961,7 +1422,7 @@ def evidence_block(ctx: Ctx, name: str, row: dict, gallery) -> str:
         sha = record["sha256"]
         label = f'{esc(sha[:12])} · {esc(record.get("estado"))} · {esc(record.get("added"))}'
         attached += (f'<label class="evi-q"><input type="checkbox" name="quitar-{sha}" value="1"{" checked" if sha in removing else ""}> Quitar de este hallazgo <span>{label}</span></label>'
-                     if SHA_RE.fullmatch(sha) else f'<p>{label}</p>')
+                     f'{presentation_fieldset(ctx.state_values, record)}' if SHA_RE.fullmatch(sha) else f'<p>{label}</p>')
     attach = adjuntar_block(name, gallery, chosen, bool(ctx.state_message), {record["sha256"] for record in records},
                             "No quedan imágenes de Adjuntos sin adjuntar a este hallazgo.")
     return f'<fieldset class="evi"><legend>Evidencia</legend>{attached}{attach}</fieldset>'
@@ -990,7 +1451,8 @@ def captures_section(name: str, row: dict, gallery, workspace: Path) -> str:
     out = []
     for number, record in enumerate(records, 1):
         sha = record["sha256"]
-        meta = f'<p>sha256 <code>{esc(sha)}</code> · estado al adjuntar {esc(record.get("estado"))} · {esc(record.get("added"))}</p>'
+        pie = shot_pie(record)
+        meta = f'<p>sha256 <code>{esc(sha)}</code> · estado al adjuntar {esc(record.get("estado"))} · {esc(record.get("added"))}{" · pie: " + esc(pie) if pie else ""}</p>'
         out.append(f'<div class="captura">{capture_item(name, number, sha, gallery, workspace)}{meta}</div>')
     return "<h2>Capturas</h2>" + "".join(out)
 
@@ -1009,15 +1471,15 @@ def state_form(ctx: Ctx, name: str, line: int, row: dict, ledger: Path,
     blocker = values.get("bloqueo", "")
     message = f'<p class="notice" role="alert">{esc(ctx.state_message)}</p>' if ctx.state_message else ""
     return (f'<details id="estado"{" open" if opened else ""}><summary>Cambiar estado</summary>{message}'
-            f'<form method="post" action="/w/{esc(name)}/f/{line}/estado" enctype="multipart/form-data">'
+            f'<form method="post" action="/w/{esc(name)}/f/{line}/estado" enctype="multipart/form-data" data-guard{" data-sin-guardar" if values else ""}>'
             f'<fieldset><legend>Estado</legend>{fields}</fieldset>'
             '<p>Vacío conserva el valor actual.</p>'
             f'<label class="need-confirmed">¿Qué lo confirma?<small>Segunda señal independiente (otra herramienta, prueba manual, respuesta capturada). Obligatoria para Confirmado.</small>{state_current(row.get("corroboration"))}'
-            f'<textarea name="corroboracion" rows="3" placeholder="Ej.: la misma respuesta capturada con curl">{esc(corroboration)}</textarea></label>'
+            f'<textarea name="corroboracion" rows="3"{" data-requerido" if _blank(row.get("corroboration")) else ""} placeholder="Ej.: la misma respuesta capturada con curl">{esc(corroboration)}</textarea></label>'
             f'<label class="need-blocked">¿Qué falta para validarlo?<small>Obligatorio para Por validar.</small>{state_current(row.get("blocker"))}'
-            f'<textarea name="bloqueo" rows="3" placeholder="Ej.: falta una cuenta para reproducirlo">{esc(blocker)}</textarea></label>'
+            f'<textarea name="bloqueo" rows="3"{" data-requerido" if _blank(row.get("blocker")) else ""} placeholder="Ej.: falta una cuenta para reproducirlo">{esc(blocker)}</textarea></label>'
             f'<label class="need-retest">¿Qué se volvió a probar y con qué resultado?<small>Obligatorio para Remediado.</small>{state_current(row.get("retest"))}'
-            f'<textarea name="retest" rows="3" placeholder="Ej.: se repitió el payload tras el parche y devuelve 403">{esc(values.get("retest", ""))}</textarea></label>'
+            f'<textarea name="retest" rows="3"{" data-requerido" if row.get("status") != "remediated" else ""} placeholder="Ej.: se repitió el payload tras el parche y devuelve 403">{esc(values.get("retest", ""))}</textarea></label>'
             f'{evidence_block(ctx, name, row, gallery or read_gallery(ledger.parent))}'
             f'<input type="hidden" name="visto" value="{seen}">'
             f'<input type="hidden" name="ficha" value="{state_ticket(ctx, name, line, seen)}">'
@@ -1069,6 +1531,7 @@ def locate_row(ctx: Ctx, name: str, line: str) -> tuple[Response | None, Path, L
     return None, ledger_path, ledger, row
 
 
+PRESENT_FIELD = re.compile(r"(pie)-([0-9a-f]{64})")
 CHOSEN_HASH = re.compile(r"quitar-([0-9a-f]{64})")
 
 
@@ -1094,6 +1557,14 @@ def post_state(ctx: Ctx, name: str, line: str, body: bytes, content_type: str = 
     choose = form.get("elegir", [])
     remove = [k for k in form if k.startswith("quitar-")]
     values["elegir"], values["quitar"] = " ".join(choose), " ".join(k[7:] for k in remove)
+    named = [k for k in form if k.startswith(("ancho-", "alinear-", "pie-"))]
+    bad_present = any(not PRESENT_FIELD.fullmatch(k) or len(form[k]) > 1 for k in named)
+    present: dict[str, dict[str, str]] = {}
+    for k in named:
+        match = PRESENT_FIELD.fullmatch(k)
+        if match and len(form[k]) == 1:
+            values[k] = form[k][0].replace("\r\n", "\n")  # echoed after a refusal only for a hash the row has, and only through the closed tables or `esc`
+            present.setdefault(match.group(2), {})[match.group(1)] = values[k]
     error, ledger_path, ledger, row = locate_row(ctx, name, line)
     if error:
         return error
@@ -1105,14 +1576,16 @@ def post_state(ctx: Ctx, name: str, line: str, body: bytes, content_type: str = 
         ctx = dataclasses.replace(ctx, state_message=reason, state_values=values)
         return 409, *detail_page(ctx, name, row, ledger_path, int(line), ledger.bad)[1:]
     try:
-        if choose or remove or files:  # the evidence block: attach and remove, all or nothing (spec 023a)
+        if choose or remove or files or named:  # the evidence block: attach, remove and present, all or nothing (spec 023a, 023b)
             if values["visto"] != fingerprint(row):
                 raise Refusal("stale", "")
             if not all(CHOSEN_HASH.fullmatch(k) and form[k] == ["1"] for k in remove):
                 raise Refusal("not_in_gallery", "")
+            if bad_present:
+                raise Refusal("invalid_presentation", "")
             previous, updated = set_evidence(ledger_path, row.get("id"), status=values["estado"], corroboration=values["corroboracion"],
                                              blocker=values["bloqueo"], expect=values["visto"], max_bytes=LEDGER_MAX_BYTES,
-                                             images=prepare_images(files), choose=choose, remove=[k[7:] for k in remove], retest=values["retest"])
+                                             images=prepare_images(files), choose=choose, remove=[k[7:] for k in remove], retest=values["retest"], present=present)
         else:
             previous, updated = set_row(ledger_path, row.get("id"), status=values["estado"],
                                         corroboration=values["corroboracion"], blocker=values["bloqueo"],
@@ -1132,7 +1605,8 @@ def post_state(ctx: Ctx, name: str, line: str, body: bytes, content_type: str = 
                     "invalid_image": str(error), "limit": str(error),
                     "not_in_gallery": "Una imagen elegida o por quitar no es válida o ya no está en Adjuntos. No se guardó nada.",
                     "already_attached": "Esa imagen ya está adjunta a este hallazgo. No se guardó nada.",
-                    "not_attached": "Una imagen por quitar no está adjunta a este hallazgo. No se guardó nada.",
+                    "not_attached": "Una imagen por quitar o por presentar no está adjunta a este hallazgo. No se guardó nada.",
+                    "invalid_presentation": "Un tamaño, una alineación o un pie no es válido (pie: una línea de hasta 200 caracteres). No se guardó nada.",
                     "conflict": "Una imagen no puede elegirse y quitarse a la vez. No se guardó nada.",
                     "gallery_state": "El índice de Adjuntos está roto o lleno, o una imagen cambió. No se guardó nada.",
                     "evidence_not_object": "La evidencia de esta fila no tiene la forma esperada. No se guardó nada."}
@@ -1741,7 +2215,8 @@ def chat_section(ctx: Ctx, name: str, line: int, row: dict, ledger: Path, bad_li
     else:
         output_field = '<input type="hidden" name="salida" value="1">' if output else ""
         shortcuts = "".join(f'<button type="submit" name="pregunta" value="{esc(q)}" class="secondary">{esc(q)}</button>' for q in CHAT_SHORTCUTS)
-        composer = (f'<form method="post" action="/w/{esc(name)}/f/{line}/chat" class="composer">'
+        composer = (f'<form method="post" action="/w/{esc(name)}/f/{line}/chat" class="composer" data-guard data-espera data-tope="{CHAT_TOTAL_S}"'
+                    f'{" data-sin-guardar" if ctx.chat_question else ""}>'
                     f'<div class="shortcuts">{shortcuts}</div>'
                     f'<textarea name="pregunta" aria-label="Pregunta" maxlength="{CHAT_MAX_QUESTION}">{esc(ctx.chat_question)}</textarea>'
                     f'{output_field}'
@@ -1960,7 +2435,7 @@ def comment_block(ctx: Ctx, name: str, line: int, fid: str, c: dict, actions: bo
     action = f"/w/{esc(name)}/f/{line}/comentario"
     if actions and ctx.comment_editing == c["id"]:
         shown = ctx.comment_text if ctx.comment_text or ctx.comment_message else c["text"]
-        form = (f'<form class="comment-form" method="post" action="{action}"><label>Texto del comentario'
+        form = (f'<form class="comment-form" method="post" action="{action}" data-guard{" data-sin-guardar" if ctx.comment_message else ""}><label>Texto del comentario'
                 f'<textarea name="texto" maxlength="{COMMENT_MAX_BYTES}">\n{esc(shown)}</textarea></label>'
                 f'<input type="hidden" name="accion" value="editar"><input type="hidden" name="comentario" value="{c["id"]}">'
                 f'<input type="hidden" name="visto" value="{c["last"]}">'
@@ -1993,7 +2468,8 @@ def comments_section(ctx: Ctx, name: str, line: int, row: dict, reason: str, edi
     if not blocked:
         nuevo = ticket(ctx, "nuevo", name, str(line), fid, str(comments.size))[:16]  # the file only grows, so a state has one id and a page one form
         shown = ctx.comment_text if not ctx.comment_editing else ""
-        form = (f'<form class="comment-form" method="post" action="/w/{esc(name)}/f/{line}/comentario" enctype="multipart/form-data"><label>Agregar comentario'
+        form = (f'<form class="comment-form" method="post" action="/w/{esc(name)}/f/{line}/comentario" enctype="multipart/form-data" data-guard'
+                f'{" data-sin-guardar" if ctx.comment_message and not ctx.comment_editing and (ctx.comment_text or ctx.comment_chosen) else ""}><label>Agregar comentario'
                 f'<textarea name="texto" maxlength="{COMMENT_MAX_BYTES}">\n{esc(shown)}</textarea></label>'
                 f'<input type="hidden" name="accion" value="agregar"><input type="hidden" name="nuevo" value="{nuevo}">'
                 f'<input type="hidden" name="ficha" value="{ticket(ctx, "comentario-nuevo", name, str(line), fid, nuevo)}">'
@@ -2050,7 +2526,7 @@ def edit_text_input(ctx: Ctx, form_key: str, key: str, label: str, row: dict) ->
             f'{edit_origin(ctx, form_key, seen_digest(row.get(key), True))}{now}')
 
 
-def cvss_editor(ctx: Ctx, row: dict) -> str:
+def cvss_editor(ctx: Ctx, name: str, line: int, row: dict) -> str:
     shown = ctx.edit_values["vector_mostrado"] if "vector_mostrado" in ctx.edit_values else text(row.get("cvss_vector"))
     typed = ctx.edit_values["vector"] if "vector" in ctx.edit_values else shown
     chosen = ({m: ctx.edit_values[k] for k, m in EDIT_RADIOS.items() if ctx.edit_values.get(k)} if ctx.edit_values else vector_metrics(shown))
@@ -2071,7 +2547,7 @@ def cvss_editor(ctx: Ctx, row: dict) -> str:
     return (f'<fieldset class="cvss-set"><legend>CVSS v3.1 base</legend>{groups}'
             f'<label>Vector<input type="text" name="vector" value="{esc(typed)}" maxlength="120"></label>'
             f'<input type="hidden" name="vector_mostrado" value="{esc(shown)}">{edit_origin(ctx, "vector", vector_digest(row.get("cvss_vector")))}{result}{now}'
-            '<button type="submit" name="accion" value="calcular" class="secondary">Calcular</button>'
+            f'<button type="submit" name="accion" value="calcular" formaction="/w/{esc(name)}/f/{line}/editar#registro" class="secondary">Calcular</button>'
             f'{edit_textarea(ctx, "justificacion", "cvss_justification", "Justificación", row, 3)}{hint}</fieldset>')
 
 
@@ -2133,7 +2609,7 @@ def detail_page(ctx: Ctx, name: str, row: dict, ledger: Path, line: int,
                          f'<div class="fields"><div class="field"><h2>Impacto</h2>{edit_textarea(ctx, "impacto", "impact", sr("Impacto"), row)}</div>'
                          f'<div class="field"><h2>Remediación</h2>{edit_textarea(ctx, "remediacion", "remediation", sr("Remediación"), row)}</div></div></section>')
         registry_block = (f'<section id="registro"><h2>Registro</h2>{edit_text_input(ctx, "cwe", "cwe", "CWE", row)}{edit_text_input(ctx, "cve", "cve", "CVE", row)}'
-                          f'{cvss_editor(ctx, row)}{registry}</section>')
+                          f'{cvss_editor(ctx, name, line, row)}{registry}</section>')
     else:
         summary_block = (f'<section id="resumen"><h2>Resumen técnico{marks.get("summary", "")}</h2>{field_text(row.get("summary"))}'
                          f'<div class="fields"><div class="field"><h2>Impacto{marks.get("impact", "")}</h2>{field_text(row.get("impact"))}</div>'
@@ -2151,7 +2627,7 @@ def detail_page(ctx: Ctx, name: str, row: dict, ledger: Path, line: int,
         seen = fingerprint(row)
         detail_card += ('<div class="edit-bar"><button type="submit" name="accion" value="guardar">Guardar</button>'
                         f'<a class="button button-secondary" href="/w/{esc(name)}/f/{line}">Cancelar</a></div>')
-        detail_card = (f'<form class="edit-form" method="post" action="/w/{esc(name)}/f/{line}/editar">{detail_card}</div>'
+        detail_card = (f'<form class="edit-form" method="post" action="/w/{esc(name)}/f/{line}/editar" data-guard{" data-sin-guardar" if ctx.edit_values else ""}>{detail_card}</div>'
                        f'<input type="hidden" name="visto" value="{seen}">'
                        f'<input type="hidden" name="ficha" value="{ticket(ctx, "editar", name, str(line), seen)}"></form>')
     else:
@@ -2168,7 +2644,7 @@ def detail_page(ctx: Ctx, name: str, row: dict, ledger: Path, line: int,
             + saved_notice(ctx, row) + edited_notice(ctx, row)
             + card_open + detail_card + side + card_close + '</div>')
     return page(ctx, f"Hallazgo · {name}", [("Workspaces", "/"), (name, f"/w/{name}/"), ("Hallazgo", None)], body,
-                workspace=name)
+                workspace=name, script=True)
 
 
 def field_text(v) -> str:
@@ -2247,6 +2723,9 @@ def post_theme(ctx: Ctx, body: bytes) -> Response:
 
 DRAFT_MAX_BODY = 196608  # 11 fields of 4096 bytes, each byte possibly written as %XX (x3), plus names and the ticket
 DRAFT_PATH = re.compile(r"/w/([^/]+)/reporte/borrador")
+LOGO_PATH = re.compile(r"/w/([^/]+)/reporte/logo-cliente")
+MARCA_PATH = re.compile(r"/w/([^/]+)/reporte/marca")  # spec 027 D10: the brand library is written from the report, never from a page of its own
+SIZE_FIELD = re.compile(r"tamano-([0-9a-f]{64})")
 DRAFT_DIR = (".gekko-web", "borradores")
 DRAFT_LOCK_SECONDS = 3.0  # a lock held by someone else must not park a request thread for good
 DRAFT_LABELS = {"titulo": "Título", "cliente": "Cliente", "periodo": "Período", "version": "Versión", "autor": "Autor",
@@ -2260,7 +2739,12 @@ GALLERY_PAGE = re.compile(r"/w/([^/]+)/galeria")
 MULTIPART_BODY = 20 * 2**20 + 65536  # four 5 MiB images plus their text parts
 
 
+BRAND_MAX_BODY = IMAGE_MAX_BYTES + MAX_BODY  # one logo plus the text parts of the brand form
+
+
 def body_limit(path: str, content_type: str = "") -> int:
+    if (MARCA_PATH.fullmatch(path) or LOGO_PATH.fullmatch(path)) and content_type.lower().startswith("multipart/form-data"):
+        return BRAND_MAX_BODY
     if (STATE_PATH.fullmatch(path) or GALLERY_PAGE.fullmatch(path) or COMMENT_PATH.fullmatch(path)) and content_type.lower().startswith("multipart/form-data"):
         return MULTIPART_BODY
     return DRAFT_MAX_BODY if DRAFT_PATH.fullmatch(path) else MAX_BODY
@@ -2339,6 +2823,18 @@ def read_draft(workspace: Path, tipo: str, plantillas=None) -> tuple[dict | None
         return None, hashlib.sha256(data).hexdigest(), f"El borrador no es válido: {refusal}"
 
 
+def draft_mtime(workspace: Path, tipo: str) -> float | None:
+    """When the saved draft was last written: read from the same open descriptor as `read_draft` (never through a link), None without a draft."""
+    try:
+        fd = web_open(workspace, (*DRAFT_DIR, f"{tipo}.json"), os.O_RDONLY)
+    except (Refusal, OSError):
+        return None
+    try:
+        return os.fstat(fd).st_mtime
+    finally:
+        os.close(fd)
+
+
 def save_draft(workspace: Path, tipo: str, data: bytes, expect: str, plantillas=None) -> None:
     """Replace the draft only if it is still the one the operator saw (`expect`: its sha256 or "ninguno"): temp file, then rename in the same directory."""
     validate_draft(tipo, data, plantillas)
@@ -2346,51 +2842,9 @@ def save_draft(workspace: Path, tipo: str, data: bytes, expect: str, plantillas=
         dir_fd = web_open(workspace, DRAFT_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_CREAT)
     except OSError as error:
         raise Refusal("not_regular", f"no se pudo abrir la carpeta de borradores: {error.strerror}") from error
-    name = f"{tipo}.json"
-    temp = f".{tipo}.{secrets.token_hex(4)}.tmp"
-    made = False
     try:
-        deadline = time.monotonic() + DRAFT_LOCK_SECONDS
-        while True:
-            try:
-                fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() > deadline:
-                    raise Refusal("stale", "el borrador está en uso por otro proceso") from None
-                time.sleep(0.01)
-        current = "ninguno"
-        try:
-            if not stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
-                raise Refusal("not_regular", f"{name} no es un archivo regular")
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC, dir_fd=dir_fd)
-            try:
-                current = hashlib.sha256(os.pread(fd, DRAFT_MAX_BYTES + 1, 0)).hexdigest()
-            finally:
-                os.close(fd)
-        except FileNotFoundError:
-            pass
-        if current != expect:
-            raise Refusal("stale", "el borrador cambió desde que se mostró")
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
-        made = True
-        try:
-            owner = os.fstat(dir_fd)
-            _hand_over(fd, owner.st_uid, owner.st_gid)
-            view = memoryview(data)
-            while view:
-                view = view[os.write(fd, view):]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        made = False
-    except OSError as error:  # the store changed under us (a link, a directory): a refusal, never a 500
-        raise Refusal("not_regular", f"no se pudo guardar el borrador: {error.strerror}") from error
+        replace_file(dir_fd, f"{tipo}.json", data, expect, DRAFT_MAX_BYTES, lock_seconds=DRAFT_LOCK_SECONDS, what="el borrador")
     finally:
-        if made:
-            with contextlib.suppress(OSError):
-                os.unlink(temp, dir_fd=dir_fd)
         os.close(dir_fd)
 
 
@@ -2401,10 +2855,16 @@ def empty_text(lang: str) -> str:
 
 
 def present_draft(draft: dict | None) -> dict:
-    return {k: v for k, v in (draft or {}).items() if not _blank(v)}
+    return {k: v for k, v in (draft or {}).items() if not _blank(v) or k == "orden"}  # `orden` is a list: it never counts as blank text
 
 
-def finding_html(row: dict, lang: str, keys=None) -> str:
+def size_controls(sha: str, current: str) -> str:
+    """The three native radios of one capture's size, attached to the draft form; name and values come from the hash and TAMANOS, never from a row."""
+    radios = "".join(f'<label><input type="radio" form="borrador" name="tamano-{sha}" value="{size}"{" checked" if size == current else ""}> {size}</label>' for size in TAMANOS)
+    return f'<div class="tam" role="group" aria-label="Tamaño de la captura">{radios}</div>'
+
+
+def finding_html(row: dict, lang: str, keys=None, figs=(), sizes=None, controls=None) -> str:
     finding_id, title, fields = report_fields(row, lang, keys)
     labels = LABELS[lang]
     shown = lambda kind, v: esc(loc(lang, kind, v)) if present(v) else dash(v)
@@ -2422,6 +2882,12 @@ def finding_html(row: dict, lang: str, keys=None) -> str:
         values.append(f'<p><strong>{esc(label)}:</strong> {"<pre>" + esc(value) + "</pre>" if kind == "bloque" else esc(value)}</p>')
     if steps:
         values.append(f"<ol>{''.join(steps)}</ol>")
+    for n, fig in enumerate(figs, 1):  # the copy without metadata; class from fixed tables, alt a fixed ordinal, caption escaped
+        values.append(f'<figure class="fig {size_class(sizes, fig.sha256)}"><img src="data:{fig.mime};base64,{base64.b64encode(fig.data).decode()}" alt="Captura {n}">'
+                      + (f"<figcaption>{esc(fig.pie)}</figcaption>" if fig.pie else "") + "</figure>")
+        if controls is not None and fig.sha256 not in controls:  # preview only; one group per capture, whatever the number of findings that show it
+            controls.add(fig.sha256)
+            values.append(size_controls(fig.sha256, figure_size(sizes, fig.sha256)))
     return '<article>' + ''.join(values) + '</article>'
 
 
@@ -2435,9 +2901,10 @@ def short_html(row: dict, lang: str, keys=("impact",)) -> str:
     return "<article>" + "".join(values) + "</article>"
 
 
-def report_body_for(rows: list[dict], lang: str, tipo: str = "tecnico", draft: dict | None = None, workspace: str = "", plantillas=None, logo: str = "css") -> str:
+def report_body_for(rows: list[dict], lang: str, tipo: str = "tecnico", draft: dict | None = None, workspace: str = "", plantillas=None, logo: str = "css", figures=None, controls: bool = False) -> str:
     """The inner HTML of a report (cover, notice, numbered sections): what the preview sheet shows and what the downloadable page wraps."""
-    m, labels = report_model(rows, lang, tipo, present_draft(draft), workspace, plantillas), LABELS[lang]
+    m, labels = report_model(rows, lang, tipo, present_draft(draft), workspace, plantillas, figures), LABELS[lang]
+    sizes, shown_controls = (draft or {}).get("tamanos"), set() if controls else None
     shown = lambda v: esc(loc(lang, "sev", v)) if present(v) else dash(v)
     brand = m["brand"]
     if brand and logo == "img":
@@ -2446,10 +2913,12 @@ def report_body_for(rows: list[dict], lang: str, tipo: str = "tecnico", draft: d
         mark = f'<span class="dlogo" role="img" aria-label="{esc(brand.nombre)}"></span>'
     else:
         mark = f'<span class="dlogo" role="img" aria-label="{BRAND_LINE}"></span>'
+    client = plantillas[tipo].logo_cliente if plantillas else None  # (templates never carry it: only a request's photo does) spec 027: only the cover, never the Markdown
+    client_img = (f'<img class="dcliente" src="data:{client.mime};base64,{base64.b64encode(client.limpio).decode()}" alt="{"Logo del cliente" if lang == "es" else "Client logo"}">'
+                  if client else "")
     parts = [f'<div class="doc-head">{mark}<span class="doc-class">{esc(m["classification"])}</span></div>'
              f'<p class="doc-eyebrow">{esc(m["eyebrow"])}</p><h1>{esc(m["title"])}</h1><p class="doc-sub">{esc(m["subtitle"])}</p>'
-             '<dl class="cover">' + "".join(f"<div><dt>{esc(k)}</dt><dd>{esc(v)}</dd></div>" for k, v in m["cover"]) + "</dl>"
-             f'<p class="doc-note">{esc(m["notice"])}</p>']
+             '<dl class="cover">' + "".join(f"<div><dt>{esc(k)}</dt><dd>{client_img if n == 0 else ''}{esc(v)}</dd></div>" for n, (k, v) in enumerate(m["cover"])) + "</dl>"]
     for number, section in enumerate(m["sections"], 1):
         part = f'<h2><span class="num">{number:02d}</span>{esc(section["title"])}</h2>'
         if "prose" in section:
@@ -2472,7 +2941,7 @@ def report_body_for(rows: list[dict], lang: str, tipo: str = "tecnico", draft: d
                     f"<td>{shown(r.get(k)) if k == 'severity' else dash(r.get(k))}</td>" for k in columns) + "</tr>" for r in rows_)
                 part += f"<table><thead><tr>{head}</tr></thead><tbody>{rows_html}</tbody></table>"
             if mode == "full":
-                part += "".join(finding_html(r, lang, section.get("fields")) for r in rows_)
+                part += "".join(finding_html(r, lang, section.get("fields"), section.get("figures", {}).get(id(r), ()), sizes, shown_controls) for r in rows_)
             elif mode == "table" and section.get("short"):
                 part += "".join(short_html(r, lang, section.get("fields", ("impact",))) for r in rows_)
         parts.append(f"<section>{part}</section>")
@@ -2489,7 +2958,7 @@ PRINT_CSS = """
 html,body{background:#fff}body{padding:0}.print-hint{display:none}.doc{max-width:none;margin:0}
 .print-foot{display:table-footer-group}.print-foot td{padding-top:5mm;color:#4a554f;font:9px Inter,system-ui,sans-serif;letter-spacing:.1em;text-transform:uppercase}
 .cover{grid-template-columns:repeat(2,minmax(0,1fr))}.tiles{grid-template-columns:repeat(4,minmax(0,1fr))}
-.doc h2,.doc h3{break-after:avoid}.doc-head,.cover,.doc-note,.tiles,.doc article,.doc tr{break-inside:avoid}.doc pre{break-inside:auto}
+.doc h2,.doc h3{break-after:avoid}.doc-head,.cover,.tiles,.doc article,.doc tr{break-inside:avoid}.doc pre{break-inside:auto}
 }
 """
 PRINT_HINT = {"es": "Para guardar como PDF: Ctrl+P → Guardar como PDF. Desmarca «Encabezados y pies de página» del navegador.",
@@ -2505,17 +2974,22 @@ GEKKO_LOGO_URL = f'url(data:image/png;base64,{BRAND_PNG["horizontal-claro"]})'
 assert DOWNLOAD_CSS.count(GEKKO_LOGO_URL) == 1
 
 
-def download_css(template: Plantilla) -> tuple[str, str]:
+def download_css(template: Plantilla, figures: bool = False, papel: str | None = None) -> tuple[str, str]:
+    """The download's CSS and its hash; FIGURE_CSS only when the page carries at least one figure, so a page without captures is the one of before.
+    `papel` "carta" (spec 028 D6) swaps the one `@page` size: that CSS is never the precomputed one, so its hash is computed."""
     mark = template.marca
     accent = template.datos["acento"]
-    if mark is None:
-        return DOWNLOAD_CSS_BY_ACCENT[accent], DOWNLOAD_CSS_HASHES[accent]
-    css = (DOWNLOAD_CSS + ACCENT_CSS + f".acento-marca{{--al:{mark.color};--an:{mark.color}}}"
-           if mark.color else DOWNLOAD_CSS_BY_ACCENT[accent])
-    logo_url = f"url(data:{mark.mime};base64,{base64.b64encode(mark.limpio).decode()})"
-    css = css.replace(GEKKO_LOGO_URL, logo_url, 1)
-    digest = base64.b64encode(hashlib.sha256(css.encode()).digest()).decode()
-    return css, digest
+    css = DOWNLOAD_CSS_BY_ACCENT[accent]
+    letter = papel == "carta"
+    if letter:
+        assert css.count("@page{size:A4;") == 1
+        css = css.replace("@page{size:A4;", "@page{size:letter;", 1)
+    if mark is not None:
+        css = css.replace(GEKKO_LOGO_URL, f"url(data:{mark.mime};base64,{base64.b64encode(mark.limpio).decode()})", 1)
+    if mark is None and not figures and not template.logo_cliente and not letter:
+        return css, DOWNLOAD_CSS_HASHES[accent]
+    css += (FIGURE_CSS if figures else "") + (CLIENT_CSS if template.logo_cliente else "")
+    return css, base64.b64encode(hashlib.sha256(css.encode()).digest()).decode()
 
 
 def print_csp(digest: str) -> str:
@@ -2524,48 +2998,132 @@ def print_csp(digest: str) -> str:
 
 # the print view is the .html shown inline: the header CSP must admit that page's own style hash (the page CSP would block it)
 PRINT_CSP = f"default-src 'none'; style-src 'sha256-{DOWNLOAD_CSS_HASH}'; img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
-def report_html(rows: list[dict], lang: str, tipo: str = "tecnico", draft: dict | None = None, workspace: str = "", plantillas=None) -> str:
+def report_html(rows: list[dict], lang: str, tipo: str = "tecnico", draft: dict | None = None, workspace: str = "", plantillas=None, figures=None) -> str:
     templates = load_templates()[0] if plantillas is None else plantillas
-    m = report_model(rows, lang, tipo, present_draft(draft), workspace, templates)
+    m = report_model(rows, lang, tipo, present_draft(draft), workspace, templates, figures)
     accent = m["accent"]
     template = templates[tipo]
-    css, digest = download_css(template)
-    doc_class = (" acento acento-marca" if template.marca and template.marca.color else ACCENT_CLASS[accent])
-    if template.marca:
-        mark = template.marca
-        footer = " · ".join(esc(value) for value in
-                            (m["classification"], mark.nombre, (mark.pie or {}).get(lang)) if value)
-    else:
-        footer = esc(m["classification"])
+    css, digest = download_css(template, figures=bool(figures), papel=(draft or {}).get("papel"))
+    doc_class = ACCENT_CLASS[accent]
+    footer = esc(m["classification"])
     return (f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><title>{esc(m["title"])}</title>'
             f'<meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; style-src &#x27;sha256-{digest}&#x27;; img-src data:">'
             f'<style>{css}</style></head><body><p class="print-hint">{esc(PRINT_HINT[lang])}</p>'
-            f'<table class="print-wrap"><tbody><tr><td><main class="doc{doc_class}">{report_body_for(rows, lang, tipo, draft, workspace, templates, logo="css")}</main></td></tr></tbody>'
+            f'<table class="print-wrap"><tbody><tr><td><main class="doc{doc_class}">{report_body_for(rows, lang, tipo, draft, workspace, templates, logo="css", figures=figures)}</main></td></tr></tbody>'
             f'<tfoot class="print-foot"><tr><td>{footer}</td></tr></tfoot></table></body></html>')
 
 
-def report_page(ctx: Ctx, name: str, body: str) -> Response:
+def report_page(ctx: Ctx, name: str, body: str, head: tuple[str, str]) -> Response:
     return page(ctx, "Reporte", [("Workspaces", "/"), (name, f"/w/{name}/"), ("Reporte", None)],
-                f'<div class="report"><p class="eyebrow">Workspace · {esc(name)}</p>{body}</div>', workspace=name, nav="reporte", script=True)
+                f'<div class="report">{body}</div>', workspace=name, nav="reporte", script=True, head=head)
 
 
-def draft_form(ctx: Ctx, name: str, tipo: str, lang: str, saved: dict | None, seen: str, plantillas=None) -> str:
+def brand_photo(plantillas: dict, tipo: str, choice: str | None, brands: dict) -> tuple[dict, str, bool]:
+    """(the templates with the brand `choice` names on `tipo`, the chosen id or "", whether that id is gone or invalid): one photo per request.
+    `choice` is the effective choice of the workspace (None = its file is there but not valid)."""
+    if choice is None:
+        return plantillas, "", True
+    if tipo not in plantillas or not choice:
+        return plantillas, choice, False
+    mark = brands.get(choice)
+    if mark is None:
+        return plantillas, choice, True
+    return {**plantillas, tipo: plantillas[tipo]._replace(marca=mark)}, choice, False
+
+
+CLASSIFICATIONS = {"es": ("CONFIDENCIAL · BORRADOR", "CONFIDENCIAL", "USO INTERNO", "RESTRINGIDO", "PÚBLICO"),
+                   "en": ("CONFIDENTIAL · DRAFT", "CONFIDENTIAL", "INTERNAL USE", "RESTRICTED", "PUBLIC")}
+FICHAS = {"completado": ("Completado", "circle-check"), "vacio": ("Vacío", ""), "edicion": ("En edición", "clock"), "auto": ("Automático", ""), "repetida": ("Repetida", "")}  # fixed texts: no value of a draft or a ledger reaches a class
+
+
+def pick_links(options, current: str, make) -> str:
+    """A segmented control of plain links (GET): `options` are (value, label) with the label already escaped."""
+    return " ".join(f'<a href="{make(value)}"{" aria-current=" + chr(34) + "true" + chr(34) if value == current else ""}>{label}</a>' for value, label in options)
+
+
+def ficha(kind: str, spare: bool = False) -> str:
+    """The state chip of a row. The spare one (hidden, `data-ficha-viva`) is the «En edición» the script shows while the operator types."""
+    label, icon = FICHAS["edicion" if spare else kind]
+    return f'<span class="chip chip-{"edicion" if spare else kind}" {"data-ficha-viva hidden" if spare else "data-ficha"}>{ico(icon) if icon else ""}{label}</span>'
+
+
+def ordered_sections(template: dict, draft: dict | None) -> list[tuple[str, dict]]:
+    """(key, section) in the order the draft says (the template's own without `orden`): what the rows and the sheet follow."""
+    keys = section_keys(template)
+    by_key = dict(zip(keys, template["secciones"]))
+    wanted = [k for k in (draft or {}).get("orden") or [] if k in by_key]
+    return [(k, by_key[k]) for k in (*wanted, *(k for k in keys if k not in wanted))]
+
+
+def draft_form(ctx: Ctx, name: str, tipo: str, lang: str, saved: dict | None, seen: str, plantillas=None, view: str = "documento", brands=None,
+               choice: str | None = "", choice_seen: str = "ninguno") -> tuple[str, str, str]:
+    """(the empty #borrador form with its hidden fields, the Configuración panel, the Contenido panel). Every control of the editor sits outside
+    the form and says form="borrador" (spec 028 D1), so the Identidad panel can hold its own forms."""
     plantillas = load_templates(ctx.templates)[0] if plantillas is None else plantillas
-    shown = ctx.draft_values or saved or {}
+    shown, kept = ctx.draft_values or saved or {}, saved or {}
+    brands = load_brands()[0] if brands is None else brands
+    chosen_mark = brands.get(choice or "")
     notice = f'<p class="notice" role="alert">{esc(ctx.draft_message)}</p>' if ctx.draft_message else ""
     template = plantillas[tipo].datos
-    ones, prose = [], []
-    for key in template["borrador"]:
-        label, value = DRAFT_LABELS[key], esc(text(shown.get(key, "")))
-        if key in ONE_LINE:
-            ones.append(f'<label>{label}<input type="text" name="{key}" value="{value}" placeholder="{esc(template["textos"][lang][key])}"></label>')
-        else:
-            prose.append(f'<label class="wide">{label}<textarea name="{key}" rows="3">{value}</textarea></label>')
-    return (f'{notice}<form id="borrador" class="edit-form draft-form"{" data-sin-guardar" if ctx.draft_values else ""} method="post" action="/w/{esc(name)}/reporte/borrador">{"".join(ones)}'
-            f'<details class="wide" open><summary>Contenido editable</summary>{"".join(prose)}</details>'
-            f'<input type="hidden" name="tipo" value="{tipo}"><input type="hidden" name="idioma" value="{lang}"><input type="hidden" name="visto" value="{seen}">'
-            f'<input type="hidden" name="ficha" value="{ticket(ctx, "borrador", name, tipo, seen)}">'
-            '<p>El borrador es texto de presentación del operador: no es evidencia. Se guarda dentro del workspace y la retención del engagement lo alcanza.</p></form>')
+    paper = shown.get("papel") if shown.get("papel") in PAPELES else "a4"
+    action = f"/w/{esc(name)}/reporte/borrador"
+    link = lambda **change: esc("?" + urlencode({"tipo": tipo, "idioma": lang, "vista": view, **change}))
+    types = tuple((key, esc(value.datos["etiqueta"])) for key, value in plantillas.items())
+    ones = []
+    for key in (k for k in ONE_LINE if k in template["borrador"]):
+        default = chosen_mark.nombre if key == "autor" and chosen_mark else template["textos"][lang][key]
+        ones.append(f'<label>{DRAFT_LABELS[key]}<input type="text" form="borrador" name="{key}" value="{esc(text(shown.get(key, "")))}" placeholder="{esc(default)}" title="{esc(default)}"'
+                    f'{" list=" + chr(34) + "clasificaciones" + chr(34) if key == "clasificacion" else ""}></label>')
+    first = template["textos"][lang]["clasificacion"]
+    datalist = '<datalist id="clasificaciones">' + "".join(f'<option value="{esc(o)}">' for o in (first, *(c for c in CLASSIFICATIONS[lang] if c != first))) + "</datalist>"
+    form = (f'{notice}<form id="borrador" class="edit-form draft-form" data-guard{" data-sin-guardar" if ctx.draft_values else ""} method="post" action="{action}">'
+            f'<input type="hidden" name="tipo" value="{tipo}"><input type="hidden" name="idioma" value="{lang}"><input type="hidden" name="vista" value="{view}"><input type="hidden" name="visto" value="{seen}">'
+            f'<input type="hidden" name="marca" value="{choice or ""}"><input type="hidden" name="visto_marca" value="{choice_seen}">'
+            f'<input type="hidden" name="papel" value="{paper}" autocomplete="off">'
+            f'<input type="hidden" name="ficha" value="{ticket(ctx, "borrador", name, tipo, seen, choice_seen)}"></form>')
+    config = bloque("config", "file", "Configuración del reporte", f'{esc(template["etiqueta"])} · {lang.upper()}',
+                    '<div class="cfg-grid">'
+                    f'<div class="cfg-field"><span>Formato</span><div class="segmented">{pick_links(types, tipo, lambda v: link(tipo=v))}</div></div>'
+                    f'<div class="cfg-field"><span>Idioma</span><div class="segmented">{pick_links((("en", "English"), ("es", "Español")), lang, lambda v: link(idioma=v))}</div></div>'
+                    f'{"".join(ones)}</div>{datalist}', True)
+    sections = ordered_sections(template, shown)
+    prose = dict.fromkeys(spec["prosa"] for _, spec in sections if spec.get("prosa"))
+    # spec 029 D9: one editorial section open at a time (a native group), unless two or more come «En edición»: then all of those open (028 D5)
+    group = ' name="seccion"' if sum(text(shown.get(f, "")) != text(kept.get(f, "")) for f in prose) < 2 else ""
+    rows, written, editable, editing, seen_prose = [], 0, 0, False, set()
+    for position, (key, spec) in enumerate(sections):
+        title = esc(spec["titulo"][lang])
+        up, down = ("" if position else " disabled"), ("" if position < len(sections) - 1 else " disabled")
+        row_action = f"{action}#fila-{key}"
+        mover = (f'<span class="mover"><button type="submit" form="borrador" name="mover" value="{key}:arriba" formaction="{row_action}"{up} aria-label="Subir {title}">↑</button>'
+                 f'<button type="submit" form="borrador" name="mover" value="{key}:abajo" formaction="{row_action}"{down} aria-label="Bajar {title}">↓</button></span>'
+                 f'<button type="submit" form="borrador" name="accion" value="previsualizar" formaction="{row_action}" hidden data-soltar tabindex="-1">Vista previa</button>'
+                 f'<input type="hidden" form="borrador" name="orden" value="{key}" autocomplete="off">')
+        field = spec.get("prosa")
+        if field is None or field in seen_prose:
+            rows.append(f'<li class="fila fija" id="fila-{key}" data-fila><div class="fila-t"><span>{title}</span>{ficha("auto" if field is None else "repetida")}</div>{mover}</li>')
+            continue
+        seen_prose.add(field)
+        now, before = text(shown.get(field, "")), text(kept.get(field, ""))
+        state = "edicion" if now != before else "vacio" if _blank(now) else "completado"
+        editable += 1
+        written += not _blank(now)
+        editing = editing or state == "edicion"
+        rows.append(f'<li class="fila" id="fila-{key}" data-fila><details{" open" if state == "edicion" else ""}{group}><summary>{ico("file")}<span id="sec-{key}">{title}</span>'
+                    f'{ficha(state)}{ficha(state, True) if state != "edicion" else ""}</summary>'
+                    f'<textarea form="borrador" name="{field}" rows="6" aria-labelledby="sec-{key}" placeholder="Editar {esc(spec["titulo"][lang].lower())}…">{esc(now)}</textarea>'
+                    f'{"<p class=" + chr(34) + "fila-nota" + chr(34) + ">Vacío: no sale en el reporte.</p>" if _blank(now) else ""}</details>{mover}</li>')
+    content = bloque("contenido", "pencil", "Contenido editorial", f"{written}/{editable}",
+                     f'<ul class="filas">{"".join(rows)}</ul>'
+                     '<p class="fila-ayuda">El borrador es texto de presentación del operador: no es evidencia. Se guarda dentro del workspace y la retención del engagement lo alcanza.</p>',
+                     editing or bool(ctx.draft_message))
+    return form, config, content
+
+
+def bloque(ident: str, icon: str, title: str, chip: str, inner: str, opened: bool = False) -> str:
+    """A foldable panel of the editor column (spec 028 D15, D17): icon, title and a state chip in the summary; the title is the panel's heading."""
+    return (f'<details class="bloque" id="{ident}"{" open" if opened else ""}><summary>{ico(icon)}<span>{title}</span><span class="chip">{chip}</span></summary>'
+            f'<div class="bloque-c">{inner}</div></details>')
 
 
 def report_route(ctx: Ctx, name: str, path: str, query: str, plantillas=None) -> Response:
@@ -2590,7 +3148,27 @@ def report_route(ctx: Ctx, name: str, path: str, query: str, plantillas=None) ->
         return page(ctx, "Reporte", [(name, f"/w/{name}/")], ''.join(bad_line_notice(n, t) for n, t in ledger.bad))
     rows = [r for _, r in ledger.rows]
     saved, draft_digest, draft_error = read_draft(ctx.root / "engagements" / name, tipo, plantillas) if tipo in plantillas else (None, "ninguno", "")
+    brands, brand_notices = load_brands() if tipo in plantillas else ({}, [])
+    # spec 027 D6: the brand is the workspace's (one file shared by its formats; an older draft's `marca` only while the file is absent); it rides on the photo of each request
+    picked, choice_seen, choice_note = read_brand_choice(ctx.root / "engagements" / name) if tipo in plantillas else (None, "ninguno", "")
+    saved_choice = effective_brand(picked, choice_note, saved)
+    saved_templates, _, saved_missing = brand_photo(plantillas, tipo, saved_choice, brands)
+    client_logo, client_seen, client_note = read_client_logo(ctx.root / "engagements" / name) if tipo in plantillas else (None, "ninguno", "")
+    saved_templates = {**saved_templates, tipo: saved_templates[tipo]._replace(logo_cliente=client_logo)} if tipo in plantillas else saved_templates
+    fmt = lambda n: f"{n:,}".replace(",", " ")
+
+    def captures() -> tuple[dict, int, str]:
+        """The figures of this request (read once), their bytes, and the refusal that stops them (a capture absent, altered or foreign)."""
+        try:
+            figs, total = report_figures(ctx.root / "engagements" / name, rows, plantillas[tipo])
+            return figs, total, ""
+        except Refusal as error:
+            return {}, 0, str(error)
+
     if path.endswith("/reporte"):
+        figs, fig_total, fig_error = captures() if tipo in plantillas else ({}, 0, "")
+        over = fig_total > REPORT_IMAGES_MAX_BYTES
+        painted = {} if fig_error or over else figs  # the sheet and the HTML hash carry figures only when the download would
         selected = included(rows)
         view = params.get("vista", ["documento"])[0]
         view = view if view in ("documento", "md") else "documento"
@@ -2604,89 +3182,177 @@ def report_route(ctx: Ctx, name: str, path: str, query: str, plantillas=None) ->
         outside = ''.join(f'<li>{dash(row.get("id"))} · <a href="/w/{esc(name)}/f/{n}">{dash(row.get("title"))}</a> · {gap}</li>'
                           for n, row, gap in outside_rows)
         previewed = ctx.draft_values or saved
+        shown_choice = ctx.draft_values.get("marca", "") if ctx.draft_values else saved_choice
+        shown_templates = brand_photo(plantillas, tipo, shown_choice, brands)[0]
+        if tipo in plantillas:
+            shown_templates = {**shown_templates, tipo: shown_templates[tipo]._replace(logo_cliente=client_logo)}
         type_error = next((error for error in errores if f"{tipo}.json" in error), "")
         unavailable = tipo not in plantillas
-        body_content = ("" if unavailable else esc(render_report(rows, lang, tipo, previewed, name, plantillas)) if view == "md" else
-                        report_body_for(rows, lang, tipo, previewed, name, plantillas, logo="img"))
+        body_content = ("" if unavailable else esc(render_report(rows, lang, tipo, previewed, name, shown_templates, figs)) if view == "md" else
+                        report_body_for(rows, lang, tipo, previewed, name, shown_templates, logo="img", figures=painted, controls=True))
         empty_message = ("Workspace sin hallazgos." if not rows else
                          "Sin hallazgos confirmados." if not selected else "")
-        md_hash = hashlib.sha256(render_report(rows, lang, tipo, saved, name, plantillas).encode()).hexdigest() if not unavailable else ""
-        html_hash = hashlib.sha256(report_html(rows, lang, tipo, saved, name, plantillas).encode()).hexdigest() if not unavailable else ""
-        pick = lambda options, current, make: " ".join(f'<a href="{make(value)}"{" aria-current=" + chr(34) + "true" + chr(34) if value == current else ""}>{label}</a>'
-                                                       for value, label in options)
-        link = lambda **change: esc("?" + urlencode({"tipo": tipo, "idioma": lang, "vista": view, **change}))
-        report_types = tuple((key, esc(value.datos["etiqueta"])) for key, value in plantillas.items())
-        options = (f'<div class="segmented seg-full">{pick(report_types, tipo, lambda v: link(tipo=v))}</div>'
-                   f'<div class="report-opts"><div class="seg-group">Idioma <div class="segmented">{pick((("en", "English"), ("es", "Español")), lang, lambda v: link(idioma=v))}</div></div>'
-                   f'<div class="seg-group">Vista <div class="segmented">{pick((("documento", "Documento"), ("md", "Markdown")), view, lambda v: link(vista=v))}</div></div></div>')
-        logo_pin = ({"logo": plantillas[tipo].marca.sha256} if not unavailable and plantillas[tipo].marca else {})
+        md_hash = ("no disponible" if fig_error or saved_missing or client_note else hashlib.sha256(render_report(rows, lang, tipo, saved, name, saved_templates, figs).encode()).hexdigest()) if not unavailable else ""
+        html_hash = ("no disponible" if fig_error or over or saved_missing or client_note else hashlib.sha256(report_html(rows, lang, tipo, saved, name, saved_templates, figs).encode()).hexdigest()) if not unavailable else ""
+        fig_notice = (f'<p class="notice" role="alert">{esc(fig_error)}. Las descargas responderán 409 hasta repararlo.</p>' if fig_error else
+                      f'<p class="notice" role="alert">Las capturas suman {fmt(fig_total)} bytes; el tope por descarga es {fmt(REPORT_IMAGES_MAX_BYTES)}: HTML y PDF responderán 409.</p>' if over else "")
+        fig_proof = "".join(f'<p>Captura · {dash(row.get("id"))} · original <code>{fig.sha256}</code> · copia <code>{fig.copia}</code></p>'
+                            for row in selected for fig in figs.get(id(row), ())) + (f"<p>Capturas: {fig_total} bytes</p>" if figs else "")
+        # spec 029 D10: Documento/Markdown are submits of the draft (a preview, like the paper): switching keeps what is typed, also without JS
+        view_links = ('<div class="segmented" role="group" aria-label="Vista">' + "".join(
+            f'<button type="submit" form="borrador" name="usar_vista" value="{value}" formaction="/w/{esc(name)}/reporte/borrador#vista-previa" aria-pressed="{"true" if value == view else "false"}">{label}</button>'
+            for value, label in (("documento", "Documento"), ("md", "Markdown"))) + '</div>')
+        logo_pin = ({"logo": saved_templates[tipo].marca.sha256 if saved_templates[tipo].marca else "ninguno",
+                     "logo_cliente": client_seen if client_logo else "ninguno"} if not unavailable else {})
         download = lambda ext: esc(f"/w/{name}/reporte.{ext}?" + urlencode({"tipo": tipo, "idioma": lang, "ledger": ledger.digest,
                                                                              "borrador": draft_digest, "plantilla": plantillas[tipo].sha256,
                                                                              **logo_pin})) if not unavailable else "#"
-        left = (f'<section class="report-col report-left" aria-label="Borrador"><h2 class="panel-title">Formato del reporte</h2>{options}'
+        parts = draft_form(ctx, name, tipo, lang, saved, draft_digest, plantillas, view, brands, shown_choice, choice_seen) if not unavailable else ("", "", "")
+        numbered = {id(row): n for n, row in ledger.rows}
+        listing = "".join(f'<li>{dash(row.get("id"))} · <a href="/w/{esc(name)}/f/{numbered[id(row)]}">{dash(row.get("title"))}</a> {sev_pill(row)}</li>' for row in selected)
+        # spec 029 D9: the real counts (n - k is not «Fuera»: the other states are apart)
+        included_panel = bloque("incluidos", "shield", "Hallazgos incluidos", f"{len(selected)} de {len(rows)}",
+                                f'<p class="fila-ayuda">{len(selected)} incluidos · {len(outside_rows)} fuera del reporte · {len(rows) - len(selected) - len(outside_rows)} en otros estados</p>'
+                                + (f'<ul class="inc">{listing}</ul>' if selected else '<p class="fila-ayuda">Ningún hallazgo confirmado y corroborado todavía.</p>')
+                                + f'<p class="fila-ayuda">Estados del ledger: {other_counts or "ninguno"}</p>')
+        hashed = lambda label, digest: f"<p>{label} SHA-256: <code>{digest}</code></p>"  # spec 029 D6: the whole line, once (the drawer is the «on demand»)
+        integrity = ('<p>La copia descargada queda fuera del workspace y la retención del engagement no la alcanza.</p>'
+                           + hashed("Ledger", ledger.digest) + hashed("Borrador", draft_digest)
+                           + (f'<p>Plantilla: <code>{esc(plantillas[tipo].nombre)}</code></p>' + hashed("Plantilla", plantillas[tipo].sha256) if not unavailable else "")
+                           + (hashed("Logo del cliente", client_seen) if client_logo else "")
+                           + (f'<p>Marca: <code>{esc(saved_templates[tipo].marca.nombre)}</code> · <code>{saved_templates[tipo].marca.logo}</code></p>' + hashed("Marca", saved_templates[tipo].marca.sha256)
+                              if not unavailable and saved_templates[tipo].marca else "")
+                           + hashed("Markdown", md_hash or "no disponible") + hashed("HTML", html_hash or "no disponible") + fig_proof + f'<p>Estados del ledger: {other_counts or "ninguno"}</p>')
+        # spec 029 D2: the whole column folds as one <details> (its summary is the «Editor» head and, folded, the «›» strip); the scroll body sits inside it.
+        # The separator and the reopen button come hidden: the script shows them (D3). The provenance left the editor (D6).
+        left = ('<section class="report-col report-left" aria-label="Borrador"><details class="editor" id="editor" open><summary title="Editor"><span class="ed-t">Editor</span>'
+                '<span class="ed-c" aria-hidden="true">›</span></summary><div class="editor-body">'
                 + (f'<p class="notice" role="alert">{esc(draft_error)}</p>' if draft_error else "")
-                + (draft_form(ctx, name, tipo, lang, saved, draft_digest, plantillas) if not unavailable else "") + '</section>')
-        submit = lambda value, label, css: f'<button form="borrador" type="submit" name="accion" value="{value}" class="{css}">{label}</button>'
-        actions = (f'<a class="button button-secondary" href="/w/{esc(name)}/">Hallazgos</a>{submit("previsualizar", "Vista previa", "secondary")}{submit("guardar", "Guardar borrador", "secondary")}'
-                   + ("" if ctx.draft_values else f'<a class="button button-secondary" href="{download("md")}">Markdown</a><a class="button button-secondary" href="{download("html")}">HTML</a>'
-                      f'<a class="button" href="{download("imprimir")}" target="_blank" rel="noopener noreferrer">{ico("download")}Exportar PDF</a>')) if not unavailable else f'<a class="button button-secondary" href="/w/{esc(name)}/">Hallazgos</a>'
-        unsaved = '<p class="notice">Las descargas son del borrador guardado: guarda el borrador para bajar lo que ves.</p>' if ctx.draft_values else ""
-        right = ('<section class="report-col report-right" aria-label="Vista previa">'
-                 f'{unsaved}'
-                 + (f'<details class="prov"><summary>Fuera del reporte ({len(outside_rows)})</summary>'
-                    f'<p>Están confirmados (o remediados), pero el reporte no los incluye por el motivo indicado.</p><ul>{outside}</ul></details>' if outside else '')
+                + parts[0] + parts[1]
+                + identity_panel(ctx, name, tipo, lang, shown_choice, choice_note, brands, brand_notices, client_logo, client_seen, client_note, shown_choice != saved_choice)
+                + parts[2] + included_panel + '</div></details></section>'
+                '<div class="divisor" data-divisor role="separator" aria-orientation="vertical" aria-label="Ancho del editor" title="Ancho del editor" aria-valuemin="0" aria-valuemax="100" aria-valuenow="40" tabindex="0" hidden></div>'
+                ) if not unavailable else ""
+        reopen = '<button type="button" class="ed-abrir" data-editor-abrir hidden title="Abrir el editor"><span aria-hidden="true">›</span>Editor</button>'
+        shown_paper = (previewed or {}).get("papel") if (previewed or {}).get("papel") in PAPELES else "a4"
+        paper_name = {"a4": "A4", "carta": "Carta"}  # spec 029 D7: and the sheet's class from the fixed table PAPER_CLASS (never a value of the draft)
+        paper_buttons = ('<div class="segmented" role="group" aria-label="Papel">' + "".join(
+            f'<button type="submit" form="borrador" name="usar_papel" value="{value}" formaction="/w/{esc(name)}/reporte/borrador#vista-previa" aria-pressed="{"true" if value == shown_paper else "false"}">{paper_name[value]}</button>'
+            for value in PAPELES) + '</div>')
+        mtime = draft_mtime(ctx.root / "engagements" / name, tipo) if tipo in plantillas else None
+        # spec 029 D5: what blocks an export is what makes the downloads answer 409 (fixed reasons, never a value of the draft or the ledger)
+        blocked = ("" if unavailable else "la marca elegida no está disponible" if saved_missing else "el logo del cliente no es válido" if client_note else
+                   "una captura no está disponible" if fig_error else "las capturas superan el tope" if over else "el borrador guardado no es válido" if draft_error else "")
+        stamp = (f' · <time data-guardado datetime="{datetime.fromtimestamp(mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}">{fmt_time(mtime)}</time>'
+                 if mtime is not None and fmt_time(mtime) != "—" else "")
+        icon, said = (("alert", "Error al guardar · el texto sí se guardó") if ctx.draft_state == "parcial" else ("alert", "Error al guardar") if ctx.draft_state == "error" else
+                      ("clock", "Cambios sin guardar") if ctx.draft_values else ("alert", f"Exportación bloqueada · {blocked}") if blocked else
+                      ("file", "Sin borrador guardado") if mtime is None else ("circle-check", "Guardado" + stamp))
+        submit = lambda value, label, css, extra="": f'<button form="borrador" type="submit" name="accion" value="{value}"{extra} class="{css}">{label}</button>'
+        exportable = not ctx.draft_values and not blocked
+        why = "Guarda el borrador para exportar" if ctx.draft_values else f"Exportación bloqueada · {blocked}"  # spec 029 T6: the reason, also where the state is cut
+        # spec 029 D5: the live states are chips drawn here hidden; the script only toggles them (it writes no text)
+        actions = (f'<p class="estado" role="status">{ico(icon)}<span>{said}</span></p>'
+                   + "".join(f'<p class="estado" role="status" data-estado-{hook} hidden>{ico("clock")}<span>{label}</span></p>'
+                             for hook, label in (("sucio", "Cambios sin guardar"), ("guardando", "Guardando…")))
+                   + submit("previsualizar", '<span aria-hidden="true">↻</span>Actualizar vista previa', "secondary", f' formaction="/w/{esc(name)}/reporte/borrador#vista-previa"')
+                   + submit("guardar", "Guardar borrador", "secondary")
+                   + (f'<a data-descarga class="button" href="{download("imprimir")}" target="_blank" rel="noopener noreferrer">{ico("download")}Exportar PDF</a>' if exportable else
+                      f'<span class="button" aria-disabled="true" title="{why}">{ico("download")}Exportar PDF</span>')
+                   + '<details class="settings mas"><summary aria-label="Más acciones" title="Más acciones">⋮</summary><div class="menu">'
+                   + (f'<a data-descarga class="button button-secondary" href="{download("md")}">Descargar Markdown (.md)</a>'
+                      f'<a data-descarga class="button button-secondary" href="{download("html")}">Descargar HTML (.html)</a>' if exportable else f'<p>{why}.</p>')
+                   + '<p>La copia descargada queda fuera del workspace y la retención del engagement no la alcanza.</p></div></details>'
+                   '<p class="notice retenida" data-retenida hidden role="status">Hay cambios sin guardar: guarda el borrador antes de descargar. '
+                   '<button form="borrador" type="submit" name="accion" value="guardar">Guardar borrador</button></p>') if not unavailable else ""
+        title_shown = (text((previewed or {}).get("titulo", "")).strip() or plantillas[tipo].datos["textos"][lang]["titulo"]) if not unavailable else "Reporte"
+        fuera_tab = f'<a href="#fuera">{ico("layers")}Fuera del reporte ({len(outside_rows)})</a>' if outside else ""
+        tabs = ('<nav class="tabs" aria-label="Vista previa y fuera del reporte">'
+                f'<a href="#vista-previa" aria-current="true">{ico("eye")}Vista previa</a>' + ("" if not unavailable else fuera_tab) + '</nav>')
+        vista_js = ('<div class="vista-js" data-vista-js hidden>'
+                    + ('<span class="zoom"><button type="button" data-zoom="-1" aria-label="Alejar" title="Alejar">−</button><button type="button" data-zoom="0" title="Ajustar al ancho o a la página">Ancho</button>'
+                       '<button type="button" data-zoom="1" aria-label="Acercar" title="Acercar">+</button></span>' if view != "md" else "")
+                    + f'<button type="button" data-completa aria-label="Pantalla completa" title="Pantalla completa">{ico("expand")}</button></div>')
+        # spec 029 D6: the provenance is a native popover drawer inside the preview (seen in full screen too; no anchor, so #fuera stays), opened from its bar
+        prov_chip = "No disponible" if unavailable or "no disponible" in (md_hash, html_hash) else "Ledger"
+        prov_button = (f'<button type="button" class="pv-prov" popovertarget="procedencia" title="Integridad y procedencia" aria-label="Integridad y procedencia · {prov_chip}">'
+                       f'{ico("fingerprint")}<span class="chip">{prov_chip}</span></button>')
+        context = " · ".join((esc(name), *((esc(plantillas[tipo].datos["etiqueta"]), lang.upper(), re.sub(r"<[^>]+>", "", said).split(" · ", 1)[0]) if not unavailable else ("No disponible",))))
+        drawer = ('<div id="procedencia" popover class="cajon" role="dialog" aria-label="Integridad y procedencia">'
+                  '<p class="cajon-h"><strong>Integridad y procedencia</strong><button type="button" class="secondary" popovertarget="procedencia" popovertargetaction="hide">Cerrar</button></p>'
+                  f'<p class="cajon-ctx">{context}</p>' + ('<p class="notice">Los hashes son del borrador guardado.</p>' if ctx.draft_values else "") + integrity + '</div>')
+        # spec 029 D8: one row; measured at 1440 and 1280 with the editor at its default width it does not fit, so A4/Carta and «Fuera» go to a «⋮» of the bar (each node once)
+        more = ('<details class="settings mas pv-mas"><summary aria-label="Más opciones de la vista previa" title="Más opciones de la vista previa">⋮</summary><div class="menu">'
+                + (paper_buttons if view != "md" else "") + fuera_tab + '</div></details>') if view != "md" or outside else ""
+        right = ('<section class="report-col report-right" id="vista-previa" aria-label="Vista previa">'
+                 + (f'<div class="bar">{reopen}{tabs}<span class="bar-n">{len(selected)} hallazgos incluidos de {len(rows)}</span><div class="bar-tools">{view_links}{vista_js}{prov_button}{more}</div></div>' if not unavailable else
+                    f'<div class="bar">{tabs}<div class="bar-tools">{prov_button}</div></div>')
+                 + drawer
+                 + fig_notice
+                 + (f'<div class="fuera" id="fuera"><p>Están confirmados (o remediados), pero el reporte no los incluye por el motivo indicado.</p><ul>{outside}</ul></div>' if outside else '')
                  + (f'<p class="empty-state">{empty_message}</p>' if empty_message else '')
                    + (f'<p class="notice" role="alert">{esc(type_error or "Falta una plantilla Técnico válida.")}</p>' if unavailable else "")
                  + (''.join(f'<p class="notice" role="alert">{esc(error)}</p>' for error in errores) if errores else "")
                  + (f'<div class="preview"><pre>{body_content}</pre></div>' if view == "md" and not unavailable else
-                   f'<div class="paper"><p class="paper-head"><span>Vista previa · A4</span><span>{len(selected)} hallazgos incluidos</span></p>'
-                   f'<div class="preview sheet doc{ACCENT_CLASS[plantillas[tipo].datos["acento"]]}">{body_content}</div></div>' if not unavailable else "")
-                 + '<details class="prov"><summary>Procedencia y estado del ledger</summary>'
-                 '<p>La copia descargada queda fuera del workspace y la retención del engagement no la alcanza.</p>'
-                 f'<p>Ledger SHA-256: <code>{ledger.digest}</code></p><p>Borrador SHA-256: <code>{draft_digest}</code></p>'
-                 + (f'<p>Plantilla: <code>{esc(plantillas[tipo].nombre)}</code></p><p>Plantilla SHA-256: <code>{plantillas[tipo].sha256}</code></p>' if not unavailable else "")
-                 + (f'<p>Logo: <code>{esc(plantillas[tipo].marca.archivo)}</code></p><p>Logo SHA-256: <code>{plantillas[tipo].marca.sha256}</code></p>'
-                    if not unavailable and plantillas[tipo].marca else "")
-                 + f'<p>Markdown SHA-256: <code>{md_hash}</code></p><p>HTML SHA-256: <code>{html_hash}</code></p>'
-                 + f'<p>Estados del ledger: {other_counts or "ninguno"}</p></details>'
+                   f'<div class="paper" role="region" aria-label="Vista previa · {paper_name[shown_paper]}">'
+                   f'<div class="preview sheet doc{ACCENT_CLASS[plantillas[tipo].datos["acento"]]} {PAPER_CLASS[shown_paper]}">{body_content}</div></div>' if not unavailable else "")
                  + '</section>')
-        body = (f'<header class="page-head"><div><h1>Reporte</h1><p class="subtitle">{len(selected)} hallazgos incluidos de {len(rows)}. La evidencia original no se modifica.</p></div>'
-                f'<div class="page-actions">{actions}</div></header><div class="report-grid">{left}{right}</div>')
-        return report_page(ctx, name, body)
+        return report_page(ctx, name, f'<div class="report-grid">{left}{right}</div>', (f"<h1>{esc(title_shown)}</h1>", actions))
     supplied_template = params.get("plantilla", [""])[0]
     if tipo not in plantillas or (supplied_template and supplied_template != plantillas[tipo].sha256):
         return 409, response_headers(ctx), b"La plantilla cambi\xc3\xb3"
-    mark = plantillas[tipo].marca
+    if saved_missing:  # the chosen brand is gone: never another one in silence
+        return 409, response_headers(ctx), "La marca elegida ya no existe".encode()
+    mark = saved_templates[tipo].marca
     supplied_logo = params.get("logo", [""])[0]
-    if supplied_logo and (mark is None or supplied_logo != mark.sha256):
+    if supplied_logo and supplied_logo != (mark.sha256 if mark else "ninguno"):
         return 409, response_headers(ctx), "La marca cambió".encode()
+    if client_note:  # a planted or altered client logo is never left out in silence
+        return 409, response_headers(ctx), "El logo del cliente no es válido".encode()
+    supplied_client = params.get("logo_cliente", [""])[0]
+    if supplied_client and supplied_client != (client_seen if client_logo else "ninguno"):
+        return 409, response_headers(ctx), "El logo del cliente cambió".encode()
     supplied = params.get("ledger", [""])[0]
     if not re.fullmatch(r"[0-9a-f]{64}", supplied) or supplied != ledger.digest:
         return 409, response_headers(ctx), f'<p>El reporte cambió. <a href="/w/{esc(name)}/reporte">Abrir reporte</a></p>'.encode()
     if draft_error or params.get("borrador", ["ninguno"])[0] != draft_digest:
         return 409, response_headers(ctx), f'<p>El borrador cambió. <a href="/w/{esc(name)}/reporte">Abrir reporte</a></p>'.encode()
     ext = path.rsplit('.', 1)[-1]
+    figs, fig_total, fig_error = captures()
+    open_report = f'. <a href="/w/{esc(name)}/reporte">Abrir reporte</a></p>'
+    if fig_error:  # never a download that silently leaves a capture out
+        return 409, response_headers(ctx), f"<p>{esc(fig_error)}{open_report}".encode()
+    if ext != "md" and fig_total > REPORT_IMAGES_MAX_BYTES:  # the .md carries no bytes of images
+        return 409, response_headers(ctx), (f"<p>Las capturas suman {fmt(fig_total)} bytes; el tope por descarga es {fmt(REPORT_IMAGES_MAX_BYTES)}{open_report}").encode()
     try:
-        content, mime = ((render_report(rows, lang, tipo, saved, name, plantillas).encode(), "text/markdown; charset=utf-8") if ext == "md" else
-                         (report_html(rows, lang, tipo, saved, name, plantillas).encode(), "text/html; charset=utf-8"))
+        content, mime = ((render_report(rows, lang, tipo, saved, name, saved_templates, figs).encode(), "text/markdown; charset=utf-8") if ext == "md" else
+                         (report_html(rows, lang, tipo, saved, name, saved_templates, figs).encode(), "text/html; charset=utf-8"))
     except Exception:
         return fixed(500, ctx)  # the route exists: a generator failure is never a 404
     # one Content-Type only: a duplicate text/html could make a client render the download as a page
     stem = f"{name}-reporte-{tipo}-{lang}" if explicit_tipo else f"{name}-reporte-{lang}"
     headers = [h for h in response_headers(ctx) if h[0] != "Content-Type"] + [("Content-Type", mime)]
     if ext == "imprimir":  # the .html bytes shown inline (for Ctrl+P), with a CSP that admits their style hash
-        csp = print_csp(download_css(plantillas[tipo])[1])
+        csp = print_csp(download_css(saved_templates[tipo], figures=bool(figs), papel=(saved or {}).get("papel"))[1])
         headers = [(k, csp if k == "Content-Security-Policy" else v) for k, v in headers]
     else:
         headers.append(("Content-Disposition", f'attachment; filename="{stem}.{ext}"'))
     return 200, headers, content
 
 
-def stale_message(ctx: Ctx, name: str, tipo: str, plantillas=None) -> str:
-    """The save refused as stale also shows the text now saved, so a second click never discards what the operator did not see."""
+def stale_message(ctx: Ctx, name: str, tipo: str, plantillas=None, posted_sizes=None, posted_order=None, posted_paper=None) -> str:
+    """The save refused as stale also shows the text and the sizes now saved, so a second click never discards what the operator did not see."""
     saved = read_draft(ctx.root / "engagements" / name, tipo, plantillas)[0] or {}
-    shown = " | ".join(f"{k}: {v}" for k, v in saved.items())
-    return "El borrador cambió desde que se mostró; no se guardó nada." + (f" Texto guardado vigente: {shown}" if shown else "")
+    shown = " | ".join(f"{k}: {v}" for k, v in saved.items() if isinstance(v, str) and k != "papel")
+    kept, posted = saved.get("tamanos") or {}, posted_sizes or {}
+    sizes = " | ".join(f"{sha[:12]}: {kept.get(sha, 'grande')}" for sha in sorted({*kept, *posted}) if kept.get(sha, "grande") != posted.get(sha, "grande"))
+    keys = section_keys((plantillas if plantillas is not None else load_templates(ctx.templates)[0])[tipo].datos)
+    kept_order = [k for k, _ in ordered_sections((plantillas if plantillas is not None else load_templates(ctx.templates)[0])[tipo].datos, saved)]
+    kept_paper = saved.get("papel", "a4")
+    return ("El borrador cambió desde que se mostró; no se guardó nada." + (f" Texto guardado vigente: {shown}" if shown else "")
+            + (f" Tamaños guardados vigentes: {sizes}" if sizes else "")
+            + (f" Orden guardado vigente: {', '.join(kept_order)}" if posted_order is not None and kept_order != posted_order and kept_order != keys else "")
+            + (f" Papel guardado vigente: {kept_paper}" if posted_paper is not None and kept_paper != posted_paper else ""))
 
 
 def post_draft(ctx: Ctx, name: str, body: bytes) -> Response:
@@ -2695,27 +3361,97 @@ def post_draft(ctx: Ctx, name: str, body: bytes) -> Response:
         form = parse_qs(body.decode("utf-8", errors="strict"), keep_blank_values=True, encoding="utf-8", errors="strict")
     except UnicodeDecodeError:
         return fixed(400, ctx)
-    tipo, action = form.get("tipo", [""])[0], form.get("accion", [""])[0]
+    tipo = form.get("tipo", [""])[0]
+    # exactly one button per submit (spec 028 AC5): save or preview, a brand click (027), a move, a paper or a view (029 D10); all but «guardar» are previews
+    buttons = [k for k in ("accion", "elegir", "mover", "usar_papel", "usar_vista") if k in form]
+    chose = form.get("elegir")
+    if len(buttons) != 1 or (buttons[0] != "elegir" and len(form[buttons[0]]) != 1):
+        return fixed(400, ctx)
+    action = form["accion"][0] if buttons[0] == "accion" else "previsualizar"
     if tipo not in plantillas or action not in ("guardar", "previsualizar") or "visto" not in form:
         return fixed(400, ctx)
     lang = form.get("idioma", ["en"])[0]
     lang = lang if lang in LABELS else "en"
+    view = form.get("vista", [""])[0]
+    view = view if view in ("documento", "md") else "documento"
+    bad_view = "usar_vista" in form and form["usar_vista"][0] not in ("documento", "md")
+    view = form["usar_vista"][0] if "usar_vista" in form and not bad_view else view
     seen, values = form["visto"][0], {k: form[k][0].replace("\r\n", "\n") for k in plantillas[tipo].datos["borrador"] if k in form}
     error, _, ledger = locate_workspace(ctx, name)
     if error:
         return error
-    if not ticket_ok(ctx, form.get("ficha", [""])[0], "borrador", name, tipo, seen):
+    seen_brand = form.get("visto_marca", ["ninguno"])[0]
+    if not ticket_ok(ctx, form.get("ficha", [""])[0], "borrador", name, tipo, seen, seen_brand):
         return fixed(403, ctx)
+    # Spec 026: the sizes of the captures drawn in the preview. A page without controls (Markdown view, no figures) posts none: the saved ones stay.
+    included_shas = included_captures([row for _, row in ledger.rows]) if lists_captures(plantillas[tipo]) else set()
+    sized, posted_sizes, bad_sizes = [k for k in form if k.startswith("tamano-")], {}, False
+    for field in sized:
+        match = SIZE_FIELD.fullmatch(field)
+        if match and len(form[field]) == 1 and form[field][0] in TAMANOS and match.group(1) in included_shas:
+            posted_sizes[match.group(1)] = form[field][0]
+        else:
+            bad_sizes = True
+    saved_draft = read_draft(ctx.root / "engagements" / name, tipo, plantillas)[0] or {}
+    values["tamanos"] = posted_sizes if sized else saved_draft.get("tamanos", {})
+    # Spec 028: the order of the sections (the page sends every row's `orden` in the order shown; absent = the saved one), a move of one row and the paper.
+    template_keys = section_keys(plantillas[tipo].datos)
+    sent_order, move = form.get("orden"), form.get("mover")
+    bad_order = sent_order is not None and sorted(sent_order) != sorted(template_keys)
+    order = list(sent_order) if sent_order is not None and not bad_order else [k for k, _ in ordered_sections(plantillas[tipo].datos, saved_draft)]
+    bad_move = False
+    if move is not None:
+        key, _, way = move[0].partition(":")
+        if key in order and way in ("arriba", "abajo"):
+            at = order.index(key)
+            to = at - 1 if way == "arriba" else at + 1
+            if 0 <= to < len(order):
+                order[at], order[to] = order[to], order[at]
+        else:
+            bad_move = True
+    paper_sent = form["usar_papel"] if "usar_papel" in form else form.get("papel")
+    bad_paper = paper_sent is not None and (len(paper_sent) != 1 or paper_sent[0] not in PAPELES)
+    values["orden"] = order
+    values["papel"] = paper_sent[0] if paper_sent is not None and not bad_paper else saved_draft.get("papel", "a4")
+    # Spec 027: the brand chosen for this report. No field = the saved choice stays; "" = Gekko; an id must be well formed (422) and exist (409).
+    picked, current_seen, choice_note = read_brand_choice(ctx.root / "engagements" / name)
+    current_choice = effective_brand(picked, choice_note, saved_draft)
+    posted_brand = chose if chose is not None else form.get("marca")
+    bad_brand = posted_brand is not None and (len(posted_brand) != 1 or (posted_brand[0] != "" and not MARCA_ID.fullmatch(posted_brand[0])))
+    values["marca"] = (posted_brand[0] if posted_brand and not bad_brand else "") if posted_brand is not None else (current_choice or "")
+    gone_brand = chose is not None and not bad_brand and posted_brand[0] != "" and posted_brand[0] not in load_brands()[0]  # a hidden `marca` that is gone stays: the page already says so
 
-    def answer(status: int, message: str) -> Response:
-        query = urlencode({"tipo": tipo, "idioma": lang})
-        shown = dataclasses.replace(ctx, draft_message=message, draft_values=values, back=f"/w/{name}/reporte?{query}")
+    def answer(status: int, message: str, state: str = "") -> Response:
+        query = urlencode({"tipo": tipo, "idioma": lang, "vista": view})
+        state = state or ("error" if action == "guardar" and status != 200 else "")  # spec 029 D5: only a refused save is «Error al guardar»
+        shown = dataclasses.replace(ctx, draft_message=message, draft_values=values, draft_state=state, back=f"/w/{name}/reporte?{query}")
         result = report_route(shown, name, f"/w/{name}/reporte", query, plantillas)
         return status, result[1], result[2]
 
     if ledger.bad:
         return answer(409, "El ledger contiene líneas inválidas; no se guarda el borrador.")
-    data = json.dumps({k: v for k, v in values.items() if not _blank(v)}, ensure_ascii=False).encode()
+    if bad_sizes:
+        return answer(422, "Un tamaño de captura no es válido: pequeña, mediana o grande, una vez por captura incluida en el reporte. No se guardó nada.")
+    if bad_order:
+        return answer(422, "El orden de las secciones no es válido: debe traer cada sección de la plantilla una sola vez. No se guardó nada.")
+    if bad_move:
+        return answer(422, "El movimiento pedido no es válido: una sección del orden y «arriba» o «abajo». No se guardó nada.")
+    if bad_paper:
+        return answer(422, "El papel no es válido: A4 o Carta, uno solo. No se guardó nada.")
+    if bad_view:
+        return answer(422, "La vista no es válida: Documento o Markdown. No se guardó nada.")
+    if bad_brand:
+        return answer(422, "La marca del emisor no es válida: elige Gekko o una marca de la lista, una sola. No se guardó nada.")
+    if gone_brand:
+        return answer(409, "La marca elegida ya no existe (otra pestaña la borró). Elige una de la lista vigente. No se guardó nada.")
+    kept_sizes = {sha: size for sha, size in values["tamanos"].items() if size != SIZE_DEFAULT}
+    data = json.dumps({**{k: v for k, v in values.items() if k not in ("tamanos", "marca", "orden", "papel") and not _blank(v)}, **({"tamanos": kept_sizes} if kept_sizes else {}),
+                       **({"orden": values["orden"]} if values["orden"] != template_keys else {}), **({"papel": "carta"} if values["papel"] == "carta" else {})}, ensure_ascii=False).encode()
+    # the choice is written when it differs from the file; «Gekko» with no file is the default, not a choice to store
+    write_choice = action == "guardar" and values["marca"] != picked and not (picked is None and not choice_note and values["marca"] == "")
+    if action == "guardar" and current_seen != seen_brand:
+        now = load_brands()[0].get(current_choice or "")
+        return answer(409, "La marca elegida cambió desde que se mostró; no se guardó nada. Marca guardada vigente: " + (now.nombre if now else "Gekko") + ".")
     try:
         validate_draft(tipo, data, plantillas)
         if action == "guardar":
@@ -2723,10 +3459,15 @@ def post_draft(ctx: Ctx, name: str, body: bytes) -> Response:
     except Refusal as refusal:
         invalid = refusal.kind == "invalid_draft"
         return answer(422 if invalid else 409, f"{refusal}. No se guardó nada." if invalid else
-                      stale_message(ctx, name, tipo, plantillas) if refusal.kind == "stale" else f"{refusal}. No se guardó nada.")
+                      stale_message(ctx, name, tipo, plantillas, values["tamanos"], values["orden"], values["papel"]) if refusal.kind == "stale" else f"{refusal}. No se guardó nada.")
     if action == "previsualizar":
         return answer(200, "")
-    return 303, response_headers(ctx) + [("Location", f"/w/{name}/reporte?" + urlencode({"tipo": tipo, "idioma": lang}))], b""
+    if write_choice:
+        try:
+            save_brand_choice(ctx.root / "engagements" / name, values["marca"], seen_brand)
+        except Refusal as refusal:
+            return answer(409, "El texto se guardó; la marca no: " + ("otra pestaña la cambió." if refusal.kind == "stale" else "el archivo de la marca elegida no es regular; arréglalo a mano.") + " La página muestra lo vigente.", "parcial")
+    return 303, response_headers(ctx) + [("Location", f"/w/{name}/reporte?" + urlencode({"tipo": tipo, "idioma": lang, "vista": view}))], b""
 
 
 # ---------------------------------------------------------------- the pure core
@@ -2764,9 +3505,9 @@ def gallery_page(ctx: Ctx, name: str) -> Response:
     if gallery.bad:
         notices += ('<p class="notice" role="alert">El índice de Adjuntos tiene líneas inválidas ('
                     + esc(", ".join(f"{n}: {why}" for n, why in gallery.bad[:5])) + '). No se puede subir ni borrar hasta repararlo.</p>')
-    upload = (f'<form class="gal-up" method="post" action="/w/{esc(name)}/galeria" enctype="multipart/form-data">'
+    upload = (f'<form class="gal-up" method="post" action="/w/{esc(name)}/galeria" enctype="multipart/form-data" data-guard>'
               f'<input type="hidden" name="ficha" value="{ticket(ctx, "galeria", name)}">'
-              '<label>Subir imágenes (PNG o JPEG)<input type="file" name="archivo" accept="image/png,image/jpeg" multiple required></label>'
+              f'<label>Subir imágenes (PNG o JPEG)<input type="file" name="archivo" accept="image/png,image/jpeg" multiple required {FILE_LIMITS}></label>'
               '<button type="submit">Subir</button></form>') if writable else ""
     items = []
     for number, entry in enumerate(gallery.live.values(), 1):
@@ -2788,7 +3529,7 @@ def gallery_page(ctx: Ctx, name: str) -> Response:
     body = (f'<header class="page-head"><div><p class="eyebrow">Workspace · {esc(name)}</p><h1>Adjuntos <span class="result-count">{len(gallery.live)}</span></h1>'
             '<p class="subtitle">Imágenes de este workspace; se adjuntan a sus hallazgos desde «Cambiar estado».</p></div></header>'
             f'{notices}<section class="panel" aria-label="Adjuntos">{upload}{listing}</section>')
-    return page(ctx, f"Adjuntos · {name}", [("Workspaces", "/"), (name, f"/w/{name}/"), ("Adjuntos", None)], body, workspace=name, nav="galeria")
+    return page(ctx, f"Adjuntos · {name}", [("Workspaces", "/"), (name, f"/w/{name}/"), ("Adjuntos", None)], body, workspace=name, nav="galeria", script=True)
 
 
 def gallery_refusal(ctx: Ctx, name: str, error: Refusal) -> Response:
@@ -2852,6 +3593,198 @@ def gallery_image(ctx: Ctx, name: str, sha: str, ext: str, headers: dict[str, st
                  ("Cross-Origin-Resource-Policy", "same-origin"), *kept], data
 
 
+# ---------------------------------------------------------------- «Identidad del reporte»: the issuer brand library and the client's logo (spec 027 D10, D11)
+
+BRAND_FIELDS = ("accion", "id", "visto", "ficha", "tipo", "idioma", "nombre", "confirmar")
+BRAND_ACTIONS = ("subir", "borrar")
+ID_HINT = f"PNG o JPG · máx. {IMAGE_MAX_BYTES // 1024} KiB"
+
+
+def brand_refusal_text(refusal: Refusal) -> str:
+    """The plain Spanish of a refused brand write: a closed table by field and reason, never the raw refusal of a deeper layer."""
+    text_ = str(refusal)
+    if refusal.kind == "invalid_image":
+        return f"El logo debe ser PNG o JPEG de hasta {IMAGE_MAX_BYTES // 1024} KiB y 2048 px por lado."
+    if text_.startswith("Marca: nombre"):
+        return "El nombre debe tener entre 1 y 120 caracteres, en una sola línea."
+    if "falta el archivo del logo" in text_:
+        return "Elige el archivo del logo."
+    if "ya tiene" in text_:
+        return f"La biblioteca ya tiene {MARCAS_MAX} logos: borra uno antes."
+    return text_
+
+
+def identity_panel(ctx: Ctx, name: str, tipo: str, lang: str, choice: str | None, choice_note: str, brands: dict, brand_notices, client_logo, client_seen: str, client_note: str, pending: bool = False) -> str:
+    """The section «Identidad del reporte»: two slots, the issuer's (the library: pick, upload, delete) and the client's (upload, replace, remove).
+    A refusal of a write is drawn inside the slot that failed (`state_values["bloque"]`); the section is a sibling of #borrador, so no form nests."""
+    state, block = ctx.state_values, ctx.state_values.get("bloque", "")
+    action = f"/w/{esc(name)}/reporte/marca"
+    hidden = lambda accion, ident, seen, ficha_kind="marca": (
+        f'<input type="hidden" name="accion" value="{accion}">' + (f'<input type="hidden" name="id" value="{ident}">' if ident else "")
+        + f'<input type="hidden" name="visto" value="{seen}"><input type="hidden" name="ficha" value="{ticket(ctx, ficha_kind, accion, name, ident, seen)}">'
+        f'<input type="hidden" name="tipo" value="{esc(tipo)}"><input type="hidden" name="idioma" value="{esc(lang)}">')
+    shown_mark = brands.get(choice or "")
+    gone = choice is None or (bool(choice) and shown_mark is None)
+    notes = ('<p class="notice" role="alert">La marca elegida ya no existe o no es válida: la página muestra la marca de Gekko y las descargas darán 409 hasta que elijas otra y guardes el borrador.</p>' if gone else "")
+    notes += f'<p class="notice" role="alert">{esc(choice_note)}</p>' if choice_note else ""
+    notes += f'<p class="notice" role="alert">{esc(ctx.state_message)}</p>' if ctx.state_message and block == "emisor" else ""
+    library = "".join(f'<p class="notice" role="alert">{esc(note)}</p>' for note in brand_notices)  # spec 029 D9: not a block, so inside «Cambiar»: it opens nothing
+    delete = lambda ident, sha: (f'<form class="id-del" method="post" action="{action}" enctype="multipart/form-data" data-guard>{hidden("borrar", ident, sha)}'
+                                 '<label><input type="checkbox" name="confirmar" value="1" required> Sí, borrar</label>'
+                                 f'<button class="button-secondary" type="submit">{ico("trash")}Borrar</button></form>')
+    broken = [(ident, sha) for ident in dict.fromkeys(re.findall(r"La marca ([0-9a-f]{16}) no es válida", " ".join(brand_notices))) if ident not in brands
+              for sha in [brand_file_sha(ident)] if sha]  # a readable broken file takes a slot of the cap: it can be deleted from here
+    # one click = a preview with that brand: a button of #borrador (form=), the same pattern as «Vista previa»
+    pick = lambda value, css="": f'<button form="borrador" type="submit" name="elegir" value="{value}" formaction="/w/{esc(name)}/reporte/borrador#vista-previa"{css}>'
+    listing = "".join(f'<li class="id-item">{pick(ident, " aria-pressed=" + chr(34) + str(ident == choice).lower() + chr(34))}'
+                      f'<img class="dmarca" src="data:{mark.mime};base64,{base64.b64encode(mark.limpio).decode()}" alt=""><span>{esc(mark.nombre)}</span></button>{delete(ident, mark.sha256)}</li>'
+                      for ident, mark in brands.items())
+    listing += "".join(f'<li class="id-item"><code>{ident}</code> (archivo no válido){delete(ident, sha)}</li>' for ident, sha in broken)
+    box = (f'<img class="dmarca" src="data:{shown_mark.mime};base64,{base64.b64encode(shown_mark.limpio).decode()}" alt="{esc(shown_mark.nombre)}">' if shown_mark
+           else f'<span class="dlogo" role="img" aria-label="{BRAND_LINE}"></span>')
+    mine = block == "emisor"
+    upload = (f'<form class="id-up" method="post" action="{action}" enctype="multipart/form-data" data-guard>{hidden("subir", "", "ninguno")}'
+              f'<label>Nombre<input type="text" name="nombre" maxlength="120" required value="{esc(state.get("nombre", "")) if mine else ""}"></label>'
+              f'<label>Logo<input type="file" name="archivo" accept="image/png,image/jpeg" required data-max-archivos="1" data-max-bytes="{IMAGE_MAX_BYTES}"></label>'
+              '<button type="submit">Subir otro logo</button></form>')
+    issuer = (f'<div class="id-slot" id="id-emisor"><h3>Logo del emisor <span>(opcional)</span></h3><div class="id-row"><div class="id-box">{box}</div>'
+              f'<div class="id-actions"><details class="id-change"{" open" if mine else ""}><summary>{ico("pencil")}Cambiar</summary>'
+              f'<ul class="id-list">{listing}</ul>{library}{upload}</details>'
+              + (pick("", ' class="button-secondary"') + ico("trash") + "Quitar</button>" if choice != "" else "")
+              # a click only previews: the confirmation sits next to the logo, it is «Guardar borrador» (the choice is saved with the draft, D6)
+              + ('<p class="id-pending">Marca sin guardar.</p><button form="borrador" type="submit" name="accion" value="guardar">Confirmar marca</button>' if pending else "")
+              + f'</div></div><p class="id-hint">{ID_HINT}</p><p class="id-hint">Reutilizable en otros reportes.</p>{notes}</div>')
+    # the client's slot: the forms of spec 027 T5 (ticket bound to the action, the workspace and the file seen)
+    caction = f'/w/{esc(name)}/reporte/logo-cliente'
+    chidden = lambda accion: (f'<input type="hidden" name="accion" value="{accion}"><input type="hidden" name="tipo" value="{esc(tipo)}"><input type="hidden" name="idioma" value="{esc(lang)}">'
+                              f'<input type="hidden" name="visto" value="{client_seen}"><input type="hidden" name="ficha" value="{ticket(ctx, "logo-cliente", accion, name, client_seen)}">')
+    cnotes = "".join(f'<p class="notice" role="alert">{esc(text_)}</p>' for text_ in ((ctx.state_message if block == "cliente" else ""), client_note) if text_)
+    has_client = bool(client_logo or client_note)
+    cfile = (f'Logo (PNG o JPEG, hasta {IMAGE_MAX_BYTES // 1024} KiB)<input type="file" name="archivo" accept="image/png,image/jpeg" required data-max-archivos="1" data-max-bytes="{IMAGE_MAX_BYTES}">')
+    cupload = (f'<form class="id-up" method="post" action="{caction}" enctype="multipart/form-data" data-guard>'
+               + (f'<label>{cfile}</label>' if has_client else f'<label class="id-box id-elegir" for="logo-cliente-archivo">{ico("image")}Elegir imagen</label>'
+                  f'<input type="file" name="archivo" id="logo-cliente-archivo" class="id-file" accept="image/png,image/jpeg" required data-max-archivos="1" data-max-bytes="{IMAGE_MAX_BYTES}">')
+               + f'{chidden("subir")}<button type="submit">{"Cambiar logo" if has_client else "Subir logo"}</button></form>')
+    cremove = (f'<form method="post" action="{caction}" enctype="multipart/form-data" data-guard>{chidden("quitar")}<button class="button-secondary" type="submit">{ico("trash")}Quitar</button></form>'
+               if client_seen != "ninguno" else "")
+    cbox = (f'<img class="dcliente" src="data:{client_logo.mime};base64,{base64.b64encode(client_logo.limpio).decode()}" alt="Logo del cliente">' if client_logo
+            else '<span class="id-empty">Sin logo</span>')  # only beside a refused file (client_note): with none the slot is the dashed «Elegir imagen» box itself (D20)
+    fold = f'<details class="id-change"{" open" if block == "cliente" else ""}><summary>{ico("pencil")}Cambiar</summary>{cupload}</details>'
+    client = (f'<div class="id-slot" id="id-cliente"><h3>Logo del cliente <span>(opcional)</span></h3><div class="id-row">'
+              + (f'<div class="id-box">{cbox}</div><div class="id-actions">{fold}{cremove}</div>' if has_client else cupload) + '</div>'
+              f'<p class="id-hint">{ID_HINT}</p><p class="id-hint">Exclusivo de {esc(name)}.</p>{cnotes}</div>')
+    # spec 029 D9: fixed words (Gekko's own logo is a logo too); «Revisar» and the panel open only on what blocks or refused
+    words = "Revisar" if notes or cnotes else ("Marca propia" if shown_mark else "Gekko") + (" + cliente" if client_logo else "")
+    return bloque("identidad-p", "image", "Identidad del reporte", words, f'<div class="identidad" id="identidad"><div class="id-grid">{issuer}{client}</div></div>',
+                  bool(notes or cnotes or pending))
+
+
+IDENTITY_SECTION = re.compile(r'<details class="bloque" id="identidad-p".*?</div></details>', re.S)
+
+
+def without_identity(page: str) -> str:
+    """The page without «Identidad del reporte» (it lists every logo of the library): what the selftests compare when they look at the sheet only."""
+    return IDENTITY_SECTION.sub("", page)
+
+
+def post_marca(ctx: Ctx, name: str, body: bytes, content_type: str) -> Response:
+    """POST /w/<ws>/reporte/marca: upload (`subir`) or delete (`borrar`) a logo of the issuer library. A refusal draws the report again with the message inside the issuer's slot."""
+    try:
+        form, files = parse_multipart(body, content_type)
+    except MultipartError as error:
+        return too_big(ctx, BRAND_MAX_BODY) if error.status == 413 else fixed(400, ctx)
+    plantillas, _ = load_templates(ctx.templates)
+    accion, tipo = form.get("accion", [""])[0], form.get("tipo", [""])[0]
+    if len(form.get("accion", [])) != 1 or accion not in BRAND_ACTIONS or len(form.get("tipo", [])) != 1 or tipo not in plantillas:
+        return fixed(400, ctx)
+    error, _, _ = locate_workspace(ctx, name)
+    if error:
+        return error
+    ident, seen = form.get("id", [""])[0], form.get("visto", [""])[0]
+    ficha = form.get("ficha", [])
+    if len(ficha) != 1 or not ticket_ok(ctx, ficha[0], "marca", accion, name, ident, seen):
+        return fixed(403, ctx)
+    lang = form.get("idioma", ["en"])[0]
+    lang = lang if lang in LABELS else "en"
+    query = urlencode({"tipo": tipo, "idioma": lang})
+    written = {"bloque": "emisor", "nombre": form.get("nombre", [""])[0]}
+
+    def refuse(status: int, message: str) -> Response:
+        result = report_route(dataclasses.replace(ctx, state_message=message, state_values=written, back=f"/w/{name}/reporte?{query}"), name, f"/w/{name}/reporte", query, plantillas)
+        return status, result[1], result[2]
+
+    unknown, repeated = sorted(set(form) - set(BRAND_FIELDS)), sorted(k for k, v in form.items() if len(v) > 1)
+    brands, notices = load_brands()
+    again = " Vuelve a elegir el archivo del logo." if files else ""  # the browser dropped the file of any refused upload
+    if unknown or repeated:
+        return refuse(422, f"Campo {'desconocido' if unknown else 'repetido'}: {(unknown or repeated)[0][:40]}. No se guardó nada.{again}")
+    if len(files) > 1 or (accion == "borrar" and files) or (accion == "subir" and not files):
+        return refuse(422, "Elige un solo archivo de logo (ninguno al borrar). No se guardó nada.")
+    if accion == "subir":
+        if ident or seen != "ninguno":
+            return refuse(422, "Marca: subir no lleva identificador. No se guardó nada.")
+    elif not MARCA_ID.fullmatch(ident) or not (seen == "ninguno" or SHA_RE.fullmatch(seen)):
+        return refuse(422, "Marca: identificador: no tiene la forma del módulo. No se guardó nada.")
+    elif seen == "ninguno" and ident not in brands and not any(ident in note for note in notices):
+        return refuse(422, "Marca: identificador: la marca no existe. No se guardó nada.")
+    if accion == "borrar" and form.get("confirmar") != ["1"]:
+        return refuse(422, "Marca la casilla de confirmación para borrar. No se borró nada.")
+    try:
+        if accion == "borrar":
+            save_brand(None, ident, None, None, seen)
+        else:
+            save_brand(None, None, {"nombre": form.get("nombre", [""])[0]}, files[0], seen)
+    except Refusal as refusal:
+        invalid = refusal.kind in ("invalid_brand", "invalid_image")
+        nothing = "No se borró nada." if accion == "borrar" else "No se guardó nada."
+        why = (brand_refusal_text(refusal) if invalid else "Otra pestaña cambió o borró este logo." if refusal.kind == "stale"
+               else "La biblioteca de logos tiene un enlace o un archivo que no es regular; arréglalo a mano.")  # a closed table: never the raw refusal (it can carry a path)
+        return refuse(422 if invalid else 409, f"{why} {nothing}{again}" + ("" if invalid else " La lista de logos muestra lo vigente."))
+    return 303, response_headers(ctx) + [("Location", f"/w/{name}/reporte?{query}")], b""
+
+
+LOGO_FIELDS = ("accion", "visto", "ficha", "tipo", "idioma")
+
+
+def post_logo_cliente(ctx: Ctx, name: str, body: bytes, content_type: str) -> Response:
+    try:
+        form, files = parse_multipart(body, content_type)
+    except MultipartError as error:
+        return too_big(ctx, MAX_BODY) if error.status == 413 else fixed(400, ctx)
+    plantillas, _ = load_templates(ctx.templates)
+    accion, tipo = form.get("accion", [""])[0], form.get("tipo", [""])[0]
+    if len(form.get("accion", [])) != 1 or accion not in ("subir", "quitar") or tipo not in plantillas:
+        return fixed(400, ctx)
+    error, _, _ = locate_workspace(ctx, name)
+    if error:
+        return error
+    seen, ficha = form.get("visto", [""])[0], form.get("ficha", [])
+    if len(ficha) != 1 or not ticket_ok(ctx, ficha[0], "logo-cliente", accion, name, seen):
+        return fixed(403, ctx)
+    lang = form.get("idioma", ["en"])[0]
+    lang = lang if lang in LABELS else "en"
+    query = urlencode({"tipo": tipo, "idioma": lang})
+
+    def refuse(status: int, message: str) -> Response:
+        result = report_route(dataclasses.replace(ctx, state_message=message, state_values={"bloque": "cliente"}, back=f"/w/{name}/reporte?{query}"), name, f"/w/{name}/reporte", query, plantillas)
+        return status, result[1], result[2]
+
+    unknown, repeated = sorted(set(form) - set(LOGO_FIELDS)), sorted(k for k, v in form.items() if len(v) > 1)
+    if unknown or repeated:
+        return refuse(422, f"Campo {'desconocido' if unknown else 'repetido'}: {(unknown or repeated)[0][:40]}. No se guardó nada.")
+    if not (seen == "ninguno" or SHA_RE.fullmatch(seen)):
+        return refuse(422, "Logo del cliente: la huella no tiene la forma del módulo. No se guardó nada.")
+    if len(files) != (1 if accion == "subir" else 0):
+        return refuse(422, "Elige un solo archivo de logo. No se guardó nada." if accion == "subir" else "Quitar el logo no lleva archivo. No se guardó nada.")
+    try:
+        save_client_logo(ctx.root / "engagements" / name, files[0] if files else None, seen)
+    except Refusal as refusal:
+        invalid = refusal.kind == "invalid_image"
+        return refuse(422 if invalid else 409, f"Logo del cliente: {refusal}. No se guardó nada." + (" Vuelve a elegir el archivo." if files else "")
+                      + ("" if invalid else " La página muestra lo vigente."))
+    return 303, response_headers(ctx) + [("Location", f"/w/{name}/reporte?{query}")], b""
+
+
 def too_big(ctx: Ctx, limit: int) -> Response:
     body_text = f'<h1>Pedido demasiado grande</h1><p role="alert">El máximo es {limit} bytes.</p>'
     return 413, response_headers(ctx), page(ctx, "Pedido demasiado grande", [], body_text)[2]
@@ -2867,7 +3800,8 @@ def respond(method: str, path: str, query: str, headers: dict[str, str], ctx: Ct
     edit_path, comment_path = EDIT_PATH.fullmatch(path), COMMENT_PATH.fullmatch(path)
     draft_path = DRAFT_PATH.fullmatch(path)
     gallery_page_path, gallery_del = GALLERY_PAGE.fullmatch(path), GALLERY_DEL.fullmatch(path)
-    write_path = state_path or chat_path or edit_path or comment_path or draft_path or gallery_page_path or gallery_del
+    marca_path, logo_path = MARCA_PATH.fullmatch(path), LOGO_PATH.fullmatch(path)
+    write_path = state_path or chat_path or edit_path or comment_path or draft_path or gallery_page_path or gallery_del or marca_path or logo_path
     if method not in ("GET", "POST") or (method == "POST" and path not in ("/actualizar", "/tema", "/barra") and not write_path):
         return fixed(405, ctx)
     ctx = dataclasses.replace(ctx, theme=theme_cookie(h), bar=bar_cookie(h), back=path + (f"?{query}" if query else ""))
@@ -2888,6 +3822,10 @@ def respond(method: str, path: str, query: str, headers: dict[str, str], ctx: Ct
             return post_draft(ctx, draft_path[1], body)
         if gallery_page_path:
             return post_gallery(ctx, gallery_page_path[1], body, h.get("content-type", ""))
+        if logo_path:
+            return post_logo_cliente(ctx, logo_path[1], body, h.get("content-type", ""))
+        if marca_path:
+            return post_marca(ctx, marca_path[1], body, h.get("content-type", ""))
         if gallery_del:
             return post_gallery_delete(ctx, gallery_del[1], gallery_del[2], gallery_del[3], body)
         if path == "/tema":
@@ -3318,6 +4256,11 @@ class SelftestProvider:
                 write(b"data: [DONE]\n\n")
         except OSError:
             self.closed_at.append(time.monotonic())
+
+
+def urlencode_seq(fields, **kw):
+    kw.setdefault("doseq", True)
+    return urlencode(fields, **kw)
 
 
 def selftest_chat(ok, tmp: Path) -> None:
@@ -3820,7 +4763,7 @@ def selftest_chat_cases(ok, tmp: Path, servers: list) -> None:
     provider.answer = "Respuesta de prueba."
     xss_page = request("/w/xss/f/1")[2]
     tags = [t for t in re.findall(r'<(?:[^>"]|"[^"]*")*>', xss_page) if re.search(r"\son\w+=", re.sub(r'"[^"]*"', '""', t))]
-    ok("REQ-RPT-031", "&lt;script&gt;alert(1)&lt;/script&gt;" in xss_page and "&lt;img src=x" in xss_page and not re.search(r"<script|<img", xss_page) and not tags
+    ok("REQ-RPT-031", "&lt;script&gt;alert(1)&lt;/script&gt;" in xss_page and "&lt;img src=x" in xss_page and not re.search(r"<script|<img", strip_page_js(xss_page)) and not tags
        and "\x1b" not in xss_page and not any(c in xss_page for c in "‮​") and not re.search(r"<[^>]*javascript:", xss_page)
        and xss_page.count("<a ") == baseline.count("<a ") and xss_page.count('href="') == baseline.count('href="') and foreign_svg(xss_page).count("<svg ") == 1
        and 'style="' not in xss_page,
@@ -4083,11 +5026,11 @@ def selftest_chat_cases(ok, tmp: Path, servers: list) -> None:
     expected_csp = (f"default-src 'none'; style-src 'sha256-{CSS_HASH}'; font-src data:; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
     brand_pages = [request(p) for p in ("/", "/w/ws/", "/w/ws/f/1", "/w/ws/reporte", "/nope")]
     served_csps = [p[1]["content-security-policy"] for p in brand_pages] + [request("/", extra={"Cookie": "gekko_tema=claro"})[1]["content-security-policy"]]
-    report_csp = served_csps.pop(3)  # /w/ws/reporte: today's plus exactly the pinned script-src (REQ-RPT-071)
-    ok("REQ-RPT-007", all(c == expected_csp for c in served_csps) and report_csp == expected_csp + f"; script-src 'sha256-{UNSAVED_JS_HASH}'"
-       and not any(word in c for c in [*served_csps, report_csp] for word in ("connect-src", "unsafe", str(provider.port)))
+    script_csps = [served_csps.pop(i) for i in (3, 2, 1)]  # list, detail and report: today's plus exactly the pinned script-src (REQ-RPT-071)
+    ok("REQ-RPT-007", all(c == expected_csp for c in served_csps) and all(c == expected_csp + f"; script-src 'sha256-{PAGE_JS_HASH}'" for c in script_csps)
+       and not any(word in c for c in [*served_csps, *script_csps] for word in ("connect-src", "unsafe", str(provider.port)))
        and not any("script-src" in c for c in served_csps),
-       "the CSP is today's plus `img-src 'self' data:` only on every page but the report, which adds exactly its pinned script-src: no connect-src, no Provider origin, with and without a theme cookie")
+       "the CSP is today's plus `img-src 'self' data:` on every page but the list, detail and report, which add exactly their pinned script-src: no connect-src, no Provider origin, with and without a theme cookie")
     pixels = {"iso": re.findall(r'--iso:url\("data:image/png;base64,([A-Za-z0-9+/=]+)"\)', CSS), "logo": re.findall(r'--logo:url\("data:image/png;base64,([A-Za-z0-9+/=]+)"\)', CSS)}
     brand_dir = HERE / "brand"
     file_of = lambda kind, variant: (brand_dir / f"{kind}-{variant}.png").read_bytes()
@@ -4185,62 +5128,89 @@ def selftest_chat_cases(ok, tmp: Path, servers: list) -> None:
         post(name, 1, "preguntar")
         sent[name] = provider.requests[-1]["body"]
     shots_dir = make_workspace(root, "shots", [plain])
-    def deliverables():
+    def deliverables(tipo):
         digest = read_ledger(root, "shots").digest
-        return ([raw_get(f"/w/shots/reporte.{ext}", f"ledger={digest}") for ext in ("md", "html", "imprimir")],
-                render_md([row_of("shots")]), render_md([row_of("shots")], show_all=True), render_report([row_of("shots")], tipo="tecnico", workspace="shots"))
-    before_shots = deliverables()
-    (shots_dir / "findings.jsonl").write_text(json.dumps(with_shots) + "\n")
-    after_shots = deliverables()
-    ok("REQ-RPT-062", sent["shots-a"] == sent["shots-b"] and before_shots == after_shots,
-       "a row with screenshots gives the Provider the same request body and `.md`, `render`, `render --all` and `render --tipo` byte for byte the same")
+        return ([raw_get(f"/w/shots/reporte.{ext}", f"ledger={digest}&tipo={tipo}") for ext in ("md", "html", "imprimir")],
+                render_md([row_of("shots")]), render_md([row_of("shots")], show_all=True), render_report([row_of("shots")], tipo=tipo, workspace="shots"))
+    # 023b: the Technical report now carries the captures of an included row, so it is compared for a row that is left out
+    # (confirmed without corroboration) and the Executive one, which lists no `capturas`, for the included row.
+    left_out = {**plain, "corroboration": ""}
+    same_deliverables = []
+    for tipo, without, with_ in (("ejecutivo", plain, with_shots), ("tecnico", left_out, {**left_out, "evidence": with_shots["evidence"]})):
+        (shots_dir / "findings.jsonl").write_text(json.dumps(without) + "\n")
+        before_shots = deliverables(tipo)
+        (shots_dir / "findings.jsonl").write_text(json.dumps(with_) + "\n")
+        same_deliverables.append(before_shots == deliverables(tipo))
+    ok("REQ-RPT-062", sent["shots-a"] == sent["shots-b"] and same_deliverables == [True, True],
+       "a row with screenshots gives the Provider the same request body and `.md`, `render`, `render --all` and `render --tipo` byte for byte the same (the Executive report, and the Technical one for a row left out)")
 
 
 class FormReader(html.parser.HTMLParser):
-    """What a browser would submit, form by form: hidden and text inputs, the checked radios, textarea contents."""
+    """What a browser would submit, form by form: hidden and text inputs, the checked radios, textarea contents.
+    A control with form="id" belongs to the form with that id, wherever it sits (also before it): resolved once the page is read, in document order.
+    A name posted more than once (the section `orden`) is a list under `fields`; `buttons` are the submit buttons in document order."""
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.forms: list[dict] = []
         self.current: dict | None = None
-        self.area: str | None = None
+        self.area: dict | None = None
         self.nested = False
+        self.controls: list[dict] = []
+
+    def _control(self, a, kind, **more):
+        control = {"owner": a["form"] if a.get("form") else self.current, "kind": kind, "name": a.get("name"), "attrs": a, **more}
+        self.controls.append(control)
+        return control
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         if tag == "form":
             self.nested = self.nested or self.current is not None
-            self.current = {"action": a.get("action"), "fields": {}, "names": []}
+            self.current = {"action": a.get("action"), "fields": {}, "names": [], "buttons": [], "attrs": a}
             self.forms.append(self.current)
-        elif self.current is not None and tag == "textarea":
-            self.area = a["name"]
-            self.current["fields"][self.area] = ""
-            self.current["names"].append(self.area)
-        elif self.current is not None and tag == "input":
-            name = a.get("name")
-            if name:
-                self.current["names"].append(name)
-                if a.get("type") != "radio" or "checked" in a:
-                    self.current["fields"][name] = a.get("value", "")
-        elif self.current is not None and tag == "button" and a.get("name"):
-            self.current["names"].append(a["name"])
+        elif tag == "textarea":
+            self.area = self._control(a, "textarea", value="")
+        elif tag == "input":
+            if a.get("name") and (a.get("type") != "radio" or "checked" in a):
+                self._control(a, "input", value=a.get("value", ""))
+            elif a.get("name"):
+                self._control(a, "radio")
+        elif tag == "button" and a.get("name"):
+            self._control(a, "button", value=a.get("value", ""))
 
     def handle_data(self, data):
         if self.area is not None:
-            self.current["fields"][self.area] += data
+            self.area["value"] += data
 
     def handle_endtag(self, tag):
         if tag == "textarea" and self.area is not None:
-            fields = self.current["fields"]
-            fields[self.area] = fields[self.area].removeprefix("\n")  # a browser drops one newline right after <textarea>
+            self.area["value"] = self.area["value"].removeprefix("\n")  # a browser drops one newline right after <textarea>
             self.area = None
         elif tag == "form":
             self.current = None
+
+    def close(self):
+        super().close()
+        for control in self.controls:
+            owner = control["owner"]
+            if isinstance(owner, str):
+                owner = next((f for f in self.forms if f["attrs"].get("id") == owner), None)
+            if owner is None or not control["name"]:
+                continue
+            name = control["name"]
+            owner["names"].append(name)
+            if control["kind"] == "button":
+                owner["buttons"].append((name, control["value"]))
+            elif control["kind"] != "radio":
+                fields = owner["fields"]
+                fields[name] = [*(fields[name] if isinstance(fields[name], list) else [fields[name]]), control["value"]] if name in fields else control["value"]
 
 
 def forms_of(page: str) -> FormReader:
     reader = FormReader()
     reader.feed(page)
+    reader.close()
     return reader
 
 
@@ -4248,14 +5218,19 @@ def form_with(page: str, suffix: str) -> dict | None:
     return next((f for f in forms_of(page).forms if (f["action"] or "").endswith(suffix)), None)
 
 
-ALLOWED_IMG = re.compile(r'<img src="/w/[^"/<>&]+/galeria/[0-9a-f]{64}\.(?:png|jpg)" alt="Captura \d+" loading="lazy">|<img class="dmarca" src="data:image/(?:png|jpeg);base64,[A-Za-z0-9+/=]+" alt="[^"<>]*">')
+ALLOWED_IMG = re.compile(r'<img src="/w/[^"/<>&]+/galeria/[0-9a-f]{64}\.(?:png|jpg)" alt="Captura \d+" loading="lazy">|<img class="dmarca" src="data:image/(?:png|jpeg);base64,[A-Za-z0-9+/=]+" alt="[^"<>]*">|<img src="data:image/(?:png|jpeg);base64,[A-Za-z0-9+/=]+" alt="Captura \d+">|<img class="dcliente" src="data:image/(?:png|jpeg);base64,[A-Za-z0-9+/=]+" alt="(?:Logo del cliente|Client logo)">')
 
 
-def markup_problems(page: str, report: bool = False) -> list[str]:
+def strip_page_js(page: str) -> str:
+    """The page without its one pinned script, which must sit right before `</body></html>`; any other page comes back as it is."""
+    tail = f"<script>{PAGE_JS}</script></body></html>"
+    return page.removesuffix(tail) + "</body></html>" if page.endswith(tail) else page
+
+
+def markup_problems(page: str, script: bool = False) -> list[str]:
     """Anything a page must never carry: scripts, images, a second svg, event attributes, javascript: URLs, ESC, localStorage.
-    The report page (report=True) may carry exactly one `<script>{UNSAVED_JS}</script>` (REQ-RPT-071); anything else is a problem."""
-    if report:
-        page = page.replace(f"<script>{UNSAVED_JS}</script>", "", 1)
+    An interactive page (script=True) may carry exactly one `<script>{PAGE_JS}</script>` right before `</body>` (REQ-RPT-071); anything else is a problem."""
+    page = strip_page_js(page) if script else page
     problems = re.findall(r"<(?:script|iframe|object|embed)\b", page)
     problems += [tag for tag in re.findall(r"<img\b[^>]*>", page) if not ALLOWED_IMG.fullmatch(tag)]  # only the gallery's fixed form and the template mark
     problems += ["svg"] if foreign_svg(page).count("<svg ") > 1 else []
@@ -4266,7 +5241,498 @@ def markup_problems(page: str, report: bool = False) -> list[str]:
     return problems
 
 
+def spec029_baseline(tmp: Path) -> dict[str, str]:
+    """Spec 029 T0: the sha256 of the `.top` of the index, the list, the detail and «Adjuntos», and of the three downloads, of one fixed
+    synthetic workspace (with a saved draft). The report page's own bar changes with the 029; these must not."""
+    root = tmp / "base029"
+    rows = [{"id": "F-T0", "title": "Base <b>", "severity": "high", "status": "confirmed", "corroboration": "second signal", "target": "lab", "impact": "Impact"},
+            {"id": "F-T1", "title": "Hypothesis", "severity": "low", "status": "hypothesis", "target": "lab"}]
+    ws = make_workspace(root, "ws029", rows)
+    (ws / ".gekko-web" / "borradores").mkdir(parents=True)
+    (ws / ".gekko-web" / "borradores" / "tecnico.json").write_text(json.dumps({"titulo": "Base 029", "resumen": "Resumen <i>"}, ensure_ascii=False))
+    ctx = Ctx(root, 4996, True)
+    get = lambda path, query="": respond("GET", path, query, {"Host": "127.0.0.1:4996"}, ctx, b"")
+    top = lambda answer: hashlib.sha256(re.search(r'<header class="top">.*?</header>', answer[2].decode(), re.S)[0].encode()).hexdigest() if answer[0] == 200 else f"status {answer[0]}"
+    shas = {label: top(get(path)) for label, path in (("indice", "/"), ("lista", "/w/ws029/"), ("detalle", "/w/ws029/f/1"), ("adjuntos", "/w/ws029/galeria"))}
+    pins = {"tipo": "tecnico", "idioma": "es", "ledger": read_ledger(root, "ws029").digest, "borrador": read_draft(ws, "tecnico")[1]}
+    for ext in ("md", "html", "imprimir"):
+        status, _, body = get(f"/w/ws029/reporte.{ext}", urlencode(pins))
+        shas[ext] = hashlib.sha256(body).hexdigest() if status == 200 else f"status {status}"
+    return shas
+
+
+SPEC029_BASELINE = {"indice": "c331c8a0b34be00af42af4340ec50fd91190e6231cebd05b044d9558c84b9547", "lista": "b10ddf876dc732083170e31d103fc7a07135de2999da70a4c5af21d8bef13681",
+                    "detalle": "07aedcc23d94feda429dd3a9eeeae68a0530e8742b858bc6ddc9f1300ad56ee6", "adjuntos": "e2653dec07d5028baa0f88eff4a3c3d788f3f13efef0d1f42485a0fe6ef66705",
+                    "md": "011164a48c46aeece9d7c08652722b03670b20a81d0fedeb6a7f03c1f9de8bce", "html": "48b41f38237a175525c5260d3e57d2b0cc82824d1e3006bd5953512434994121",
+                    "imprimir": "48b41f38237a175525c5260d3e57d2b0cc82824d1e3006bd5953512434994121"}  # spec 029 T0: measured on 083590c (the 028), before any change of the 029
+
+
+def selftest_spec029(ok, tmp: Path) -> None:
+    shas = spec029_baseline(tmp)
+    ok("REQ-RPT-054", all(shas[k] == SPEC029_BASELINE.get(k) for k in ("indice", "lista", "detalle", "adjuntos")),
+       "spec 029 T0: the .top of the index, the list, the detail and «Adjuntos» is byte for byte the one of the 028 (only the report page changes its bar)")
+    ok("REQ-RPT-050", all(shas[k] == SPEC029_BASELINE.get(k) for k in ("md", "html", "imprimir")),
+       "spec 029 T0: the .md, .html and .imprimir of a fixed workspace with a saved draft are byte for byte those of the 028")
+    selftest_spec029_bar(ok, tmp)
+    selftest_spec029_editor(ok, tmp)
+    selftest_spec029_preview(ok, tmp)
+
+
+def selftest_spec029_bar(ok, tmp: Path) -> None:
+    """Spec 029 T1 (block A): one bar with the title, the draft state and the actions (AC1, AC3, AC5), Enter is still a preview (AC2),
+    «k hallazgos incluidos de n» once, and the full-height edge-to-edge CSS (AC6) (REQ-RPT-074, -045, -054)."""
+    from unittest import mock
+    urlencode = urlencode_seq
+    outer_library = os.environ["XDG_CONFIG_HOME"]
+    (tmp / "xdg-029").mkdir()
+    os.environ["XDG_CONFIG_HOME"] = str(tmp / "xdg-029")
+    try:
+        root = tmp / "t1-029"
+        ctx = Ctx(root, 4979, True)
+        rows = [{"id": "F-1", "title": "Uno", "severity": "high", "status": "confirmed", "corroboration": "sig", "target": "lab"},
+                {"id": "F-2", "title": "Dos", "severity": "low", "status": "confirmed", "corroboration": "sig", "target": "lab"},
+                {"id": "F-3", "title": "Tres", "severity": "low", "status": "hypothesis", "target": "lab"}]
+        wss = {name: make_workspace(root, name, rows) for name in ("ws1", "ws2", "ws3", "ws4")}
+        id_a = save_brand(None, None, {"nombre": "Marca A"}, selftest_png(1, 1), "ninguno")
+        id_b = save_brand(None, None, {"nombre": "Marca B"}, selftest_png(2, 2), "ninguno")
+
+        def request(path, query="", method="GET", body=b"", use=None):
+            status, _, answer = respond(method, path, query, {"Host": f"127.0.0.1:{ctx.port}", "Sec-Fetch-Site": "same-origin"}, use or ctx, body)
+            return status, answer.decode("utf-8", "replace")
+
+        page = lambda ws="ws1", tipo="tecnico": request(f"/w/{ws}/reporte", urlencode({"tipo": tipo, "idioma": "es"}))
+
+        def post(ws="ws1", tipo="tecnico", form_page=None, **fields):
+            form = form_with(form_page or page(ws, tipo)[1], "/reporte/borrador")["fields"]
+            return request(f"/w/{ws}/reporte/borrador", method="POST", body=urlencode({**form, **fields}, doseq=True).encode())
+
+        bar = lambda body: (re.search(r'<header class="top">(.*?)</header>', body, re.S) or ["", ""])[1]
+        hostile = '"><script>x</script>\u202e'
+        answers = {"get": page(), "get ejecutivo": page(tipo="ejecutivo")}
+        stale_form = page()[1]
+        answers["guardar"] = post(accion="guardar", titulo=hostile)
+        answers["get guardado"] = page()
+        answers["previa"] = post(accion="previsualizar", resumen="cambiado")
+        answers["previa 422"] = post(mover="nada:arriba")
+        answers["previa 409"] = post(elegir="0123456789abcdef")
+        answers["guardar 422"] = post(accion="guardar", papel="x")
+        answers["guardar 409"] = post(form_page=stale_form, accion="guardar", resumen="viejo")
+        answers["get ejecutivo guardado"] = (post(tipo="ejecutivo", accion="guardar", resumen="r"), page(tipo="ejecutivo"))[1]
+        with mock.patch.dict(globals(), {"save_brand_choice": lambda *a: (_ for _ in ()).throw(Refusal("stale", "x"))}):
+            answers["parcial"] = post(accion="guardar", marca=id_a, resumen="texto parcial")
+        codes = {k: v[0] for k, v in answers.items()}
+        ok("REQ-RPT-074", codes == {"get": 200, "get ejecutivo": 200, "guardar": 303, "get guardado": 200, "previa": 200, "previa 422": 422, "previa 409": 409,
+                                    "guardar 422": 422, "guardar 409": 409, "get ejecutivo guardado": 200, "parcial": 409},
+           f"spec 029 T1: the fixture answers as planned {codes}")
+        shown = {k: v[1] for k, v in answers.items() if v[0] != 303}
+
+        # AC1: one bar, one h1 in it, no page-head; the actions in order and then the gear
+        def one_bar(body):
+            top = bar(body)
+            marks = ['<p class="estado" role="status">', ">Actualizar vista previa</button>", ">Guardar borrador</button>", "Exportar PDF", 'aria-label="Más acciones"', 'aria-label="Ajustes"']
+            at = [top.find(m) for m in marks]
+            before_main, main_left = body.split("<main>", 1)[0], body.split("<main>", 1)[1].split('id="vista-previa"', 1)[0]
+            return ('class="page-head"' not in body and 'class="subtitle"' not in body and 'class="page-actions"' not in body and before_main.count("<h1") == 1
+                    and re.search(r'<div class="top-t"><nav class="crumbs" aria-label="Ruta">.*?</nav><h1>[^<]+</h1></div>', top) is not None
+                    and main_left.count("<h1") == 0 and min(at) >= 0 and at == sorted(at) and not markup_problems(body, script=True))
+        ok("REQ-RPT-074", all(one_bar(body) for body in shown.values()),
+           "spec 029 AC1: GET, Vista previa 200, 409 and 422, Technical and Executive, with and without a draft: no page-head or subtitle, one h1 inside .top under the breadcrumb, "
+           "then the state, «Actualizar vista previa», «Guardar borrador», «Exportar PDF», «⋮» and the gear, in that order")
+        saved_h1 = (re.search(r"<h1>(.*?)</h1>", bar(shown["get guardado"])) or [None, ""])[1]
+        ok("REQ-RPT-074", "&quot;&gt;&lt;script&gt;x&lt;/script&gt;" in saved_h1 and "<script>x" not in shown["get guardado"] and "<script>x" not in shown["previa"]
+           and not re.search(r'\w+="[^"]*script', bar(shown["get guardado"])),
+           "spec 029 AC1: a hostile saved title reaches the bar's h1 only escaped, as text, and no attribute of the bar")
+        no_tecnico = tmp / "t1-029-sin-tecnico"
+        no_tecnico.mkdir()
+        (no_tecnico / "ejecutivo.json").write_bytes((TEMPLATES_DIR / "ejecutivo.json").read_bytes())
+        unav = request("/w/ws1/reporte", "", use=dataclasses.replace(ctx, templates=no_tecnico))
+        ok("REQ-RPT-074", unav[0] == 200 and "<h1>Reporte</h1>" in bar(unav[1]) and not any(m in bar(unav[1]) for m in ("Guardar borrador", "Exportar PDF", 'class="estado"', "data-retenida"))
+           and 'class="page-head"' not in unav[1] and not markup_problems(unav[1], script=True),
+           "spec 029 AC1: with no valid Technical template the bar has the title and no save, export or state")
+
+        # AC2: Enter is still a preview — the first submit of #borrador in document order, also with two brands and the held-download notice
+        def first_submit(body):
+            reader = forms_of(body)
+            return next(((c["name"], c["value"]) for c in reader.controls if c["kind"] == "button" and c["owner"] == "borrador" and c["attrs"].get("type", "submit") == "submit"), None)
+        ok("REQ-RPT-074", all(first_submit(body) == ("accion", "previsualizar") for body in shown.values())
+           and all(f'name="elegir" value="{i}"' in shown["get"] for i in (id_a, id_b)) and all("data-retenida" in shown[k] for k in ("get", "previa", "guardar 409", "guardar 422")),
+           "spec 029 AC2: in GET, 200, 409 and 422, with a library of two brands and the held-download notice drawn, the first submit button of #borrador is accion=previsualizar")
+
+        # AC3: the state the server draws, text and icon
+        state = lambda body: (re.search(r'<p class="estado" role="status"><svg class="ico" aria-hidden="true"><use href="#i-[a-z-]+"/></svg><span>(.*?)</span></p>', bar(body)) or [None, None])[1]
+        states = {k: state(v) for k, v in shown.items()}
+        ok("REQ-RPT-074", states["get"] == "Sin borrador guardado" and re.fullmatch(r'Guardado · <time data-guardado datetime="[0-9T:-]+Z">[^<]+</time>', states["get guardado"] or "")
+           and all(states[k] == "Cambios sin guardar" for k in ("previa", "previa 422", "previa 409")) and all(states[k] == "Error al guardar" for k in ("guardar 422", "guardar 409"))
+           and states["parcial"] == "Error al guardar · el texto sí se guardó" and all('role="alert"' in shown[k] for k in ("previa 422", "previa 409", "guardar 422", "guardar 409", "parcial"))
+           and not any("Guardado ·" in bar(shown[k]) for k in ("guardar 422", "guardar 409", "parcial")),
+           f"spec 029 AC3: the bar says «Sin borrador guardado», «Guardado · <time>», «Cambios sin guardar» (a preview or its refusal), «Error al guardar» (a refused save) and the partial save, each with an icon: {states}")
+
+        # AC4 (server half): the live states are chips the server draws hidden right after the state; the script only toggles hidden (spec 029 T4)
+        live = ('<p class="estado" role="status" data-estado-sucio hidden><svg class="ico" aria-hidden="true"><use href="#i-clock"/></svg><span>Cambios sin guardar</span></p>'
+                '<p class="estado" role="status" data-estado-guardando hidden><svg class="ico" aria-hidden="true"><use href="#i-clock"/></svg><span>Guardando…</span></p>')
+        ok("REQ-RPT-074", all(re.search(r'<p class="estado" role="status"><svg class="ico" aria-hidden="true"><use href="#i-[a-z-]+"/></svg><span>(?:(?!</p>).)*</span></p>' + re.escape(live), bar(body))
+                              and strip_page_js(body).count(" data-estado-") == 2 for body in shown.values()) and "data-estado-" not in strip_page_js(unav[1]),
+           "spec 029 AC4: GET, 200, 409 and 422 draw «Cambios sin guardar» and «Guardando…» hidden right after the state, each once; the page without a Technical template draws neither")
+
+        # AC3 + AC5: what blocks an export (the brand chosen is gone, the client logo is invalid, a capture is absent or over the cap)
+        post("ws2", accion="guardar", marca=id_b, resumen="r")
+        (brand_root() / "gekko" / "marcas" / f"{id_b}.json").unlink()
+        (wss["ws3"] / ".gekko-web").mkdir(exist_ok=True)
+        (wss["ws3"] / ".gekko-web" / "logo-cliente").write_bytes(b"no es una imagen")
+        ledger4 = wss["ws4"] / "findings.jsonl"
+        sha4 = gallery_upload(ledger4, prepare_images([selftest_png(5, 4)]))[0].sha256
+        ledger4.write_text(json.dumps({**rows[0], "evidence": {"command": "c", "screenshots": [{"sha256": sha4, "type": "image/png", "estado": "confirmed",
+                                                                                                 "added": "2026-11-18T00:00:00Z", "via": "web"}]}}) + "\n")
+        direct = lambda ws, ext="imprimir", digest=None: request(f"/w/{ws}/reporte.{ext}", urlencode({"tipo": "tecnico", "idioma": "es", "ledger": read_ledger(root, ws).digest,
+                                                                                                    "borrador": digest or read_draft(wss[ws], "tecnico")[1]}))[0]
+        with mock.patch.dict(globals(), {"REPORT_IMAGES_MAX_BYTES": 0}):
+            over = page("ws4")[1]
+            over_direct = [direct("ws4", ext) for ext in ("md", "html", "imprimir")]
+        (wss["ws4"] / "evidencia" / f"{sha4}.png").unlink()
+        wss["ws5"] = make_workspace(root, "ws5", rows)  # spec 029 T6: a saved draft that is not valid blocks too
+        (wss["ws5"] / ".gekko-web" / "borradores").mkdir(parents=True, exist_ok=True)
+        (wss["ws5"] / ".gekko-web" / "borradores" / "tecnico.json").write_text('{"titulo": 5}')
+        blocked = {"ws2": page("ws2")[1], "ws3": page("ws3")[1], "ws4": page("ws4")[1], "over": over, "ws5": page("ws5")[1]}
+        disabled = lambda body, why: f'<span class="button" aria-disabled="true" title="{why}"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Exportar PDF</span>' in bar(body)
+        ok("REQ-RPT-074", {k: state(v) for k, v in blocked.items()} == {"ws2": "Exportación bloqueada · la marca elegida no está disponible", "ws3": "Exportación bloqueada · el logo del cliente no es válido",
+                                                                     "ws4": "Exportación bloqueada · una captura no está disponible", "over": "Exportación bloqueada · las capturas superan el tope",
+                                                                     "ws5": "Exportación bloqueada · el borrador guardado no es válido"}
+           and all("<a data-descarga" not in v and disabled(v, state(v)) and f"<p>{state(v)}.</p>" in bar(v) for v in blocked.values())
+           and [direct(ws) for ws in ("ws2", "ws3", "ws4")] == [409, 409, 409] and direct("ws5", digest="ninguno") == 409 and over_direct == [200, 409, 409],
+           "spec 029 AC3: a chosen brand that is gone, an invalid client logo, an absent capture, captures over the cap or a saved draft that is not valid say «Exportación bloqueada · <reason>», "
+           "draw no download link and name the reason in the disabled «Exportar PDF» and in «⋮»; the direct URLs stay 409 (over the cap only HTML and PDF: the .md carries no image, as in the 028)")
+
+        # AC5: the export and the «⋮» menu; the held-download notice the server draws, with its own save after «Actualizar vista previa»
+        saved_bar = bar(shown["get guardado"])
+        held = re.search(r'<p class="notice retenida" data-retenida hidden role="status">[^<]+<button form="borrador" type="submit" name="accion" value="guardar">Guardar borrador</button></p>', saved_bar)
+        ok("REQ-RPT-074", len(re.findall(r'<a data-descarga class="button" href="[^"]+reporte\.imprimir\?[^"]+" target="_blank" rel="noopener noreferrer"><svg[^>]*><use href="#i-download"/></svg>Exportar PDF</a>', saved_bar)) == 1
+           and saved_bar.count('class="button"') == 1 and ">Descargar Markdown (.md)</a>" in saved_bar and ">Descargar HTML (.html)</a>" in saved_bar
+           and "La copia descargada queda fuera del workspace y la retención del engagement no la alcanza." in saved_bar.split('aria-label="Más acciones"', 1)[1]
+           and not any(re.search(r">(?:Markdown|HTML|Hallazgos)</a>", bar(body)) for body in shown.values()) and strip_page_js(shown["get guardado"]).count("data-descarga") == 3
+           and held is not None and saved_bar.index(">Actualizar vista previa</button>") < held.start(),
+           "spec 029 AC5: saved, «Exportar PDF» is the only primary with data-descarga; «⋮» has «Descargar Markdown (.md)», «Descargar HTML (.html)» and the copy's retention line, "
+           "no Hallazgos link; the held-download notice is drawn hidden in the bar with a save button after «Actualizar vista previa»")
+        ok("REQ-RPT-074", all("<a data-descarga" not in shown[k] and disabled(shown[k], "Guarda el borrador para exportar")
+                              for k in ("previa", "previa 422", "previa 409", "guardar 422", "guardar 409", "parcial"))
+           and "Las descargas son del borrador guardado" not in shown["previa"],
+           "spec 029 AC5: a page with unsaved values (200, 409, 422) has no download link and a disabled «Exportar PDF» with no href")
+
+        # «k hallazgos incluidos de n» once, in the bar of the preview
+        ok("REQ-RPT-045", all(body.count("hallazgos incluidos de") == 1 and '<span class="bar-n">2 hallazgos incluidos de 3</span>' in body.split('id="vista-previa"', 1)[1]
+                              for body in (shown["get"], shown["previa"], shown["get ejecutivo"])),
+           "spec 029: «2 hallazgos incluidos de 3» is said once, in the bar of the preview (no subtitle, no paper-head count)")
+    finally:
+        os.environ["XDG_CONFIG_HOME"] = outer_library
+    # AC6: the full-height, edge-to-edge workspace and its two scroll regions
+    layout = CSS.rsplit("@media(min-width:1100px){", 1)[1].split("@media print", 1)[0]
+    ok("REQ-RPT-054", "main:has(>.report){padding:0}" in layout and "grid-template-columns:auto auto minmax(0,1fr);align-items:stretch;gap:0}" in layout  # spec 029 T2: + the separator's column
+       and "border-right:1px solid var(--border)}" in layout.split(".report-left{", 1)[1].split("}", 1)[0] + "}"
+       and ".editor-body,.report-right>:is(.paper,.preview,.fuera){scrollbar-width:thin;scrollbar-color:var(--faint) transparent;overscroll-behavior:contain}" in layout
+       and "border-radius" not in layout.split(".report-right{box-sizing", 1)[1].split("}", 1)[0] and "padding:0 16px;" in layout.split(".report-right{box-sizing", 1)[1].split("}", 1)[0]
+       and ".page-head" not in EDITOR_CSS and ".page-actions" not in CSS and ".saved-at" not in CSS and ".report .eyebrow" not in CSS,
+       "spec 029 AC6: from 1100 px main has no padding, the grid no gap, the editor a fine line, the preview no card; both scroll regions are thin with theme colours and contained; the 028 header rules are gone")
+
+
+def selftest_spec029_editor(ok, tmp: Path) -> None:
+    """Spec 029 T2 (block B): the editor folds as one <details> (AC7), the divider and the reopen button come hidden for the script (AC8),
+    four panels with fixed chips (AC10), one editorial section open at a time (AC11), and its CSS (AC7, AC8 without JS, AC16) (REQ-RPT-021, -054)."""
+    urlencode = urlencode_seq
+    outer_library = os.environ["XDG_CONFIG_HOME"]
+    (tmp / "xdg-029e").mkdir()
+    os.environ["XDG_CONFIG_HOME"] = str(tmp / "xdg-029e")
+    try:
+        root = tmp / "t2-029"
+        ctx = Ctx(root, 4978, True)
+        rows = [*({"id": f"F-{i}", "title": f"Incluido {i}", "severity": "high", "status": "confirmed", "corroboration": "sig", "target": "lab"} for i in (1, 2, 3)),
+                {"id": "F-4", "title": "Sin corroborar", "severity": "low", "status": "confirmed", "target": "lab"},
+                {"id": "F-5", "title": "Remediado sin nota", "severity": "low", "status": "remediated", "corroboration": "sig", "target": "lab"},
+                *({"id": f"F-{i}", "title": f"Hipótesis {i}", "severity": "low", "status": "hypothesis", "target": "lab"} for i in (6, 7, 8, 9))]
+        wss = {name: make_workspace(root, name, rows) for name in ("wa", "wb", "wc", "wd", "we", "wf")}
+        id_a = save_brand(None, None, {"nombre": "Marca <A>"}, selftest_png(1, 1), "ninguno")
+        id_b = save_brand(None, None, {"nombre": "Marca B"}, selftest_png(2, 2), "ninguno")
+        for ws in ("wb", "wd"):
+            save_brand_choice(wss[ws], id_a, "ninguno")
+        for ws in ("wc", "wd"):
+            save_client_logo(wss[ws], selftest_png(40, 20), "ninguno")
+        save_brand_choice(wss["we"], id_b, "ninguno")
+        (brand_root() / "gekko" / "marcas" / f"{id_b}.json").unlink()
+        (wss["wf"] / ".gekko-web").mkdir(exist_ok=True)
+        (wss["wf"] / ".gekko-web" / "logo-cliente").write_bytes(b"no es una imagen")
+
+        def request(path, query="", method="GET", body=b""):
+            status, _, answer = respond(method, path, query, {"Host": f"127.0.0.1:{ctx.port}", "Sec-Fetch-Site": "same-origin"}, ctx, body)
+            return status, answer.decode("utf-8", "replace")
+
+        page = lambda ws="wa", tipo="tecnico", lang="es": request(f"/w/{ws}/reporte", urlencode({"tipo": tipo, "idioma": lang}))
+
+        def post(ws="wa", **fields):
+            form = form_with(page(ws)[1], "/reporte/borrador")["fields"]
+            return request(f"/w/{ws}/reporte/borrador", method="POST", body=urlencode({**form, **fields}, doseq=True).encode())
+
+        answers = {"get": page(), "previa": post(accion="previsualizar", resumen="uno"), "previa 2": post(accion="previsualizar", resumen="uno", alcance="dos"),
+                   "422": post(mover="nada:arriba"), "409": post(elegir="0123456789abcdef")}
+        ok("REQ-RPT-021", {k: v[0] for k, v in answers.items()} == {"get": 200, "previa": 200, "previa 2": 200, "422": 422, "409": 409},
+           f"spec 029 T2: the fixture answers as planned {[v[0] for v in answers.values()]}")
+        shown = {k: v[1] for k, v in answers.items()}
+        left = lambda body: body.split('<section class="report-col report-left" aria-label="Borrador">', 1)[1].split("</section>", 1)[0] if "report-left" in body else ""
+        panel_re = r'<details class="bloque" id="([a-z-]+)"( open)?><summary><svg class="ico" aria-hidden="true"><use href="#i-([a-z-]+)"/></svg><span>([^<]+)</span><span class="chip">([^<]+)</span></summary>'
+
+        # AC7: one <details class="editor" open> wraps the four panels; the form is the 028's; nothing nests
+        def wrapped(body):
+            col = left(body)
+            return (strip_page_js(body).count('<details class="editor"') == 1
+                    and col.startswith('<details class="editor" id="editor" open><summary title="Editor"><span class="ed-t">Editor</span><span class="ed-c" aria-hidden="true">›</span></summary><div class="editor-body">')
+                    and col.endswith("</div></details>") and [p[0] for p in re.findall(panel_re, col)] == ["config", "identidad-p", "contenido", "incluidos"]
+                    and not forms_of(body).nested and not markup_problems(body, script=True))
+        names = {"alcance", "autor", "clasificacion", "cliente", "ficha", "idioma", "limitaciones", "marca", "metodologia", "orden", "papel", "periodo", "recomendaciones",
+                 "resumen", "tipo", "titulo", "version", "vista", "visto", "visto_marca"}  # forms_of(#borrador) of the 028 (083590c), measured before the 029 T2
+        ok("REQ-RPT-021", all(wrapped(body) for body in shown.values()) and set(form_with(shown["get"], "/reporte/borrador")["fields"]) == names
+           and form_with(shown["get"], "/reporte/borrador")["buttons"][:2] == [("accion", "previsualizar"), ("accion", "guardar")],
+           "spec 029 AC7: GET, Vista previa, 409 and 422 bring one <details class=editor open> (summary «Editor» + «›») wrapping the four panels in its scroll body; "
+           "#borrador has the 028's fields and no form nests (a refusal comes with the editor open)")
+        divider = '<div class="divisor" data-divisor role="separator" aria-orientation="vertical" aria-label="Ancho del editor" title="Ancho del editor" aria-valuemin="0" aria-valuemax="100" aria-valuenow="40" tabindex="0" hidden></div>'
+        reopen = '<button type="button" class="ed-abrir" data-editor-abrir hidden title="Abrir el editor"><span aria-hidden="true">›</span>Editor</button>'
+        ok("REQ-RPT-021", all(strip_page_js(body).count(divider) == 1 and f'</details></section>{divider}<section class="report-col report-right" id="vista-previa"' in body
+                              and strip_page_js(body).count("data-editor-abrir") == 1 and f'<div class="bar">{reopen}<nav class="tabs"' in body for body in shown.values()),
+           "spec 029 AC8: the separator (role=separator, vertical, named, focusable) sits between the columns and the «Editor» reopen button opens the preview's bar, both hidden for the script")
+
+        # AC10: four panels, Configuración open, fixed chips; no provenance in the editor
+        panels = re.findall(panel_re, left(shown["get"]))
+        ok("REQ-RPT-021", panels == [("config", " open", "file", "Configuración del reporte", "Técnico · ES"), ("identidad-p", "", "image", "Identidad del reporte", "Gekko"),
+                                     ("contenido", "", "pencil", "Contenido editorial", "0/5"), ("incluidos", "", "shield", "Hallazgos incluidos", "3 de 9")]
+           and 'id="procedencia"' not in left(shown["get"]) and 'id="procedencia"' in shown["get"].split('id="vista-previa"', 1)[1]
+           and re.findall(panel_re, left(page(lang="en")[1]))[0][4] == "Técnico · EN" and re.findall(panel_re, left(page(tipo="ejecutivo")[1]))[0][4] == "Ejecutivo · ES",
+           f"spec 029 AC10: four panels in order (Configuración open only), chips «Técnico · ES|EN» / «Ejecutivo · ES», «Gekko», «0/5», «3 de 9»; provenance sits outside the editor: {panels}")
+        found = left(shown["get"]).split('id="incluidos"', 1)[1]
+        ok("REQ-RPT-021", '<p class="fila-ayuda">3 incluidos · 2 fuera del reporte · 4 en otros estados</p>' in found and "Estados del ledger: confirmed: 4 · hypothesis: 4 · remediated: 1" in found
+           and found.count("<li>") == 3,
+           "spec 029 AC10: Hallazgos says «3 de 9» and inside «3 incluidos · 2 fuera del reporte · 4 en otros estados» (f = rows left out, k + f + o = n) and «Estados del ledger»")
+        chip = lambda body: next(((o, c) for i, o, _, _, c in re.findall(panel_re, left(body)) if i == "identidad-p"), None)
+        chips = {ws: chip(page(ws)[1]) for ws in ("wa", "wb", "wc", "wd", "we", "wf")}
+        ok("REQ-RPT-021", chips == {"wa": ("", "Gekko"), "wb": ("", "Marca propia"), "wc": ("", "Gekko + cliente"), "wd": ("", "Marca propia + cliente"),
+                                    "we": (" open", "Revisar"), "wf": (" open", "Revisar")}
+           and "Marca &lt;A&gt;" in page("wb")[1] and "Marca <A>" not in page("wb")[1],
+           f"spec 029 AC10: the Identidad chip has fixed words (never «0 logos» with Gekko's logo shown) and «Revisar» opens it only on a real block (a chosen brand gone, an invalid client logo): {chips}")
+        (brand_root() / "gekko" / "marcas" / "00000000000000aa.json").write_text("{roto")
+        broken = page("wa")[1]
+        issuer = broken.split('id="id-emisor"', 1)[1].split('id="id-cliente"', 1)[0]
+        ok("REQ-RPT-021", chip(broken) == ("", "Gekko") and re.search(r'<details class="id-change"><summary>.*?</summary>.*La marca 00000000000000aa no es válida.*?</details>', issuer, re.S)
+           and "no es válida" not in issuer.rsplit("</details>", 1)[1] and chip(page("we")[1]) == (" open", "Revisar"),
+           "spec 029 AC10: an invalid library file that is not the chosen one leaves Identidad closed and its notice inside «Cambiar»; a chosen brand that is gone still opens it with «Revisar»")
+
+        # AC11: one editorial section open at a time, unless two or more come «En edición»
+        prose = lambda body: re.findall(r'<li class="fila" id="fila-([a-z]+)" data-fila><details( open)?( name="seccion")?>', body)
+        ok("REQ-RPT-021", prose(shown["get"]) == [(k, "", ' name="seccion"') for k in ("resumen", "alcance", "metodologia", "limitaciones", "recomendaciones")]
+           and dict((k, o) for k, o, _ in prose(shown["previa"])) == {"resumen": " open", "alcance": "", "metodologia": "", "limitaciones": "", "recomendaciones": ""}
+           and all(n == ' name="seccion"' for _, _, n in prose(shown["previa"]))
+           and prose(shown["previa 2"]) == [("resumen", " open", ""), ("alcance", " open", ""), ("metodologia", "", ""), ("limitaciones", "", ""), ("recomendaciones", "", "")],
+           f"spec 029 AC11: the prose rows share name=seccion with none or one «En edición»; with two or more all come without a name and those open (the 028 D5 guarantee): {prose(shown['previa 2'])}")
+    finally:
+        os.environ["XDG_CONFIG_HOME"] = outer_library
+    # AC7, AC8 (without JS), AC16: the CSS of the editor
+    layout = CSS.rsplit("@media(min-width:1100px){", 1)[1].split("@media print", 1)[0]
+    ok("REQ-RPT-054", ".report-left{position:relative;width:40cqw;min-width:320px;max-width:calc(100cqw - 406px);resize:horizontal;overflow:hidden;" in layout
+       and "30cqw" not in CSS and "60cqw" not in CSS and "grid-template-columns:auto auto minmax(0,1fr)" in layout and ".report-right{grid-column:-2}" in layout
+       and ".editor{position:absolute;inset:0}.editor>summary{box-sizing:border-box;height:44px;" in layout and ".editor-body{position:absolute;inset:44px 0 0;overflow-y:auto;" in layout  # spec 029 T6: 44 px, the line of the preview's bar
+       and ".report-left:has(>.editor:not([open])){width:40px!important;min-width:0;max-width:none;resize:none}" in layout
+       and ".divisor{display:block;width:6px;cursor:col-resize;touch-action:none;" in layout and ".report-grid:has(>.divisor:not([hidden])) .report-left{resize:none;border-right:0}" in layout
+       and ".report-grid:has(.editor:not([open]))>.divisor{display:none}" in layout and ".divisor{display:none}" in EDITOR_CSS.split("@media(min-width:1100px){", 1)[0]
+       and ".report-grid:has(.editor[open]) .ed-abrir{display:none}" in CSS and ".editor-body{container:ed/inline-size" in CSS
+       and "@container ed (max-width:359px){.cfg-grid{grid-template-columns:minmax(0,1fr)}}" in CSS and "@media(max-width:479px){.cfg-grid" not in CSS
+       and "@container ed (max-width:519px){.id-grid{grid-template-columns:minmax(0,1fr)}" in CSS and "@media(max-width:480px){.id-grid" not in CSS
+       and ".editor-body,.report-right>:is(.paper,.preview,.fuera){scrollbar-width:thin;scrollbar-color:var(--faint) transparent;overscroll-behavior:contain}" in layout
+       and len(CSS.encode()) <= CSS_MAX_BYTES,
+       "spec 029 AC7, AC8, AC16: the editor's scroll body is positioned inside its <details> (the scroll survives folding), folded the column is a 40 px strip with no resize, "
+       "technical minimums 320/400 px instead of 30–60 cqw, the separator only from 1100 px and never folded, the reopen button only folded, the two grids by container query; within the cap")
+
+
+def zoom_fit(rules: list[tuple[str, int, float]], width: float, height: float | None = None) -> tuple[float, float]:
+    """The zoom the CSS steps give a sheet in a `.paper` whose content box is `width` × `height` (None: no size containment, as under
+    1100 px): (fit to width, fit to page). The last matching rule wins, as in the cascade."""
+    fit, page_fit = 1.0, 1.0
+    for axis, limit, zoom in rules:
+        if axis == "w" and width <= limit:
+            fit = page_fit = zoom
+        elif axis == "h" and height is not None and height <= limit:
+            page_fit = zoom
+    return fit, page_fit
+
+
+def selftest_spec029_preview(ok, tmp: Path) -> None:
+    """Spec 029 T3 (block C): the provenance drawer (AC12), the real-size sheet and its zoom steps (AC13, CSS), the one-row bar with each
+    control once and no paper-head (AC14), and Documento/Markdown as `usar_vista` submits that keep what is typed (AC15) (REQ-RPT-021, -048, -054)."""
+    urlencode = urlencode_seq
+    outer_library = os.environ["XDG_CONFIG_HOME"]
+    (tmp / "xdg-029p").mkdir()
+    os.environ["XDG_CONFIG_HOME"] = str(tmp / "xdg-029p")
+    try:
+        root = tmp / "t3-029"
+        ctx = Ctx(root, 4977, True)
+        rows = [{"id": "F-1", "title": "Uno", "severity": "high", "status": "confirmed", "corroboration": "sig", "target": "lab"},
+                {"id": "F-2", "title": "Dos", "severity": "low", "status": "confirmed", "corroboration": "sig", "target": "lab"},
+                {"id": "F-3", "title": "Sin corroborar", "severity": "low", "status": "confirmed", "target": "lab"},
+                {"id": "F-4", "title": "Hipótesis", "severity": "low", "status": "hypothesis", "target": "lab"}]
+        wss = {name: make_workspace(root, name, rows) for name in ("pa", "pb")}
+        sha = gallery_upload(wss["pa"] / "findings.jsonl", prepare_images([selftest_png(6, 4)]))[0].sha256
+        (wss["pa"] / "findings.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+            {**rows[0], "evidence": {"command": "c", "screenshots": [{"sha256": sha, "type": "image/png", "estado": "confirmed", "added": "2026-11-18T00:00:00Z", "via": "web"}]}}, *rows[1:]]))
+        id_a = save_brand(None, None, {"nombre": "Marca <A>"}, selftest_png(1, 1), "ninguno")
+        save_brand_choice(wss["pb"], id_a, "ninguno")
+        save_client_logo(wss["pb"], selftest_png(40, 20), "ninguno")
+
+        def request(path, query="", method="GET", body=b""):
+            status, headers, answer = respond(method, path, query, {"Host": f"127.0.0.1:{ctx.port}", "Sec-Fetch-Site": "same-origin"}, ctx, body)
+            return status, answer.decode("utf-8", "replace"), dict(headers)
+
+        page = lambda ws="pa", query="": request(f"/w/{ws}/reporte", urlencode({"tipo": "tecnico", "idioma": "es"}) + query)
+
+        def post(ws="pa", form_page=None, **fields):  # the form's fields only: the submit button is the one named here
+            found = form_with(form_page or page(ws)[1], "/reporte/borrador")
+            if found is None:
+                return 0, "", {}
+            form = found["fields"]
+            return request(f"/w/{ws}/reporte/borrador", method="POST", body=urlencode({**form, **fields}, doseq=True).encode())
+
+        draft_file = wss["pa"] / ".gekko-web" / "borradores" / "tecnico.json"
+        answers = {"get": page(), "previa": post(accion="previsualizar", resumen="uno"), "422": post(mover="nada:arriba"), "409": post(elegir="0123456789abcdef")}
+        answers["guardar"] = post(accion="guardar", resumen="guardado")
+        answers["get guardado"] = page()
+        answers["get pb"] = page("pb")
+        before = draft_file.read_bytes()
+        answers["md"] = post(usar_vista="md", resumen="escrito sin guardar")
+        answers["documento"] = post(form_page=answers["md"][1], usar_vista="documento")
+        answers["carta"] = post(usar_papel="carta")
+        unchanged = draft_file.read_bytes() == before
+        answers["dos"] = post(usar_vista="md", usar_papel="a4")
+        answers["dos vistas"] = post(usar_vista=["md", "documento"])
+        answers["ajena"] = post(usar_vista="pdf", resumen="ajena")
+        answers["guardar md"] = post("pb", form_page=page("pb", "&vista=md")[1], accion="guardar", resumen="guardado md")  # pb: the downloads of pa stay those of «get guardado»
+        codes = {k: v[0] for k, v in answers.items()}
+        ok("REQ-RPT-048", codes == {"get": 200, "previa": 200, "422": 422, "409": 409, "guardar": 303, "get guardado": 200, "get pb": 200, "md": 200, "documento": 200,
+                                    "carta": 200, "dos": 400, "dos vistas": 400, "ajena": 422, "guardar md": 303},
+           f"spec 029 T3: the fixture answers as planned {codes}")
+        shown = {k: v[1] if v[0] in (200, 409, 422) else "" for k, v in answers.items()}
+        right = lambda body: body.split('id="vista-previa"', 1)[1] if 'id="vista-previa"' in body else ""
+        left = lambda body: body.split('<section class="report-col report-left"', 1)[1].split("</section>", 1)[0] if "report-left" in body else ""
+        drawer = lambda body: (re.search(r'<div id="procedencia" popover class="cajon" role="dialog" aria-label="Integridad y procedencia">(.*?)</div>', body, re.S) or [None, ""])[1]
+        pages = {k: shown[k] for k in ("get", "previa", "422", "409", "get guardado", "get pb", "md", "carta")}
+
+        # AC12: one popover drawer inside the preview, opened by a type=button in its bar, closed by popovertargetaction=hide
+        trigger = r'<button type="button" class="pv-prov" popovertarget="procedencia" title="Integridad y procedencia" aria-label="Integridad y procedencia · (Ledger|No disponible)">'
+        def one_drawer(body):
+            bare = strip_page_js(body)
+            bar_html = right(body).split('<div class="bar">', 1)[1].split('<div id="procedencia"', 1)[0] if '<div class="bar">' in right(body) else ""
+            return (bare.count('id="procedencia"') == 1 and drawer(body) and 'id="procedencia"' not in left(body) and 'id="procedencia"' in right(body)
+                    and re.search(trigger, bar_html) is not None and bare.count('popovertarget="procedencia"') == 2
+                    and '<button type="button" class="secondary" popovertarget="procedencia" popovertargetaction="hide">Cerrar</button>' in drawer(body)
+                    and all(re.search(r'type="button"[^>]*popovertarget=', b) for b in re.findall(r"<button[^>]*popovertarget=[^>]*>", bare))
+                    and right(body).find('id="procedencia"') < right(body).find('class="paper"' if 'class="paper"' in right(body) else '<div class="preview">')
+                    and 'class="hash"' not in bare and not markup_problems(body, script=True))
+        ok("REQ-RPT-021", all(one_drawer(body) for body in pages.values()),
+           "spec 029 AC12: GET, Vista previa, 409, 422, Markdown and Carta bring one <div id=procedencia popover> inside #vista-previa (before the sheet, out of the editor), "
+           "opened by a type=button popovertarget in the preview's bar and closed by popovertargetaction=hide; no popovertarget on another kind of button; no <details class=hash>")
+        context = lambda body: (re.search(r'<p class="cajon-ctx">([^<]*)</p>', drawer(body)) or [None, None])[1]
+        ok("REQ-RPT-021", context(shown["get"]) == "pa · Técnico · ES · Sin borrador guardado" and context(shown["get guardado"]) == "pa · Técnico · ES · Guardado"
+           and context(shown["previa"]) == context(shown["422"]) == context(shown["409"]) == "pa · Técnico · ES · Cambios sin guardar"
+           and all("Los hashes son del borrador guardado" in drawer(shown[k]) for k in ("previa", "422", "409", "md", "carta"))
+           and not any("Los hashes son del borrador guardado" in drawer(shown[k]) for k in ("get", "get guardado"))
+           and all("La copia descargada queda fuera del workspace y la retención del engagement no la alcanza." in drawer(b) and "Estados del ledger: confirmed: 3 · hypothesis: 1" in drawer(b)
+                   for b in pages.values()) and f"original <code>{sha}</code>" in drawer(shown["get guardado"]),
+           "spec 029 AC12: the drawer says workspace · format · language · state, «Los hashes son del borrador guardado» on a page with unsaved values, the copy's retention, the captures and «Estados del ledger»")
+        labels = ("Ledger", "Borrador", "Plantilla", "Markdown", "HTML")
+        line = lambda body, label: re.findall(label + r' SHA-256: <code>([0-9a-f]{64})</code>', strip_page_js(body))
+        saved_page = shown["get guardado"]
+        links = {ext: html.unescape(href) for href, ext in re.findall(r'<a data-descarga class="button[^"]*" href="([^"]+reporte\.(md|html|imprimir)\?[^"]+)"', saved_page)}
+        got = {"md": "", "html": "", "imprimir": ""} | {ext: hashlib.sha256(respond("GET", href.split("?")[0], href.split("?")[1], {"Host": f"127.0.0.1:{ctx.port}"}, ctx, b"")[2]).hexdigest() for ext, href in links.items()}
+        ok("REQ-RPT-021", all(len(line(saved_page, label)) == 1 and line(saved_page, label)[0] in drawer(saved_page) for label in labels)
+           and line(saved_page, "Markdown") == [got["md"]] and line(saved_page, "HTML") == [got["html"]] == [got["imprimir"]]
+           and line(saved_page, "Ledger") == [read_ledger(root, "pa").digest] and line(saved_page, "Borrador") == [read_draft(wss["pa"], "tecnico")[1]]
+           and all(len(line(shown["get pb"], label)) == 1 for label in ("Ledger", "Plantilla", "Markdown", "HTML", "Marca", "Logo del cliente"))
+           and "Borrador SHA-256: <code>ninguno</code>" in drawer(shown["get pb"]) and "Marca: <code>Marca &lt;A&gt;</code>" in drawer(shown["get pb"])
+           and "Marca <A>" not in shown["get pb"] and [line(shown["previa"], label) for label in ("Ledger", "Markdown")] == [line(shown["get"], label) for label in ("Ledger", "Markdown")],
+           "spec 029 AC12: each line «Label SHA-256: <code>64 hex</code>» (Ledger, Borrador, Plantilla, Markdown, HTML; Marca and Logo del cliente when there) is once in the page, in the drawer, "
+           "and Markdown/HTML are the sha256 of the downloads; a preview shows the saved hashes; the brand's name is escaped")
+        others = [request(p)[1] for p in ("/", "/w/pa/", "/w/pa/f/1", "/w/pa/galeria")] + [respond("GET", h.split("?")[0], h.split("?")[1], {"Host": f"127.0.0.1:{ctx.port}"}, ctx, b"")[2].decode()
+                                                                                       for h in links.values()]
+        ok("REQ-RPT-021", len(others) == 7 and not any("popover" in strip_page_js(o) for o in others),
+           "spec 029 AC12: popover and popovertarget are on the report page only: not on the index, the list, the detail, «Adjuntos» or the three downloads")
+
+        # AC14: no paper-head; .paper named «Vista previa · A4|Carta»; each control of the bar once; nothing of the module's inside the sheet but the .tam radios
+        sheet = lambda body: right(strip_page_js(body)).split('<div class="preview sheet', 1)[1] if '<div class="preview sheet' in body else ""
+        no_tam = lambda html_text: re.sub(r'<div class="tam" role="group".*?</div>', "", html_text, flags=re.S)
+        def each_once(body, paper):
+            bare = strip_page_js(body)
+            return ("paper-head" not in bare and "paper-in" not in bare and bare.count(f'<div class="paper" role="region" aria-label="Vista previa · {paper}">') == 1
+                    and bare.count('name="usar_vista"') == 2 and bare.count('name="usar_papel"') == 2 and bare.count(" data-zoom=") == 3 and bare.count(" data-completa ") == 1
+                    and bare.count('class="pv-prov"') == 1 and bare.count('href="#vista-previa"') == 1 and bare.count('href="#fuera"') == 1 and bare.count("hallazgos incluidos de") == 1
+                    and not re.search(r"[0-9a-f]{64}|data-zoom|<form|<button", no_tam(sheet(body))) and f'class="preview sheet doc p-{paper.lower()}">' in bare)
+        ok("REQ-RPT-021", all(each_once(shown[k], "A4") for k in ("get", "previa", "422", "409", "get guardado")) and each_once(shown["carta"], "Carta")
+           and '<div class="tam" role="group"' in sheet(shown["get guardado"]),
+           "spec 029 AC14: no paper-head; .paper is a region named «Vista previa · A4|Carta»; Documento/Markdown, A4/Carta, the zoom, full screen, the provenance, both tabs "
+           "and «N hallazgos incluidos de M» are each once; inside the sheet no 64-hex hash, data-zoom, <form or <button but the .tam radios; the sheet has its paper's class")
+
+        # AC17 (spec 029 T6): each icon-only button or summary of the global bar and of the preview's bar has an aria-label and the same title, from a fixed list
+        icon_names = {"Más acciones", "Ajustes", "Alejar", "Acercar", "Pantalla completa", "Más opciones de la vista previa"}
+        def icon_only(body):
+            bare = strip_page_js(body)
+            zone = (re.search(r'<header class="top">.*?</header>', bare, re.S) or [""])[0] + right(bare).split('<div id="procedencia"', 1)[0]
+            named = lambda attrs, key: (re.search(f' {key}="([^"]*)"', attrs) or [None, None])[1]
+            return [(named(attrs, "aria-label"), named(attrs, "title")) for _, attrs, inner in re.findall(r"<(button|summary)([^>]*)>(.*?)</\1>", zone, re.S)
+                    if not re.search(r"\w", re.sub(r'<svg.*?</svg>|<span aria-hidden="true">.*?</span>|<[^>]+>', "", inner, flags=re.S))]
+        found = {k: icon_only(shown[k]) for k in ("get guardado", "previa", "md")}
+        ok("REQ-RPT-021", all(pairs and all(a == t and a in icon_names for a, t in pairs) for pairs in found.values()) and {a for a, _ in found["get guardado"]} == icon_names,
+           f"spec 029 AC17: every icon-only control of the two bars has aria-label = title from a fixed list (−, +, full screen, both «⋮», the gear): {found['get guardado']}")
+
+        # AC15: Documento/Markdown are usar_vista submits (a preview: nothing written); two keys 400, a foreign value 422; the 303 of a save keeps the view
+        view_buttons = lambda body, now: all(re.search(f'<button type="submit" form="borrador" name="usar_vista" value="{v}" formaction="/w/pa/reporte/borrador#vista-previa" '
+                                                       f'aria-pressed="{"true" if v == now else "false"}">{label}</button>', body) for v, label in (("documento", "Documento"), ("md", "Markdown")))
+        md_page = shown["md"]
+        ok("REQ-RPT-048", unchanged and view_buttons(shown["get"], "documento") and view_buttons(md_page, "md") and view_buttons(shown["documento"], "documento")
+           and '<div class="preview"><pre>' in md_page and "escrito sin guardar" in md_page.split('<div class="preview"><pre>', 1)[1] and "data-sin-guardar" in md_page
+           and form_with(md_page, "/reporte/borrador")["fields"]["vista"] == "md" and "escrito sin guardar" in shown["documento"].split('<div class="preview sheet', 1)[1]
+           and "?vista=" not in strip_page_js(shown["get"]).split('id="vista-previa"', 1)[1].split('<div id="procedencia"', 1)[0]
+           and "La vista no es válida" in shown["ajena"] and "No se guardó nada" in shown["ajena"] and "ajena" in shown["ajena"]
+           and answers["guardar md"][2].get("Location") == "/w/pb/reporte?tipo=tecnico&idioma=es&vista=md",
+           "spec 029 AC15: Documento/Markdown are usar_vista submits with aria-pressed: usar_vista=md with a changed textarea answers 200 in Markdown with that text and data-sin-guardar, "
+           "writing nothing, and back to Documento keeps it; two keys 400, a foreign value 422 keeping what was typed; the 303 of «Guardar» keeps vista")
+    finally:
+        os.environ["XDG_CONFIG_HOME"] = outer_library
+
+    # AC12–AC14: the CSS of the drawer, the sheet, its zoom steps and the bar
+    layout = CSS.rsplit("@media(min-width:1100px){", 1)[1].split("@media print", 1)[0]
+    prov_rules = re.findall(r"([^{}]*#procedencia[^{}]*)\{([^}]*)\}", CSS)
+    ok("REQ-RPT-054", prov_rules and all(":popover-open" in sel for sel, body in prov_rules if "display" in body) and "#procedencia code{user-select:all" in CSS
+       and ".hash" not in CSS and "paper-head" not in CSS and "paper-in" not in CSS and "@container vp (max-width:779px)" not in CSS
+       and CSS.count("@container vp") == 1 and "@container vp (max-width:659px){.report-right>.bar>.bar-n,.pv-prov .chip{display:none}}" in CSS  # spec 029 T6: + the chip (its aria-label keeps it)
+       and ".sheet{box-sizing:border-box;width:210mm;margin-inline:auto;zoom:var(--a,1)}.sheet.p-carta{width:8.5in}" in CSS and "100cqw" not in CSS.split(".sheet{box-sizing", 1)[1].split("}", 1)[0]
+       and ".paper{overflow:auto;container:pv/inline-size}" in CSS and ".report-right>.paper{padding:0 0 16px;border:0;border-radius:0;background:none;container-type:size}" in layout
+       and '.paper[data-modo=pagina] .sheet{zoom:var(--p,1)}' in CSS and all(f'.paper[data-escala="{n}"] .sheet{{zoom:{n / 100:g}}}' in CSS for n in (50, 75, 90, 100, 110, 125, 150))
+       and "@media print{.paper{display:block!important;overflow:visible}.sheet{zoom:1!important;width:auto!important}.tam{display:none}}" in CSS
+       and "background:var(--canvas)" in layout.split(".report-right{box-sizing", 1)[1].split("}", 1)[0]
+       and all(THEMES[t]["canvas"] not in ("#FFFFFF", THEMES[t]["bg"], THEMES[t]["surface"]) for t in THEMES)
+       and ".report-right>.bar{margin:0 0 14px;padding:0;height:44px;" in layout and len(CSS.encode()) <= CSS_MAX_BYTES,
+       "spec 029 AC12–AC14: #procedencia gets a display only under :popover-open and its hashes select at one click; .hash, paper-head, paper-in and the two-row @container vp are gone (one vp rule hides the count under 660 px); "
+       "the sheet is 210 mm (8.5 in for Carta) centred by margins, .paper is the container (size from 1100 px), «ajustar» by default, data-modo=pagina and data-escala 50–150; "
+       "print at zoom 1 and width auto with no .tam; the preview zone is --canvas (not white, not the app or card colour); a 44 px bar; within the cap")
+    # spec 029 T6 (adversarial review): a long state gives way before the title; the held notice sits under the preview's bar; the reopen button
+    # leaves in full screen; the focus ring of the crumbs and the tab is drawn inside; with #fuera open its «⋮» stays and says where you are
+    ok("REQ-RPT-054", ".top-t{flex:1;min-width:160px;display:grid}" in CSS and ".estado{display:flex;align-items:center;gap:6px;margin:0;color:var(--muted);font-size:12px;white-space:nowrap;min-width:0}" in CSS
+       and ".estado span{overflow:hidden;text-overflow:ellipsis}.estado .ico{flex:none}.top-end:has(>.estado){min-width:0}" in CSS and "max-width:480px}" in CSS.split(".retenida{", 1)[1].split("}", 1)[0] + "}"
+       and ".retenida{top:calc(100% + 50px)}" in layout and ".report-right:fullscreen .ed-abrir{display:none}" in CSS and "gap:7px;flex:none;white-space:nowrap}" in CSS
+       and ".top-t .crumbs a:focus-visible,.report-right>.bar>.tabs>a:focus-visible{outline-offset:-2px}" in CSS
+       and ".report-right:has(#fuera:target) :is(.tabs,.pv-mas) a[href$=fuera],.report-right:has(#fuera:target) .pv-mas>summary{color:var(--focus);font-weight:700;border-color:var(--accent)}" in CSS
+       and len(CSS.encode()) <= CSS_MAX_BYTES,
+       "spec 029 T6: the state shrinks with an ellipsis and the title keeps 160 px; the held notice opens under the preview's bar (not over its controls); «Editor» hides in full screen; "
+       "the crumbs' and the tab's focus ring is drawn inside (no clipping); with #fuera open the preview's «⋮» stays and it and its «Fuera» link are highlighted; within the cap")
+    fits = [(c, *zoom_fit(ZOOM_STEPS, c, h)) for c in range(300, 2001, 3) for h in (380, 600, 900, 1300)]
+    ok("REQ-RPT-054", all(a <= 1 and p <= a and (a == 1 or 816 * a <= c - 1) and (a < 1 or c >= 818) for c, a, p in fits)
+       and all(794 * a >= 0.85 * c for c, a, _ in fits if 370 <= c < 818) and all(1123 * zoom_fit(ZOOM_STEPS, c, h)[1] <= h - 1 for c in (500, 800, 1200) for h in range(440, 1300, 7))
+       and all(f"@container pv (max-width:{limit}px)" in CSS for axis, limit, _ in ZOOM_STEPS if axis == "w"),
+       "spec 029 AC13: the @container steps fit the sheet to the width (never over 100 %, never wider than the panel, at least 85 % of it from 370 px) and the page mode to the width and the height")
+
+
 def selftest_reports(ok, tmp: Path) -> None:
+    urlencode = urlencode_seq  # the forms of the pages carry repeated names (the section `orden`): a list is many pairs
     """The cases of spec 019b: report types, operator drafts, downloads, brand and the folding sidebar (REQ-RPT-045…054)."""
     from findings import DRAFT_MAX_BYTES, included, render_report, validate_draft
     draft_fields = {name: item.datos["borrador"] for name, item in load_templates()[0].items()}
@@ -4289,22 +5755,22 @@ def selftest_reports(ok, tmp: Path) -> None:
     ac1_ids = {r.get("id", r["title"]) for r in included(ac1_rows)}
     ok("REQ-RPT-046", ac1_ids == {"F-BASE-A", "F-BASE-B", "Missing id", "F-BASE-MIN", "F-BASE-HOSTILE"}, "021-AC1 rich fixture includes exactly its intended rows")
     ac1_hashes = {
-        "tecnico/es/ricas/sin-borrador": ("d1cfa0dbeadd786ce2e498edc4ed13d51b4975c633401afece3a8033d9bf189d", "0713595c89e7e666c0da9e0cd4886b4bcf7b93661b76892e653b5226f7bf168d"),
-        "tecnico/es/ricas/borrador": ("67dc415f722c0399ff425a369dbc67c233e397c7ac28c501091e6f2dc1b88150", "5d3df804dae67971fb62abf2dcd33dcb9325e0a08f1685c23008c2ca234cb8ca"),
-        "tecnico/es/vacias/sin-borrador": ("682d7595936e12d40d81af7aa57adb69e5a8d5571e99fe24d8b9ac7498d5a11c", "34f07bbca6085b0fa6e56d31aa43245784fadb21135e103d656092950563bc8a"),
-        "tecnico/es/vacias/borrador": ("1d3a4b0ed78766a63c1bf1948955ba48ee11eaa59ff3c00479d27485dce7bed6", "26e5e6db568d009a0f2bac8676e9cabbf94980962266692c9e4d8903ba8bf728"),
-        "tecnico/en/ricas/sin-borrador": ("a541a39b9144f1173440be9439ffc7961ac493d077e85b9423e5b301eedee610", "8cda56c41cc4419730e5aabfa4485daded49a179517d7051bd6810c983e7e91b"),
-        "tecnico/en/ricas/borrador": ("dadea6fb79b62a79aab8315fe79d63af30f4756676a3b223ea9af6930b488767", "ab4348b1f0a459bb6eef21703de4a5e6db5c04ef3b34b1b4474ad0a7a2ad8ac9"),
-        "tecnico/en/vacias/sin-borrador": ("59d0e0c1bce90a429eae39b5ec1b65c3a40f4290c616b5c429da13f1a8bb7c45", "539d9fcbe4f14b4364ede28bc04508e4ab9bb8d7dba36670bb9070e42726355f"),
-        "tecnico/en/vacias/borrador": ("fdc471dff1adf84d949ff0d6970aac1257df7f7e0e2d215fe8c7d40ec0c52f88", "a157ea7d142abbf9ffd3fb783c0b29b690fe9c06947b1fc737ed7d7c2603cc2a"),
-        "ejecutivo/es/ricas/sin-borrador": ("3a0cbf03efa54425526b9ac88747f3fa295bad11d6a7494ab011baa5df28cb28", "0be11abb88491a49492bf3e80530244f7f7a82bdbea0754277abe63d58c4f121"),
-        "ejecutivo/es/ricas/borrador": ("93f2edb2285ffd0cd3fd534d470c42118c70566c5b457bba848929fa603359b4", "3d01eb84b0e4770c1cbcbbcff4a34f789049cd7f435e1248d157d71427c5fa82"),
-        "ejecutivo/es/vacias/sin-borrador": ("274135656e1c507bff0795c419e0cb1063485a00f8c0efa2f7c9a3a17cea4b2c", "51341fa7940c727d4c3b07578f6176b845d7c79c99880045d4b6fc878a3e5ed5"),
-        "ejecutivo/es/vacias/borrador": ("dd8b843d597248c67149c4074eb3130844b1d5085eaa7f1eaa7bbe9cf090d863", "0e9688e6f18d47598c1f2ef1aa11bba66e9a800f7af7e8d93def4dbf692b2f10"),
-        "ejecutivo/en/ricas/sin-borrador": ("08a66edcfcf26a2134f01e8a915c1b816e616c3fd47dc358fa70610db12eea17", "5e0371a2db455d2c5f03d1c5c97d4a845f1627cd540125e1bca3f07fb482d444"),
-        "ejecutivo/en/ricas/borrador": ("f3237c78ba5757af495053984dff2f32f61e51b58aae23124cda92114b5afcc2", "36046018c2c6eed9d5cd3c8edab741d6c95f89b201332d36e0006c6e892468ee"),
-        "ejecutivo/en/vacias/sin-borrador": ("e733509678fa49530bad2e49e7aba3a7701db4bd963dbccb3e8424057513c67c", "6d72966fa53c27ff41f85287c5f92be5f078242f6a111d5b0490080d78199b5c"),
-        "ejecutivo/en/vacias/borrador": ("9ea8107ed618cf49f5020a647d535ed8205783339326274065f5f7ff089f4b52", "c4e7a7ae0d79df02a36f476416f17aa2819f0f192025b4002b62e67db81235ab"),
+        "tecnico/es/ricas/sin-borrador": ("bef488e85871b1b01383f9b67a36ba4c8fc9583f505d855432b2a08c83b1c1e0", "4981a18d2e2c8d5c18cb032c28240fee02b383e507a2f623711e836f84f482a5"),
+        "tecnico/es/ricas/borrador": ("9f42ffb5ed27435119a1034070417cc9e13bfca68d8051b2dde4d89523111395", "43bfacb4223830766b86c27df8047a689c4b7babad276a1c8b940aab4c39c25a"),
+        "tecnico/es/vacias/sin-borrador": ("24179e3251cf2b213b880af214077dd1c92795aa7b8ea3ecea2666c1edfb3a78", "4890c23549259a62c6c708ec2b7ff6a86ef836452216419150ea9eba0244c500"),
+        "tecnico/es/vacias/borrador": ("4ceb597c47eafc95dd18bbcb5c750e0424142725deea46b9dc976ebef27117a7", "6fd81c1b5a859cddae08290a233f94c933bc5e3263e51ade4ac669b2979c8caf"),
+        "tecnico/en/ricas/sin-borrador": ("832c64a6ea893fed9e7c4476e73a05cccbde31d0356440cf6ede3413204b37b7", "6518ff033e6348e4399b1f858156de8dd5e4869507e97f50767a51cfcd0aeaac"),
+        "tecnico/en/ricas/borrador": ("d7d7aab4328c613543aa16ae2cf324b74e185ed94f1a3c9f7bc25e2d526c0cfb", "96ba512d41e8c64a93507e55ca1fe5a97256fde2165c1f4946f472690497f193"),
+        "tecnico/en/vacias/sin-borrador": ("ee4d62757223df03889fc399ff6d3da0bdd48b26c0ad6ff03d60f4f9ecfc8dd9", "c69033c4d44ce363984dde7591994c712d34636af21786589c792e03bf3a1293"),
+        "tecnico/en/vacias/borrador": ("2f0852655fde5d17ab37400c1b9a097909265d92d02716a90b05d12f22faee88", "153bdbca68aea4cad41b3ab5f39a25d1d4c803862fb50e92a5ea42f719eae637"),
+        "ejecutivo/es/ricas/sin-borrador": ("5a47d37aaa41c6d640bbe4b9d8e764f7a8cdb4b3926b802043d7c96710739481", "52da2b69ff7923a4f7913836cfb6e344f434104813659563babc8de53e534dae"),
+        "ejecutivo/es/ricas/borrador": ("3e51ac6a12c01f2a001a5aebeaea23675a5b7f9a22de4352efd8cf6a0a9edf81", "4e3bbc6b18f4a544b8d1b6c9e8823cfae1be4612c81fffb7f5b307f3666ce793"),
+        "ejecutivo/es/vacias/sin-borrador": ("6fc0c52ea911e3d0038ef06dd683af190482922e93b56c6a63fd7805851a6f72", "457d3cf546ea224fabb0d2e652a63b88cc38501f27cc55c3421d402d85a94208"),
+        "ejecutivo/es/vacias/borrador": ("1f9d08387c10dde77c67e42d7bff18bb1d51adcfb152df387bbca6cd02037f2d", "25a2d65618117f534fe29e9cebc76fd2f685eb051931abce48ce60dc1b98757a"),
+        "ejecutivo/en/ricas/sin-borrador": ("c9b603bdc35cc704c512ebf291d1c03de2c7a5602e8a7faaf8eb346ad12f4c46", "15a336afea01e6e47374cedf739740ae3b98d81802047aff74112929522558a4"),
+        "ejecutivo/en/ricas/borrador": ("60da01d33334411d18d3f76599ee79e340826ef3516c2d8f4208b968c40456ca", "403436cfbcd9d13909f4ce6700e56d667caed4d524dc936a67409ab84717d8f6"),
+        "ejecutivo/en/vacias/sin-borrador": ("b5ef11eec56c3bc52d6b00c4ad17ef8e724e0ce4c2764ee66a08e5899fb79c31", "3adbee576f1142733536699de0ad5da84f20cba6c51bf12f5146eb9c2542127d"),
+        "ejecutivo/en/vacias/borrador": ("69c8c21439cbb3d4a2752fe6a44d236d2694729ec1182278839f7e134da30f3f", "ee31e364c5501c934b2627e7b71af6b4b22754ee06330dd69f5e6902edc9b6eb"),
     }
     for tipo in ("tecnico", "ejecutivo"):
         for lang in ("es", "en"):
@@ -4340,11 +5806,11 @@ def selftest_reports(ok, tmp: Path) -> None:
            and f"<style>{DOWNLOAD_CSS_BY_ACCENT[name]}</style>" in html_doc
            and f"sha256-{DOWNLOAD_CSS_HASHES[name]}" in html_doc,
            f"accent {name} maps to its fixed class, CSS variant and matching CSP hash")
-    ok("REQ-RPT-054", len(CSS.encode()) <= 100000, f"page CSS with fixed accent palette is {len(CSS.encode())} bytes (limit 100000)")
+    ok("REQ-RPT-054", len(CSS.encode()) <= CSS_MAX_BYTES, f"page CSS with fixed accent palette is {len(CSS.encode())} bytes (limit {CSS_MAX_BYTES})")
     ok("REQ-RPT-052", ACCENT_CLASS["grafito"] == "" and DOWNLOAD_CSS_BY_ACCENT["grafito"] == DOWNLOAD_CSS
        and DOWNLOAD_CSS_HASHES["grafito"] == DOWNLOAD_CSS_HASH
-       and len(DOWNLOAD_CSS_BY_ACCENT["grafito"].encode()) == 5834
-       and all(len(DOWNLOAD_CSS_BY_ACCENT[n].encode()) == 5834 + len(ACCENT_CSS.encode()) for n in ACCENTS if n != "grafito"),
+       and len(DOWNLOAD_CSS_BY_ACCENT["grafito"].encode()) == 5702
+       and all(len(DOWNLOAD_CSS_BY_ACCENT[n].encode()) == 5702 + len(ACCENT_CSS.encode()) for n in ACCENTS if n != "grafito"),
        f"download CSS variants are {len(DOWNLOAD_CSS_BY_ACCENT['grafito'].encode())} and {len(DOWNLOAD_CSS_BY_ACCENT['azul'].encode())} bytes")
     root = tmp / "rep"
     ctx = Ctx(root, 4996, True)
@@ -4367,7 +5833,7 @@ def selftest_reports(ok, tmp: Path) -> None:
         return status, {k.lower(): v for k, v in headers}, answer
 
     def post(path, fields, site="same-origin", use=None):
-        return request(path, method="POST", extra={"Sec-Fetch-Site": site} if site else {}, body=urlencode(fields).encode(), use=use)
+        return request(path, method="POST", extra={"Sec-Fetch-Site": site} if site else {}, body=urlencode(fields, doseq=True).encode(), use=use)
 
     def page_of(tipo="tecnico", lang="en", **more):
         return request("/w/wsname19b/reporte", urlencode({"tipo": tipo, "idioma": lang, **more}))
@@ -4391,6 +5857,341 @@ def selftest_reports(ok, tmp: Path) -> None:
        and "tipo=tecnico" in unknown_page and re.search(r'<a href="\?tipo=ejecutivo[^"]*" aria-current="true">', exec_page) and not re.search(r'<a href="\?tipo=tecnico[^"]*" aria-current', exec_page),
        "the report page offers Technical (default) and Executive; unknown parameters fall back and no option adds a state or drops a corroborated finding")
 
+    # ---- spec 028 T3: the draft form is empty and its controls say form="borrador"; the page edits order and paper
+    tecnico_keys = ["resumen", "alcance", "metodologia", "limitaciones", "hallazgos", "recomendaciones"]
+    ws28_dir = make_workspace(root, "wsname28", rows)
+    templates28 = load_templates()[0]
+    stamp28 = "wsname28"
+    base_names = {"accion", "titulo", "cliente", "periodo", "version", "autor", "clasificacion", "resumen", "alcance", "metodologia", "limitaciones",
+                  "recomendaciones", "tipo", "idioma", "vista", "visto", "marca", "visto_marca", "ficha"}  # the form of before spec 028 (T0), counting the header buttons
+
+    def page28(tipo="tecnico", lang="en", **more):
+        status, _, body = request(f"/w/{stamp28}/reporte", urlencode({"tipo": tipo, "idioma": lang, **more}))
+        return body.decode()
+
+    def form28(tipo="tecnico", lang="en"):
+        text_ = page28(tipo, lang)
+        return text_, form_with(text_, "/reporte/borrador")
+
+    def post28(fields, **kw):
+        status, headers, body = post(f"/w/{stamp28}/reporte/borrador", fields, **kw)
+        return status, headers, body.decode()
+
+    def send28(change, tipo="tecnico", lang="en", drop=()):
+        _, form = form28(tipo, lang)
+        fields = {k: v for k, v in form["fields"].items() if k not in drop}
+        return post28({**fields, **change})
+
+    def saved28(tipo="tecnico"):
+        path = ws28_dir / ".gekko-web" / "borradores" / f"{tipo}.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+    def rows28(text_):
+        return re.findall(r'<li class="fila[^"]*" id="fila-([a-z0-9-]+)" data-fila>', text_)
+
+    text28, form = form28()
+    ok("REQ-RPT-048", not forms_of(text28).nested and set(form["names"]) == base_names | {"orden", "papel", "mover", "usar_papel", "usar_vista"}  # spec 029 D10: + the view buttons
+       and form["names"].count("orden") == 6 and form["fields"]["orden"] == tecnico_keys and form["fields"]["papel"] == "a4"
+       and form["buttons"][:2] == [("accion", "previsualizar"), ("accion", "guardar")]
+       and sum(1 for b in form["buttons"] if b[0] == "mover") == 12 and form["buttons"].count(("accion", "previsualizar")) == 1 + 6,
+       "the draft sends what it sent before plus `orden` (one per section, in the order shown) and `papel` (and, spec 029 D10, the `usar_vista` buttons), counting the header buttons that sit before the form; no form is nested")
+    ok("REQ-RPT-048", all(re.search(rf'<(?:input|textarea|button)\b[^>]*form="borrador"[^>]*name="{k}"|<(?:input|textarea|button)\b[^>]*name="{k}"[^>]*form="borrador"', text28) for k in ("titulo", "resumen", "orden", "mover", "clasificacion"))
+       and re.search(r'<form id="borrador"[^>]*>(?:<input type="hidden"[^>]*>)+</form>', text28) is not None,
+       "#borrador holds only hidden inputs; every visible control of the editor is tied to it with form=")
+    # AC2: the grid of Configuración and the classification suggestions
+    positions = [text28.index(f'name="{k}"') for k in ("titulo", "cliente", "periodo", "version", "autor", "clasificacion")]
+    config_html = text28.split('id="config"', 1)[1].split("</details>", 1)[0]
+    ok("REQ-RPT-048", positions == sorted(positions) and 'aria-current="true">English' in config_html and "Documento" not in config_html and "Markdown" not in config_html
+       and config_html.index("English") < config_html.index('name="titulo"') and len(re.findall(r'<input type="text" form="borrador"', config_html)) == 6
+       and re.findall(r'<input type="text" form="borrador" name="(\w+)"[^>]*list="clasificaciones"', config_html) == ["clasificacion"]
+       and len(re.findall(r'<datalist id="clasificaciones">', text28)) == 1,
+       "Configuración: Formato · Idioma then Título · Cliente · Período · Versión · Autor · Clasificación in that order, six text inputs of the draft, one datalist, no Documento/Markdown inside")
+    options_of = lambda page_: re.findall(r"<option value=\"([^\"]*)\">", page_.split('<datalist id="clasificaciones">', 1)[1].split("</datalist>", 1)[0])
+    secret_dir = tmp / "web-secret-templates"
+    secret_dir.mkdir()
+    for builtin in ("tecnico", "ejecutivo"):
+        (secret_dir / f"{builtin}.json").write_bytes((TEMPLATES_DIR / f"{builtin}.json").read_bytes())
+    secret_data = json.loads((TEMPLATES_DIR / "tecnico.json").read_text(encoding="utf-8"))
+    secret_data["etiqueta"] = "Secreta"
+    for code in ("es", "en"):
+        secret_data["textos"][code]["clasificacion"] = 'SECRETO <&"'
+    (secret_dir / "secreta.json").write_text(json.dumps(secret_data, ensure_ascii=False), encoding="utf-8")
+    secret_ctx = dataclasses.replace(ctx, templates=secret_dir)
+    secret_page = request(f"/w/{stamp28}/reporte", "tipo=secreta&idioma=es", use=secret_ctx)[2].decode()
+    ok("REQ-RPT-048", options_of(text28) == ["CONFIDENTIAL · DRAFT", "CONFIDENTIAL", "INTERNAL USE", "RESTRICTED", "PUBLIC"]
+       and options_of(form28("ejecutivo", "es")[0]) == ["CONFIDENCIAL · BORRADOR", "CONFIDENCIAL", "USO INTERNO", "RESTRINGIDO", "PÚBLICO"]
+       and options_of(secret_page) == ['SECRETO &lt;&amp;&quot;', "CONFIDENCIAL · BORRADOR", "CONFIDENCIAL", "USO INTERNO", "RESTRINGIDO", "PÚBLICO"],
+       "the classification datalist has the template's value first and the language's five suggestions after (5 with the built-ins, 6 with another value), escaped")
+    kept = send28({"clasificacion": "SECRETO · X", "accion": "guardar"})
+    ok("REQ-RPT-048", kept[0] == 303 and (saved28() or {}).get("clasificacion") == "SECRETO · X" and 'value="SECRETO · X"' in page28(),
+       "a classification outside the list is free text: saved, and shown again")
+    saved28_path = ws28_dir / ".gekko-web" / "borradores" / "tecnico.json"
+    saved28_path.unlink()
+    # AC3: one row per section, with its state
+    text28, form = form28()
+    rows_html = {k: re.search(rf'<li class="fila[^"]*" id="fila-{k}" data-fila>.*?</li>', text28, re.S).group(0) for k in tecnico_keys}
+    ok("REQ-RPT-048", rows28(text28) == tecnico_keys
+       and all("<textarea" not in rows_html[k] and "Automático" in rows_html[k] for k in ("hallazgos",))
+       and all(f'<textarea form="borrador" name="{k}" rows="6" aria-labelledby="sec-{k}" placeholder="Editar ' in rows_html[k] for k in tecnico_keys if k != "hallazgos")
+       and 'placeholder="Editar executive summary…"' in rows_html["resumen"] and f'<span id="sec-resumen">Executive summary</span>' in rows_html["resumen"]
+       and all("<details open" not in rows_html[k] for k in tecnico_keys) and all("data-ficha-viva hidden" in rows_html[k] for k in tecnico_keys if k != "hallazgos")
+       and all(rows_html[k].count("data-ficha>") == 1 and "Vacío" in rows_html[k] and "no sale en el reporte" in rows_html[k] for k in tecnico_keys if k != "hallazgos")
+       and text28.count("El borrador es texto de presentación") == 1 and 'id="contenido"' in text28 and 'id="contenido" open' not in text28,
+       "Contenido: one li per section in the effective order; prose sections closed with a textarea, an icon, one visible state («Vacío» with its note) and a hidden live one; findings, «Automático», without textarea; the help line once")
+    movers = {k: re.findall(r'<button type="submit" form="borrador" name="mover" value="([^"]+)" formaction="([^"]+)"( disabled)?', rows_html[k]) for k in tecnico_keys}
+    ok("REQ-RPT-048", movers["resumen"][0][0] == "resumen:arriba" and movers["resumen"][0][2] == " disabled" and movers["resumen"][1][2] == ""
+       and movers["recomendaciones"][1][0] == "recomendaciones:abajo" and movers["recomendaciones"][1][2] == " disabled" and movers["recomendaciones"][0][2] == ""
+       and all(f.endswith(f"/w/{stamp28}/reporte/borrador#fila-{k}") for k in tecnico_keys for _, f, _ in movers[k])
+       and all(re.search(rf'<button type="submit" form="borrador" name="accion" value="previsualizar" formaction="/w/{stamp28}/reporte/borrador#fila-{k}" hidden data-soltar tabindex="-1">', rows_html[k]) for k in tecnico_keys)
+       and all(f'<input type="hidden" form="borrador" name="orden" value="{k}" autocomplete="off">' in rows_html[k] for k in tecnico_keys)
+       and all(f'aria-label="Subir ' in rows_html[k] and 'aria-label="Bajar ' in rows_html[k] for k in tecnico_keys),
+       "each row carries its hidden `orden`, ↑/↓ with formaction to its own row (the first ↑ and the last ↓ disabled) and the hidden submit for the script")
+    # states after a save, a preview, a stale save and a refused one
+    post28({**form["fields"], "resumen": "Texto guardado", "accion": "guardar"})
+    text_saved, form_saved = form28()
+    saved_rows = {k: re.search(rf'<li class="fila[^"]*" id="fila-{k}" data-fila>.*?</li>', text_saved, re.S).group(0) for k in tecnico_keys}
+    ok("REQ-RPT-048", "Completado" in saved_rows["resumen"] and "<details open" not in "".join(saved_rows.values()) and not re.search(r"data-ficha>(?:<svg[^>]*><use[^>]*/></svg>)?En edición", text_saved)
+       and "Vacío" in saved_rows["alcance"] and form_saved["fields"]["resumen"] == "Texto guardado",
+       "after a save the page shows «Completado» for the written row, «Vacío» for the rest, none open and none «En edición»")
+    previewed = send28({"resumen": "Texto nuevo", "accion": "previsualizar"})
+    prev_rows = {k: re.search(rf'<li class="fila[^"]*" id="fila-{k}" data-fila>.*?</li>', previewed[2], re.S).group(0) for k in tecnico_keys}
+    ok("REQ-RPT-048", previewed[0] == 200 and "En edición" in prev_rows["resumen"] and "<details open" in prev_rows["resumen"] and "data-ficha-viva" not in prev_rows["resumen"]
+       and prev_rows["resumen"].count("data-ficha>") == 1 and "<details open" not in prev_rows["alcance"] and "data-ficha-viva hidden" in prev_rows["alcance"]
+       and 'id="contenido" open' in previewed[2] and '<p class="estado" role="status"><svg class="ico" aria-hidden="true"><use href="#i-clock"/></svg><span>Cambios sin guardar</span></p>' in previewed[2] and "<time data-guardado" not in previewed[2] and "<a data-descarga" not in previewed[2],
+       "a preview with a changed row draws it «En edición» and open, with no spare chip; the others closed; the panel open; «Cambios sin guardar» and no downloads")
+    hostile28 = '"><script>x</script>‮\x01'
+    hostile_answer = send28({"resumen": hostile28, "accion": "previsualizar"})
+    area = re.search(r'<textarea form="borrador" name="resumen"[^>]*>(.*?)</textarea>', hostile_answer[2], re.S).group(1)
+    ok("REQ-RPT-048", "&lt;script&gt;" in area and "<script>x" not in hostile_answer[2] and hostile28 not in hostile_answer[2] and not markup_problems(hostile_answer[2], script=True),
+       "a hostile draft value comes out only escaped inside its textarea and leaves the page clean")
+    # AC5: order, move and the single button
+    state_before = state_of(ws28_dir)
+    order_new = ["recomendaciones", "resumen", "alcance", "metodologia", "limitaciones", "hallazgos"]
+    order_save = send28({"orden": order_new, "accion": "guardar"})
+    order_page = page28()
+    ok("REQ-RPT-048", order_save[0] == 303 and saved28()["orden"] == order_new and rows28(order_page) == order_new and form_with(order_page, "/reporte/borrador")["fields"]["orden"] == order_new
+       and order_page.index("Recommendations") < order_page.index("Executive summary"),
+       "saving a new `orden` writes it; the page shows the rows and the sheet in that order")
+    after_template_order = send28({"orden": tecnico_keys, "accion": "guardar"})
+    ok("REQ-RPT-048", after_template_order[0] == 303 and "orden" not in saved28() and rows28(page28()) == tecnico_keys,
+       "an `orden` equal to the template's is not stored")
+    state_before = state_of(ws28_dir)
+    bad_orders = [tecnico_keys[:-1], [*tecnico_keys, "hallazgos-2"], [*tecnico_keys[:-1], "resumen"], ["x"]]
+    refused_orders = [send28({"orden": value, "accion": "guardar", "resumen": "TEXTO-422"}) for value in bad_orders]
+    ok("REQ-RPT-048", all(r[0] == 422 and "El orden de las secciones no es válido" in r[2] and "No se guardó nada" in r[2] and "TEXTO-422" in r[2] for r in refused_orders)
+       and state_of(ws28_dir) == state_before, "an `orden` that is not exactly the template's keys is 422 with what was typed kept, and writes nothing")
+    moved = send28({"orden": tecnico_keys, "mover": "resumen:abajo"}, drop=())
+    first_edge = send28({"orden": tecnico_keys, "mover": "resumen:arriba"})
+    last_edge = send28({"orden": tecnico_keys, "mover": "recomendaciones:abajo"})
+    ok("REQ-RPT-048", moved[0] == 200 and rows28(moved[2]) == ["alcance", "resumen", *tecnico_keys[2:]] and '<p class="estado" role="status"><svg class="ico" aria-hidden="true"><use href="#i-clock"/></svg><span>Cambios sin guardar</span></p>' in moved[2] and "<a data-descarga" not in moved[2]
+       and first_edge[0] == last_edge[0] == 200 and rows28(first_edge[2]) == tecnico_keys and rows28(last_edge[2]) == tecnico_keys and state_of(ws28_dir) == state_before,
+       "a move button is a preview: the order sent with the row moved one place, no change at the border, no write, no downloads")
+    bad_moves = [send28({"orden": tecnico_keys, "mover": value}) for value in ("x:arriba", "resumen:lado", "resumen", "hallazgos-2:abajo", ":arriba")]
+    two_buttons = [send28({"orden": tecnico_keys, **change}) for change in ({"mover": ["resumen:abajo", "alcance:abajo"]}, {"mover": "resumen:abajo", "accion": "guardar"},
+                                                                          {"usar_papel": "carta", "accion": "guardar"}, {"mover": "resumen:abajo", "usar_papel": "carta"},
+                                                                          {"elegir": "", "mover": "resumen:abajo"})]
+    none_button = send28({}, drop=("accion",))
+    ok("REQ-RPT-048", all(r[0] == 422 for r in bad_moves) and all(r[0] == 400 for r in two_buttons) and none_button[0] == 400 and state_of(ws28_dir) == state_before,
+       "a bad move is 422; no button, two buttons (also two moves, or `elegir` with a move) is 400; nothing is written")
+    widest = {**{k: "é" * 2048 for k in ("resumen", "alcance", "metodologia", "limitaciones", "recomendaciones")}, **{k: "x" * 4096 for k in ONE_LINE},
+              "orden": tecnico_keys, "papel": "carta", "accion": "guardar", "tipo": "tecnico", "idioma": "en", "vista": "documento", "visto": "ninguno",
+              "marca": "", "visto_marca": "ninguno", "ficha": "f" * 64, **{f"tamano-{i:064x}": "mediana" for i in range(GALLERY_MAX_LIVE)}}
+    ok("REQ-RPT-048", len(urlencode(widest, doseq=True)) < DRAFT_MAX_BODY, f"the widest body with orden, papel and 200 sizes is {len(urlencode(widest, doseq=True))} bytes, under DRAFT_MAX_BODY ({DRAFT_MAX_BODY})")
+    # AC8: the paper
+    papers = [send28({"usar_papel": value}, drop=("accion",)) for value in ("carta", "a4")]
+    bad_papers = [send28({"usar_papel": "a5"}, drop=("accion",)), send28({"papel": "a5", "accion": "guardar"}), send28({"papel": ["a4", "carta"], "accion": "guardar"})]
+    ok("REQ-RPT-024", papers[0][0] == papers[1][0] == 200 and "Vista previa · Carta" in papers[0][2] and "Vista previa · A4" in papers[1][2]
+       and re.search(r'name="usar_papel" value="carta"[^>]*aria-pressed="true"', papers[0][2]) and re.search(r'name="usar_papel" value="a4"[^>]*aria-pressed="false"', papers[0][2])
+       and "<a data-descarga" not in papers[0][2] and all(r[0] == 422 for r in bad_papers) and state_of(ws28_dir) == state_before,
+       "the paper buttons preview Carta or A4 without a write or downloads and say which is pressed; an unknown paper is 422")
+    carta_saved = send28({"papel": "carta", "accion": "guardar", "resumen": "Hoja carta"})
+    carta_page = page28()
+    links = {ext: html.unescape(re.search(rf'href="(/w/{stamp28}/reporte\.{ext}\?[^"]+)"', carta_page).group(1)) for ext in ("md", "html", "imprimir")}
+    html_carta, print_carta = request(links["html"].split("?")[0], links["html"].split("?", 1)[1]), request(links["imprimir"].split("?")[0], links["imprimir"].split("?", 1)[1])
+    style_of = lambda doc: re.search(r"<style>(.*?)</style>", doc, re.S).group(1)
+    digest_of = lambda css: base64.b64encode(hashlib.sha256(css.encode()).digest()).decode()
+    carta_doc = html_carta[2].decode()
+    ok("REQ-RPT-024", carta_saved[0] == 303 and saved28()["papel"] == "carta" and "Vista previa · Carta" in carta_page and html_carta[0] == print_carta[0] == 200
+       and carta_doc.count("@page{size:letter;") == 1 and "@page{size:A4;" not in carta_doc and print_carta[2] == html_carta[2]
+       and f"sha256-{digest_of(style_of(carta_doc))}" in carta_doc and f"sha256-{digest_of(style_of(carta_doc))}" in print_carta[1]["content-security-policy"]
+       and digest_of(style_of(carta_doc)) != DOWNLOAD_CSS_HASH,
+       "a saved Carta paper is `@page{size:letter;` once in the .html and the print view, with the style hash recomputed in the meta and in the header (never the precomputed one)")
+    carta_md = request(links["md"].split("?")[0], links["md"].split("?", 1)[1])
+    saved_now = saved28()
+    ok("REQ-RPT-049", carta_md[0] == 200 and carta_md[2].decode() == render_report(rows, "en", "tecnico", {k: v for k, v in saved_now.items() if k != "papel"}, stamp28, templates28),
+       "the Markdown is the same with Carta saved")
+    send28({"papel": "a4", "accion": "guardar", "resumen": "Hoja carta"})
+    a4_page = page28()
+    a4_link = html.unescape(re.search(rf'href="(/w/{stamp28}/reporte\.html\?[^"]+)"', a4_page).group(1))
+    a4_doc = request(a4_link.split("?")[0], a4_link.split("?", 1)[1])[2].decode()
+    ok("REQ-RPT-024", "papel" not in saved28() and a4_doc.count("@page{size:A4;") == 1 and "size:letter" not in a4_doc and f"sha256-{DOWNLOAD_CSS_HASH}" in a4_doc
+       and a4_doc == report_html(rows, "en", "tecnico", saved28(), stamp28, templates28),
+       "A4 stays as it was: nothing stored, the precomputed style hash, the same bytes")
+    ok("REQ-RPT-024", download_css(templates28["tecnico"], False, "carta")[1] == digest_of(download_css(templates28["tecnico"], False, "carta")[0])
+       and download_css(templates28["tecnico"], True, "carta")[0].count("@page{size:letter;") == 1 and download_css(templates28["tecnico"], True)[0].count("@page{size:A4;") == 1,
+       "download_css takes the paper on every branch (with figures too)")
+    # AC10: the hour of the saved draft
+    os.utime(saved28_path, (1_700_000_000, 1_700_000_000))
+    stamp_page = page28()
+    ok("REQ-RPT-021", '<span>Guardado · <time data-guardado datetime="2023-11-14T22:13:20Z">2023-11-14 22:13 UTC</time>' in stamp_page and stamp_page.count("<a data-descarga") == 3
+       and form_with(stamp_page, "/reporte/borrador")["buttons"][0] == ("accion", "previsualizar") and draft_mtime(ws28_dir, "tecnico") == 1_700_000_000.0,
+       "the page says when the draft was saved (its mtime read from the open descriptor), keeps the three downloads and «Actualizar vista previa» is the first button of the form (spec 029: «Guardado · <time>» in the bar)")
+    saved28_path.unlink()
+    ok("REQ-RPT-021", "Sin borrador guardado" in page28() and "<time data-guardado" not in page28() and draft_mtime(ws28_dir, "tecnico") is None,
+       "without a saved draft the page says so")
+    send28({"resumen": "viejo", "accion": "guardar"})
+    stale_form = form28()[1]["fields"]
+    send28({"resumen": "otro", "accion": "guardar", "orden": order_new, "papel": "carta"})
+    stale_answer = post28({**stale_form, "accion": "guardar", "resumen": "mío"})
+    ok("REQ-RPT-048", stale_answer[0] == 409 and "Orden guardado vigente" in stale_answer[2] and "Papel guardado vigente: carta" in stale_answer[2],
+       "a stale save also names the order and paper now saved")
+    saved28_path.unlink()
+    # ---- spec 028 T4: five panels, integrity on the left, bar with tabs, header, identity hints
+    fresh = page28()
+    left28, right28 = fresh.split('class="report-col report-right"', 1)
+    panels = re.findall(r'<details class="bloque" id="([a-z-]+)"( open)?><summary><svg class="ico" aria-hidden="true"><use href="#i-([a-z-]+)"/></svg><span>([^<]+)</span><span class="chip">([^<]+)</span></summary>', left28)
+    label28 = templates28["tecnico"].datos["etiqueta"]
+    ok("REQ-RPT-021", panels == [("config", " open", "file", "Configuración del reporte", f"{label28} · EN"), ("identidad-p", "", "image", "Identidad del reporte", "Gekko"),
+                                 ("contenido", "", "pencil", "Contenido editorial", "0/5"), ("incluidos", "", "shield", "Hallazgos incluidos", "2 de 3")],
+       f"the editor column has four foldable panels in order (spec 029 D9: the provenance left it), each with its icon, title and state chip; only Configuración is open on a plain GET: {panels}")
+    ok("REQ-RPT-021", "<h2" not in left28 and 'id="identidad"' in left28 and 'class="panel identidad"' not in fresh
+       and re.search(r'<ul class="inc">(?:<li>.*?F-A.*?</li>)', left28, re.S) and left28.count('class="severity ') >= 2,
+       "no panel draws an h2 (the summary is its title); Identidad keeps its inner id; the included findings are listed with their severity")
+    digest28 = read_ledger(root, stamp28).digest
+    integ = right28.split('id="procedencia"', 1)[1].split('class="paper"', 1)[0]
+    sheet28 = right28.split('class="paper"', 1)[1]
+    ok("REQ-RPT-021", f"<p>Ledger SHA-256: <code>{digest28}</code></p>" in integ and 'Borrador SHA-256: <code>ninguno</code>' in integ and integ.startswith(' popover class="cajon"')
+       and 'id="procedencia"' not in left28 and "SHA-256" not in left28 and "SHA-256" not in sheet28 and "Estados del ledger" not in sheet28
+       and len(re.findall(r'<p>[^<]+ SHA-256: <code>[0-9a-f]{64}</code></p>', integ)) >= 3 and 'class="hash"' not in fresh and f'title="{digest28}"' not in fresh,
+       "Integridad y procedencia sits outside the editor, in the drawer of the preview column before the sheet (spec 029 T3, D6): each hash is its whole line, once (no 12-hex abbreviation, no <details class=hash>); nothing of it in the editor or under the sheet")
+    parents = {}
+
+    class Tree(html.parser.HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.stack = []
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag not in ("input", "br", "img", "meta", "link", "hr", "use", "path", "circle", "rect", "source"):
+                if "paper" in (attrs.get("class") or "").split():
+                    parents["paper"] = self.stack[-1][1] if self.stack else None
+                self.stack.append((tag, attrs.get("class") or "", attrs.get("id") or ""))
+
+        def handle_endtag(self, tag):
+            if self.stack and self.stack[-1][0] == tag:
+                self.stack.pop()
+
+    Tree().feed(fresh)
+    tabs = re.search(r'<nav class="tabs"[^>]*>(.*?)</nav>', right28, re.S)
+    ok("REQ-RPT-021", tabs and 'href="#vista-previa" aria-current="true"' in tabs[1] and 'href="#fuera"' not in tabs[1] and 'id="fuera"' not in right28
+       and parents.get("paper") == "report-col report-right"
+       and re.search(r'<div class="segmented" role="group" aria-label="Vista"><button type="submit" form="borrador" name="usar_vista" value="documento"[^>]*aria-pressed="true">Documento</button>'
+                     r'<button type="submit" form="borrador" name="usar_vista" value="md"[^>]*aria-pressed="false">Markdown</button></div>', right28)
+       and re.search(r'<details class="settings mas pv-mas"><summary[^>]*>⋮</summary><div class="menu"><div class="segmented" role="group" aria-label="Papel">', right28),
+       "the bar has the «Vista previa» tab (current), no «Fuera» tab without rows outside, Documento/Markdown (spec 029 D10: usar_vista submits) and the paper (spec 029 D8: in the bar's «⋮»); .paper is a direct child of .report-right")
+    js_tools = re.search(r'<div class="vista-js" data-vista-js hidden>(.*?)</div>', right28, re.S)
+    md_page = page28(vista="md")
+    md_tools = re.search(r'<div class="vista-js" data-vista-js hidden>(.*?)</div>', md_page, re.S)
+    ok("REQ-RPT-071", js_tools and re.findall(r'<button type="button" data-zoom="(-?\d)" aria-label="([^"]+)"', js_tools[1]) == [("-1", "Alejar"), ("1", "Acercar")]
+       and '<button type="button" data-zoom="0" title="Ajustar al ancho o a la página">Ancho</button>' in js_tools[1]
+       and 'type="button" data-completa aria-label="Pantalla completa"' in js_tools[1] and md_tools and "data-zoom" not in md_tools[1] and "data-completa" in md_tools[1]
+       and "data-fila" in fresh and strip_page_js(fresh).count("data-vista-js") == 1,
+       "the JS-only tools come from the server hidden, all type=button (spec 029 D7: the middle one names the fit mode it shows); the zoom only in the Documento view, full screen in both")
+    outside_ws = make_workspace(root, "wsout", [*rows[:2], {"id": "F-D", "title": "Sin corroborar <b>", "severity": "low", "status": "confirmed", "target": "lab"}])
+    outside_page = request("/w/wsout/reporte", "tipo=tecnico&idioma=en")[2].decode()
+    out_right = outside_page.split('class="report-col report-right"', 1)[1]
+    ok("REQ-RPT-021", re.search(r'<div class="menu">.*?<a href="#fuera">(?:<svg[^>]*><use[^>]*/></svg>)?Fuera del reporte \(1\)</a></div></details>', out_right, re.S)  # spec 029 D8: in the bar's «⋮»
+       and re.search(r'<div class="fuera" id="fuera">.*?F-D.*?Sin corroborar &lt;b&gt;.*?sin corroboración', out_right, re.S) and "Sin corroborar <b>" not in outside_page
+       and "#fuera" not in strip_page_js(page28()).split('class="report-col report-right"')[1],
+       "rows left out of the report make a «Fuera del reporte (n)» tab and its panel (id, title escaped, reason); no tab with none")
+    # AC10: the header (spec 029 T1: rewritten from the page-head of the 028 to the one bar, `.top`)
+    head28 = re.search(r'<header class="top">(.*?)</header>', fresh, re.S)[1]
+    actions28 = re.search(r'<div class="top-end">(.*)<details class="settings"><summary aria-label="Ajustes"', head28, re.S)[1]
+    ok("REQ-RPT-021", re.search(r'<h1>[^<]+</h1>', head28) and head28.count("<h1>") == 1 and "<h1>" not in actions28
+       and re.findall(r'>(Actualizar vista previa|Guardar borrador)</button>', actions28) == ["Actualizar vista previa", "Guardar borrador", "Guardar borrador"]
+       and actions28.count('class="button"') == 1 and "Exportar PDF" in actions28
+       and re.search(r'<details class="settings mas"><summary[^>]*aria-label="Más acciones"[^>]*>', actions28) and "<details class=\"settings mas\" open" not in actions28
+       and [m for m in re.findall(r'>(Hallazgos|Descargar Markdown \(\.md\)|Descargar HTML \(\.html\))</a>', actions28)] == ["Descargar Markdown (.md)", "Descargar HTML (.html)"]
+       and actions28.count("data-descarga") == 3 and actions28.index("Actualizar vista previa") < actions28.index("Guardar borrador") < actions28.index("Exportar PDF") < actions28.index(">Descargar Markdown (.md)</a>"),
+       "the bar: one h1, Actualizar vista previa, Guardar borrador, the single primary Exportar PDF and a closed «⋮» menu with the Markdown and HTML downloads, no Hallazgos (the three downloads keep data-descarga)")
+    title_hostile = send28({"titulo": '"><script>x</script>‮', "accion": "previsualizar"})
+    h1_hostile = re.search(r"<h1>(.*?)</h1>", title_hostile[2], re.S)[1]
+    ok("REQ-RPT-021", "&lt;script&gt;" in h1_hostile and "<script>x" not in title_hostile[2] and not markup_problems(title_hostile[2], script=True)
+       and "&quot;&gt;" in h1_hostile, "a hostile report title reaches the h1 only escaped")
+    send28({"resumen": "x", "accion": "guardar"})
+    downloads28 = [request(html.unescape(m).split("?")[0], html.unescape(m).split("?", 1)[1])[2].decode() for m in re.findall(r'href="(/w/wsname28/reporte\.[a-z]+\?[^"]+)"', page28())]
+    ok("REQ-RPT-071", len(downloads28) == 3 and not any(f" {h}" in d for d in downloads28 for h in ("data-fila", "data-ficha", "data-soltar", "data-guardado", "data-vista-js", "data-zoom", "data-completa", "data-retenida",
+                                                                                                      "data-divisor", "data-editor-abrir", "data-estado-sucio", "data-estado-guardando")),
+       "none of the three downloads carries an editor hook")
+    saved28_path.unlink()
+    # T5: the CSS of the editor
+    layout = CSS.rsplit("@media(min-width:1100px){", 1)[1].split("@media print", 1)[0]
+    ok("REQ-RPT-054", '.report-right:has(#fuera:target) :is(.paper,.preview,.empty-state,.bar-tools>:not(.pv-prov,.pv-mas))' in CSS  # spec 029 T6: the «⋮» that holds «Fuera» stays and '.report-right:not(:has(#fuera:target)) .fuera{display:none}' in CSS
+       and all(f'.paper[data-escala="{n}"] .sheet{{zoom:{n / 100:g}}}' in CSS for n in (50, 75, 90, 100, 110, 125, 150)) and "style=" not in fresh
+       and ".paper{overflow:auto;container:pv/inline-size}.sheet{box-sizing:border-box;width:210mm;margin-inline:auto;zoom:var(--a,1)}" in CSS  # spec 029 D7: real size, not 100cqw
+       and "@media print{.paper{display:block!important;overflow:visible}.sheet{zoom:1!important;width:auto!important}.tam{display:none}}" in CSS
+       and ".app:has(.report-grid){height:100dvh" in layout and ".report-grid{flex:1;min-height:0;container-type:inline-size;grid-template-columns:auto auto minmax(0,1fr)" in layout
+       and "width:40cqw;min-width:320px;max-width:calc(100cqw - 406px);resize:horizontal" in layout and "[hidden]{display:none!important}" in CSS
+       and "prefers-reduced-motion:reduce){.bloque>summary::after" in CSS and ".report-opts" not in CSS and ".prov{" not in CSS,
+       "the page CSS has the tab rules by :target (with #fuera open only the provenance stays in the bar's tools), the fixed zoom steps (+100: the real size), the real-size sheet in its pv container, the print reset, the 40 % editor from 1100 px with only technical minimums (spec 029 D3: 320/400 px, no 30–60 cqw) bounded by :has(.report-grid), [hidden], reduced motion; the dead rules are gone")
+    # AC12/D20: identity hints
+    ok("REQ-RPT-072", fresh.count('<p class="id-hint">Reutilizable en otros reportes.</p>') == 1 and fresh.count(f'<p class="id-hint">Exclusivo de {stamp28}.</p>') == 1
+       and "Dato del cliente" not in fresh and fresh.count('<details class="id-change"') == 1 and "Sin logo" not in fresh and 'class="id-empty"' not in fresh
+       and re.search(r'<div class="id-row"><form class="id-up" method="post" action="/w/wsname28/reporte/logo-cliente"[^>]*><label class="id-box id-elegir" for="logo-cliente-archivo">'
+                     r'<svg[^>]*><use href="#i-image"/></svg>Elegir imagen</label><input type="file" name="archivo" id="logo-cliente-archivo" class="id-file" ', fresh)
+       and fresh.count('id="logo-cliente-archivo"') == 1,
+       "Identidad: the reuse hint under the issuer, the workspace hint under the client; without a client logo the slot is the dashed «Elegir imagen» label itself (no «Sin logo» box), "
+       "its file input sits after the label (so the preview the script draws after the input lands outside the box) and the upload is outside a fold")
+    ok("REQ-RPT-021", all(f'<symbol id="i-{n}"' in SPRITE and n in OWN_SVG.pattern for n in ("fingerprint", "eye", "layers", "expand")),
+       "the four new icons are in the sprite and in the list of the module's own icons")
+    # ---- spec 028, adversarial review: Executive panels, a template with repeated sections, the page without a Technical template, the CSS fixes
+    panel_re = r'<details class="bloque" id="([a-z-]+)"( open)?><summary><svg class="ico" aria-hidden="true"><use href="#i-([a-z-]+)"/></svg><span>([^<]+)</span><span class="chip">([^<]+)</span></summary>'
+    ex_prose = len(dict.fromkeys(sec["prosa"] for sec in templates28["ejecutivo"].datos["secciones"] if sec.get("prosa")))
+    ex_panels = re.findall(panel_re, page28("ejecutivo").split('class="report-col report-right"', 1)[0])
+    ok("REQ-RPT-021", ex_panels == [("config", " open", "file", "Configuración del reporte", f'{templates28["ejecutivo"].datos["etiqueta"]} · EN'), ("identidad-p", "", "image", "Identidad del reporte", "Gekko"),
+                                    ("contenido", "", "pencil", "Contenido editorial", f"0/{ex_prose}"), ("incluidos", "", "shield", "Hallazgos incluidos", "2 de 3")] and ex_prose > 0,
+       f"the Executive page has the same four panels in order (spec 029 D9) with its own format label and its prose count: {ex_panels}")
+    multi_dir = tmp / "web-028-multi"
+    multi_dir.mkdir()
+    for builtin in ("tecnico", "ejecutivo"):
+        (multi_dir / f"{builtin}.json").write_bytes((TEMPLATES_DIR / f"{builtin}.json").read_bytes())
+    multi_data = json.loads((TEMPLATES_DIR / "tecnico.json").read_text())
+    multi_data["etiqueta"] = "Multi"
+    multi_data["secciones"] = [{"titulo": {"es": "Resumen A", "en": "Summary A"}, "prosa": "resumen"}, {"titulo": {"es": "Hallazgos A", "en": "Findings A"}, "hallazgos": {"tabla": ["id", "title"]}},
+                               {"titulo": {"es": "Hallazgos B", "en": "Findings B"}, "hallazgos": {"tabla": ["id", "severity"]}}, {"titulo": {"es": "Resumen B", "en": "Summary B"}, "prosa": "resumen"}]
+    (multi_dir / "multi.json").write_text(json.dumps(multi_data))
+    multi_page = request(f"/w/{stamp28}/reporte", "tipo=multi&idioma=es", use=dataclasses.replace(ctx, templates=multi_dir))[2].decode()
+    ok("REQ-RPT-021", rows28(multi_page) == ["resumen", "hallazgos", "hallazgos-2", "resumen-2"] and multi_page.count("chip-repetida") == 1
+       and multi_page.count('<textarea form="borrador" name="resumen"') == 1 and re.search(r'id="contenido"><summary>.*?<span class="chip">0/1</span>', multi_page)
+       and re.search(r'<li class="fila fija" id="fila-resumen-2" data-fila><div class="fila-t"><span>Resumen B</span><span class="chip chip-repetida"', multi_page),
+       "a template with two findings sections and the same prose twice: rows resumen, hallazgos, hallazgos-2, resumen-2; the repeated prose is a fixed «Repetida» row without a textarea; the chip counts it once")
+    no_tecnico = tmp / "web-028-sin-tecnico"
+    no_tecnico.mkdir()
+    (no_tecnico / "ejecutivo.json").write_bytes((TEMPLATES_DIR / "ejecutivo.json").read_bytes())
+    unav = request("/w/wsout/reporte", "", use=dataclasses.replace(ctx, templates=no_tecnico))
+    unav_page = unav[2].decode()
+    ok("REQ-RPT-021", unav[0] == 200 and f"Ledger SHA-256: <code>{read_ledger(root, 'wsout').digest}</code>" in unav_page and "Estados del ledger" in unav_page
+       and 'aria-label="Integridad y procedencia · No disponible"><svg class="ico" aria-hidden="true"><use href="#i-fingerprint"/></svg><span class="chip">No disponible</span></button>' in unav_page
+       and 'id="procedencia" popover' in unav_page and "Markdown SHA-256: <code>no disponible</code>" in unav_page and '<p class="cajon-ctx">wsout · No disponible</p>' in unav_page
+       and re.search(r'<div class="bar"><nav class="tabs"[^>]*>.*?<a href="#fuera">', unav_page) and 'id="fuera"' in unav_page
+       and 'class="paper"' not in unav_page and "data-vista-js" not in strip_page_js(unav_page) and 'action="/w/wsout/reporte/borrador"' not in unav_page and not markup_problems(unav_page, script=True),
+       "without a valid Technical template the page keeps «Integridad y procedencia» (spec 029: its drawer and trigger, ledger hash and states, chip «No disponible») and a «Fuera del reporte» tab that reaches the rows left out; no sheet, draft or tools")
+    ok("REQ-RPT-054", ".report-right{box-sizing:border-box;display:flex;flex-direction:column;overflow:hidden;" in layout
+       and ".report-right>:is(.paper,.preview,.fuera){flex:1 1 auto;min-height:0;overflow:auto}" in layout and ".report-right>.paper{padding:0 0 16px;border:0;border-radius:0;background:none;container-type:size}" in layout
+       and "@container vp (max-width:779px)" not in CSS and ".report-right>.bar{margin:0 0 14px;padding:0;height:44px;flex-wrap:nowrap;" in layout and ".report-right>.bar>.bar-n{flex:0 1 auto;min-width:0;" in layout
+       and ".editor-body{position:absolute;inset:44px 0 0;overflow-y:auto;padding:16px;scrollbar-gutter:stable}" in layout
+       and ".report-right:fullscreen{padding:0 20px 20px;border:0;border-radius:0}" in layout and ".eyebrow" not in layout and ".top-t h1{margin:0;font-size:15px" in CSS
+       and "@media screen{.report-right .sheet{outline:1px solid var(--border)" in CSS and ".id-grid{container-type:inline-size}" in CSS
+       and ".bar-tools .zoom{box-sizing:border-box;height:32px}" in CSS and ".zoom button:focus-visible{outline-offset:-2px}" in CSS
+       and ".fila:has([data-ficha-viva]:not([hidden])) .fila-nota{display:none}" in CSS and "text-overflow:ellipsis" in CSS.split(".cfg-grid input[type=text]{", 1)[1].split("}", 1)[0]
+       and ".top-t{flex:1;min-width:160px;display:grid}" in CSS  # spec 029 T6: a long state no longer squeezes the title to nothing
+       and "overflow-wrap:break-word;hyphens:auto" in CSS and ".id-elegir input" not in CSS and ".id-file{position:absolute" in CSS and ".id-up:has(.id-file:focus-visible) .id-elegir{outline" in CSS and ".id-up .adj-op{flex-wrap:wrap}" in CSS,
+       "the preview's bar stays put while only the sheet scrolls (both ways, so a zoomed sheet is reachable), the bar is one row of 44 px (spec 029 D8: no @container vp; only the count shrinks); the title is a compact h1 in the one bar (spec 029: no page-head, no eyebrow); identity slots share one layout; the zoom buttons draw their focus ring inside the clipped group; a row being typed hides «Vacío»; long placeholders end in an ellipsis; row names hyphenate")
+    default_title28 = esc(templates28["tecnico"].datos["textos"]["en"]["titulo"])
+    ok("REQ-RPT-021", f'placeholder="{default_title28}" title="{default_title28}"' in fresh and fresh.count('form="borrador" name="clasificacion"') == 1
+       and re.search(r'name="clasificacion" value="" placeholder="([^"]+)" title="\1" list="clasificaciones">', fresh),
+       "each one-line field of Configuración also carries its default as a title: a cut placeholder can still be read whole")
     # ---- REQ-RPT-057: one validated template snapshot drives selector, provenance, links and downloads
     template_dir = tmp / "web-templates"
     template_dir.mkdir()
@@ -4404,7 +6205,7 @@ def selftest_reports(ok, tmp: Path) -> None:
     web_templates, template_errors = load_templates(template_dir)
     template_ctx = dataclasses.replace(ctx, templates=template_dir)
     template_page = request("/w/wsname19b/reporte", "", use=template_ctx)[2].decode()
-    selector = re.findall(r'<a href="\?tipo=([^&"]+)[^"]*"[^>]*>([^<]+)</a>', template_page.split('</div><div class="report-opts">', 1)[0])
+    selector = re.findall(r'<a href="\?tipo=([^&"]+)[^"]*"[^>]*>([^<]+)</a>', template_page.split('id="config"', 1)[1].split('<div class="cfg-field"><span>Idioma', 1)[0])
     template_sha = web_templates["tecnico"].sha256
     valid_link = urlencode({"tipo": "tecnico", "idioma": "es", "ledger": read_ledger(root, "wsname19b").digest, "borrador": "ninguno", "plantilla": template_sha})
     no_pin_link = valid_link.rsplit("&plantilla=", 1)[0]
@@ -4437,7 +6238,7 @@ def selftest_reports(ok, tmp: Path) -> None:
        "the page names a missing built-in Executive template")
     drafts_dir = ws_dir / ".gekko-web" / "borradores"
     custom_page = request("/w/wsname19b/reporte", "tipo=prueba&idioma=es", use=template_ctx)[2].decode()
-    ok("REQ-RPT-052", 'class="preview sheet doc acento acento-azul"' in custom_page,
+    ok("REQ-RPT-052", 'class="preview sheet doc acento acento-azul p-a4"' in custom_page,  # spec 029 D7: + the paper's class
        "the report page applies the fixed accent class to the custom template preview")
     custom_form = form_with(custom_page, "/reporte/borrador")
     custom_preview = post("/w/wsname19b/reporte/borrador", {**custom_form["fields"], "resumen": "CUSTOM-DRAFT", "accion": "previsualizar"}, use=template_ctx)
@@ -4571,8 +6372,8 @@ def selftest_reports(ok, tmp: Path) -> None:
     save_draft(ws_dir, "tecnico", json.dumps({**tech_draft, "alcance": "GUARDADO-VIGENTE-Z" + HOSTILE[0]}).encode(), current_digest)
     stale_tab = post("/w/wsname19b/reporte/borrador", {**form_stale["fields"], "resumen": "TAB-B", "accion": "guardar"})
     ok("REQ-RPT-048", stale_tab[0] == 409 and "GUARDADO-VIGENTE-Z" in stale_tab[2].decode() and "TAB-B" in stale_tab[2].decode()
-       and not markup_problems(stale_tab[2].decode(), report=True) and stale_tab[2].decode().count("<script") == 1
-       and stale_tab[1]["content-security-policy"] == CSP_REPORT and "&lt;script&gt;" in stale_tab[2].decode()
+       and not markup_problems(stale_tab[2].decode(), script=True) and stale_tab[2].decode().count("<script") == 1
+       and stale_tab[1]["content-security-policy"] == CSP_JS and "&lt;script&gt;" in stale_tab[2].decode()
        and read_draft(ws_dir, "tecnico")[0]["alcance"] == "GUARDADO-VIGENTE-Z" + HOSTILE[0],
        "the 409 of a stale save shows the text now saved next to the operator's, so a second click never overwrites what was not seen")
     save_draft(ws_dir, "tecnico", json.dumps(tech_draft).encode(), read_draft(ws_dir, "tecnico")[1])
@@ -4598,7 +6399,7 @@ def selftest_reports(ok, tmp: Path) -> None:
     big = {k: "€" * 1365 for k in draft_fields["tecnico"] if k not in ("titulo", "cliente", "periodo", "version", "autor", "clasificacion")}
     big |= {k: "€" * 1365 for k in ("titulo", "cliente", "periodo", "version", "autor", "clasificacion")}
     _, form_now = draft_form()
-    big_body = urlencode({**form_now["fields"], **big, "accion": "guardar"}).encode()
+    big_body = urlencode({**form_now["fields"], **big, "accion": "guardar"}, doseq=True).encode()
     capped = dataclasses.replace(ctx, too_long=True)
     ok("REQ-RPT-048", DRAFT_MAX_BODY == 196608 and MAX_BODY < len(big_body) <= DRAFT_MAX_BODY and body_limit("/w/wsname19b/reporte/borrador") == DRAFT_MAX_BODY
        and body_limit("/w/wsname19b/f/1/estado") == body_limit("/w/wsname19b/f/1/editar") == MAX_BODY
@@ -4700,7 +6501,7 @@ def selftest_reports(ok, tmp: Path) -> None:
             data = json.dumps({k: v for k, v in hostile_draft.items() if k in draft_fields[tipo] and k not in ("titulo", "cliente", "periodo", "version", "autor", "clasificacion")}).encode()
         save_draft(hostile_ws, tipo, data, "ninguno")
     shown = [request("/w/hostile/reporte", urlencode({"tipo": t, "vista": v}), use=hostile_ctx)[2].decode() for t in ("tecnico", "ejecutivo") for v in ("documento", "md")]
-    ok("REQ-RPT-051", not problems and not any(markup_problems(p, report=True) for p in shown) and all(p.count("<script") == 1 for p in shown) and all("&lt;script&gt;" in p for p in shown),
+    ok("REQ-RPT-051", not problems and not any(markup_problems(p, script=True) for p in shown) and all(p.count("<script") == 1 for p in shown) and all("&lt;script&gt;" in p for p in shown),
        f"hostile ledger and draft values: the Markdown leaves no markup outside spans and fences, the HTML and the pages escape everything (problems: {problems})")
     sockets = []
     original_connect, original_create = socket.socket.connect, socket.create_connection
@@ -4796,7 +6597,7 @@ def selftest_reports(ok, tmp: Path) -> None:
     builtin_page = request("/w/t10/reporte", "tipo=tecnico&idioma=es", use=builtin_ctx)[2].decode()
     builtin_page_md = request("/w/t10/reporte", "tipo=tecnico&idioma=es&vista=md", use=builtin_ctx)[2].decode()
     template_canaries = ("T10-TITLE-CANARY", "T10-CLASS-CANARY")
-    pinned_script = f"<script>{UNSAVED_JS}</script>"  # the report pages carry exactly this one script (REQ-RPT-071), the downloads none
+    pinned_script = f"<script>{PAGE_JS}</script>"  # the report pages carry exactly this one script (REQ-RPT-071), the downloads none
     no_active_markup = html_outputs[0].count(pinned_script) == html_outputs[1].count(pinned_script) == 1 and all(not re.search(r"<(?:script|img)\b", output.replace(pinned_script, "", 1) if n < 2 else output, re.I)
                            and not any(re.search(r"\son\w+\s*=", re.sub(r'"[^"]*"', '""', tag), re.I)
                                        for tag in re.findall(r'<(?:[^>"]|"[^"]*")*>', output))
@@ -4844,7 +6645,7 @@ def selftest_reports(ok, tmp: Path) -> None:
     accent_download_css = DOWNLOAD_CSS_BY_ACCENT[accent]
     download_hash = DOWNLOAD_CSS_HASHES[accent]
     download_meta = f"default-src &#x27;none&#x27;; style-src &#x27;sha256-{download_hash}&#x27;; img-src data:"
-    ok("REQ-RPT-056", page_without_extra[1]["content-security-policy"] == t10_page[1]["content-security-policy"] == CSP_REPORT == expected_page_csp + f"; script-src 'sha256-{UNSAVED_JS_HASH}'"
+    ok("REQ-RPT-056", page_without_extra[1]["content-security-policy"] == t10_page[1]["content-security-policy"] == CSP_JS == expected_page_csp + f"; script-src 'sha256-{PAGE_JS_HASH}'"
        and t10_html[1]["content-security-policy"] == CSP
        and t10_print[1]["content-security-policy"] == print_csp(DOWNLOAD_CSS_HASHES[accent])
        and f"<style>{accent_download_css}</style>" in t10_html[2].decode()
@@ -4852,12 +6653,11 @@ def selftest_reports(ok, tmp: Path) -> None:
        and download_meta in t10_html[2].decode() and f"sha256-{download_hash}" in t10_html[2].decode()
        and t10_print[2] == t10_html[2],
        "page CSP is invariant with extra templates and matches CSS_HASH; download and print CSP/style hashes match their fixed CSS")
-    fixed_notices = {"es": "Documento sujeto a revisión. Los hallazgos no confirmados no se incluyen.",
-                     "en": "Document subject to review. Unconfirmed findings are not included."}
-    notice_cases = [(report_html([], lang, tipo, plantillas=t10_templates), lang)
-                    for tipo in t10_templates for lang in ("es", "en")]
-    ok("REQ-RPT-056", all(f'<p class="doc-note">{fixed_notices[lang]}</p>' in output for output, lang in notice_cases),
-       "every valid template keeps the fixed Spanish and English review notice in standalone HTML")
+    review_notices = ("Documento sujeto a revisión", "Document subject to review", "doc-note")
+    notice_cases = [report_html([], lang, tipo, plantillas=t10_templates) for tipo in t10_templates for lang in ("es", "en")]
+    ok("REQ-RPT-056", all(not any(n in output for n in review_notices) for output in notice_cases)
+       and "doc-note" not in CSS and "doc-note" not in DOWNLOAD_CSS,
+       "no valid template carries the fixed review notice in standalone HTML, and no .doc-note rule remains (spec 027 D8)")
     unvalidated_text = '<script>x</script>&"'
     escaped_unvalidated_text = "&lt;script&gt;x&lt;/script&gt;&amp;&quot;"
     unvalidated_data = copy.deepcopy(SELFTEST_TEMPLATE)
@@ -4893,26 +6693,28 @@ def selftest_reports(ok, tmp: Path) -> None:
         (marca_dir / f"{builtin}.json").write_bytes((TEMPLATES_DIR / f"{builtin}.json").read_bytes())
     marca_png = selftest_png(1, 1, chunks=((b"tEXt", b"T12-PNG-METADATA-CANARY"),))
     marca_jpeg = selftest_jpeg(1, 1, segmentos=((0xe1, b"T12-JPEG-METADATA-CANARY"),))
+    brand_marks, brand_ids = {}, {}
     def put_brand(slug, logo, image, label, color, footer=True, hostile=False):
+        # spec 027 T3: the brand lives in the library (XDG_CONFIG_HOME of this selftest) and each template's draft chooses it.
         data = copy.deepcopy(SELFTEST_MARCA)
         data["etiqueta"] = label
-        mark = data["marca"]
-        mark.update(nombre=label, logo=logo, color=color)
-        if color is None:
-            mark.pop("color", None)
-        if not footer:
-            mark.pop("pie", None)
-        if hostile:
-            mark["nombre"] = '<script>T12-NAME</script>&"'
-            mark["pie"] = {"es": '</style><img src=x onerror="x">&', "en": '</style><img src=x onerror="x">&'}
+        mark = {"nombre": '<script>T12-NAME</script>&"' if hostile else label}
         (marca_dir / f"{slug}.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        extension = ".png" if image.startswith(b"\x89PNG") else ".jpg"
-        (marca_dir / "marcas" / f"{logo}{extension}").write_bytes(image)
+        ident = save_brand(None, None, mark, image, "ninguno")
+        if hostile:  # spec 027 D7: a file of the 021 era with `pie` and `color` loads and both are ignored; they reach no output
+            path = brand_root() / "gekko" / "marcas" / f"{ident}.json"
+            old = json.loads(path.read_text(encoding="utf-8"))
+            path.write_text(json.dumps({**old, "pie": {"es": '</style><img src=x onerror="x">&', "en": '</style><img src=x onerror="x">&'}, "color": "#000000;}body{"}), encoding="utf-8")
+        brand_ids[slug], brand_marks[slug] = ident, load_brands()[0][ident]
     put_brand("marca-a", "logo-a", marca_png, "Empresa A ficticia", "#2B5D8C")
     put_brand("marca-b", "logo-b", marca_jpeg, "Empresa B ficticia", "#7A3E9D")
     put_brand("marca-sin-pie", "logo-a", marca_png, "Marca sin pie", None, footer=False)
     put_brand("marca-hostil", "logo-a", marca_png, "Nombre hostil", "#2B5D8C", hostile=True)
     marca_templates, marca_errors = load_templates(marca_dir)
+    for slug_, ident_ in brand_ids.items():  # each template's saved draft chooses its brand; the photo below is what the renderers called directly receive
+        save_draft(root / "engagements" / "wsname19b", slug_, json.dumps({"marca": ident_}).encode(), read_draft(root / "engagements" / "wsname19b", slug_, marca_templates)[1], marca_templates)
+    marca_templates = {key: (value._replace(marca=brand_marks[key]) if key in brand_marks else value)
+                       for key, value in marca_templates.items()}
     marca_ctx = dataclasses.replace(ctx, templates=marca_dir)
     marca_a, marca_b = marca_templates.get("marca-a"), marca_templates.get("marca-b")
     mark_a, mark_b = marca_a.marca if marca_a else None, marca_b.marca if marca_b else None
@@ -4946,9 +6748,8 @@ def selftest_reports(ok, tmp: Path) -> None:
         brand_print = (500, [], b"")
         hostile_print = (500, [], b"")
         d_error = f"{type(error).__name__}: {error}"
-    hostile_name, hostile_pie = marca_templates.get("marca-hostil").marca.nombre, marca_templates.get("marca-hostil").marca.pie["es"]
-    hostile_escaped = (all(esc(hostile_name) in item for item in (hostile_body, hostile_doc, hostile_print_doc))
-                       and all(esc(hostile_pie) in item for item in (hostile_doc, hostile_print_doc)))
+    hostile_name, hostile_pie = marca_templates.get("marca-hostil").marca.nombre, '</style><img src=x onerror="x">&'
+    hostile_escaped = all(esc(hostile_name) in item for item in (hostile_body, hostile_doc, hostile_print_doc))
     hostile_outputs = (hostile_body, hostile_doc, hostile_print_doc)
     mark_d = re.search(r'<tfoot class="print-foot"><tr><td>(.*?)</td></tr></tfoot>', brand_d, re.S)
     mark_e = re.search(r'<tfoot class="print-foot"><tr><td>(.*?)</td></tr></tfoot>', brand_e, re.S)
@@ -4956,10 +6757,10 @@ def selftest_reports(ok, tmp: Path) -> None:
     ok("REQ-RPT-058", not marca_errors and mark_a is not None
        and f'aria-label="{esc(mark_a.nombre)}"' in brand_body_css and "GEKKO · Offensive Security" not in brand_body_css
        and f'alt="{esc(mark_a.nombre)}"' in brand_body_img and clean_a in brand_body_img
-       and mark_d and mark_d.group(1) == "INTERNO · Empresa A ficticia · Uso ficticio"
-       and mark_e and mark_e.group(1) == "INTERNAL · Empresa A ficticia · Fictional use"
-       and no_pie and no_pie.group(1) == "INTERNO · Marca sin pie"
-       and hostile_escaped and all(hostile_name not in item and hostile_pie not in item for item in hostile_outputs)
+       and mark_d and mark_d.group(1) == "INTERNO"
+       and mark_e and mark_e.group(1) == "INTERNAL"
+       and no_pie and no_pie.group(1) == "INTERNO"
+       and hostile_escaped and all(hostile_name not in item and hostile_pie not in item and esc(hostile_pie) not in item and "#000000;}body{" not in item and "acento-marca" not in item for item in hostile_outputs)
        and all(hostile_pie not in re.search(r"<style>(.*?)</style>", item, re.S).group(1)
                and esc(hostile_pie) not in re.search(r"<style>(.*?)</style>", item, re.S).group(1)
                for item in (hostile_doc, hostile_print_doc))
@@ -4976,8 +6777,7 @@ def selftest_reports(ok, tmp: Path) -> None:
         mark = template.marca
         encoded = base64.b64encode(mark.limpio).decode()
         token = f"url(data:{mark.mime};base64,{encoded})"
-        rule = f".acento-marca{{--al:{mark.color};--an:{mark.color}}}" if mark.color else ""
-        return css.replace(rule, "", 1).replace(token, GEKKO_LOGO_URL, 1)
+        return css.replace(token, GEKKO_LOGO_URL, 1)
     try:
         css_a, hash_a = download_css(marca_a)
         css_b, hash_b = download_css(marca_b)
@@ -4991,22 +6791,19 @@ def selftest_reports(ok, tmp: Path) -> None:
     except Exception as error:
         css_a = hash_a = css_b = hash_b = css_no_color = hash_no_color = branded_html = ""
         branded_print, e_error = (500, {}, b""), f"{type(error).__name__}: {error}"
-    color_rule_a = ".acento-marca{--al:#2b5d8c;--an:#2b5d8c}"
-    color_rule_b = ".acento-marca{--al:#7a3e9d;--an:#7a3e9d}"
+    color_rule_a = color_rule_b = ".acento-marca"
     branded_style = re.search(r"<style>(.*?)</style>", branded_html, re.S)
     branded_meta = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)"', branded_html)
     branded_digest = base64.b64encode(hashlib.sha256(css_a.encode()).digest()).decode() if css_a else ""
     branded_print_headers = {key.lower(): value for key, value in branded_print[1]}
     ok("REQ-RPT-058", css_a and css_b and hash_a == base64.b64encode(hashlib.sha256(css_a.encode()).digest()).decode()
        and hash_b == base64.b64encode(hashlib.sha256(css_b.encode()).digest()).decode()
-       and color_rule_a in css_a and color_rule_b in css_b
-       and canonical_brand_css(marca_a) == DOWNLOAD_CSS + ACCENT_CSS
-       and canonical_brand_css(marca_b) == DOWNLOAD_CSS + ACCENT_CSS
+       and canonical_brand_css(marca_a) == DOWNLOAD_CSS_BY_ACCENT["azul"]
+       and canonical_brand_css(marca_b) == DOWNLOAD_CSS_BY_ACCENT["azul"]
        and canonical_brand_css(marca_templates["marca-sin-pie"]) == DOWNLOAD_CSS_BY_ACCENT["azul"]
        and ACCENT_CLASS[marca_a.datos["acento"]] == " acento acento-azul"
-       and color_rule_a not in CSS and color_rule_b not in CSS
+       and all(color_rule_a not in css for css in (css_a, css_b, css_no_color, CSS, ACCENT_CSS))
        and "#2b5d8c" not in ACCENT_CSS and "#7a3e9d" not in ACCENT_CSS
-       and color_rule_a not in css_no_color and color_rule_b not in css_no_color
        and branded_style and branded_style.group(1) == css_a
        and branded_digest in branded_html and branded_meta and f"sha256-{branded_digest}" in branded_meta.group(1)
        and branded_print[0] == 200 and branded_print_headers.get("content-security-policy") == print_csp(branded_digest)
@@ -5015,7 +6812,7 @@ def selftest_reports(ok, tmp: Path) -> None:
        and branded_html.count("data:image/") == 1 and f"data:{mark_a.mime};base64,{clean_a}" in branded_html
        and "GEKKO_LOGO_URL" not in branded_html,
        f"AC15/AC6/AC8 color and clean logo are per-document CSS with matching CSP/hash ({e_error})")
-    ok("REQ-RPT-052", color_rule_a in css_a and color_rule_b in css_b
+    ok("REQ-RPT-052", color_rule_a not in css_a and color_rule_b not in css_b
        and hash_a == base64.b64encode(hashlib.sha256(css_a.encode()).digest()).decode()
        and hash_b == base64.b64encode(hashlib.sha256(css_b.encode()).digest()).decode()
        and branded_meta and f"sha256-{hash_a}" in branded_meta.group(1)
@@ -5043,6 +6840,7 @@ def selftest_reports(ok, tmp: Path) -> None:
     hostile_page = page_for_brand("marca-hostil")[2].decode()
     hostile_doc_head = re.search(r'<div class="doc-head">(.*?)</div>', hostile_page, re.S)
     def preview_ok(page_text, expected_mark):
+        page_text = without_identity(page_text)
         section = re.search(r'<div class="doc-head">(.*?)</div>', page_text, re.S)
         matches = re.findall(r'<img\b[^>]*>', page_text)
         if not section or len(matches) != 1:
@@ -5057,27 +6855,28 @@ def selftest_reports(ok, tmp: Path) -> None:
     brand_page_csp = {key.lower(): value for key, value in brand_page_response[1]}.get("content-security-policy", "")
     ok("REQ-RPT-058", preview_ok(brand_page, mark_a) and preview_ok(brand_post[2].decode(), mark_a)
        and preview_ok(hostile_page, marca_templates["marca-hostil"].marca)
-       and len(re.findall(r"<img\b", brand_page)) == len(re.findall(r"<img\b", brand_post[2].decode())) == 1
-       and all("<img" not in item for item in (brand_page_md, built_page, index_page))
-       and 'class="preview sheet doc acento acento-azul"' in brand_page
-       and all(color not in brand_page for color in ("#2b5d8c", "#7a3e9d"))
+       and len(re.findall(r"<img\b", without_identity(brand_page))) == len(re.findall(r"<img\b", without_identity(brand_post[2].decode()))) == 1
+       and all("<img" not in without_identity(item) for item in (brand_page_md, built_page, index_page))
+       and 'class="preview sheet doc acento acento-azul p-a4"' in brand_page
+       and all(color not in re.sub(r'<fieldset class="wide marcas">.*?</fieldset>', "", brand_page, flags=re.S) for color in ("#2b5d8c", "#7a3e9d"))
+       and not any(color in brand_page for color in ("#2b5d8c", "#7a3e9d"))
        and len(page_brand_style) == len(page_post_style) == 1 and page_brand_style[0] == page_post_style[0] == CSS
        and "style=" not in brand_page and "style=" not in brand_post[2].decode()
-       and f"sha256-{CSS_HASH}" in brand_page_csp and brand_post[1].get("content-security-policy") == CSP_REPORT
+       and f"sha256-{CSS_HASH}" in brand_page_csp and brand_post[1].get("content-security-policy") == CSP_JS
        and built_html_response[0] == 200
        and brand_page.count("<style>") == 1 and brand_post[2].decode().count("<style>") == 1
-       and brand_page_csp == plain_page[1].get("content-security-policy") == CSP_REPORT
+       and brand_page_csp == plain_page[1].get("content-security-policy") == CSP_JS
        and ".dmarca{display:block;max-width:170px;max-height:36px;width:auto;height:auto}" in CSS
        and ".dmarca{" not in DOWNLOAD_CSS and not re.search(r"<style>[^<]*\.dmarca", report_html([], "es", "marca-a", plantillas=marca_templates)),
        f"AC16 preview uses exactly one escaped, clean data image; page style/CSP are fixed ({'missing head' if not preview_head or not hostile_doc_head else ''})")
     ok("REQ-RPT-007", preview_ok(brand_page, mark_a) and preview_ok(brand_post[2].decode(), mark_a)
        and preview_ok(hostile_page, marca_templates["marca-hostil"].marca)
-       and len(re.findall(r"<img\b", brand_page)) == len(re.findall(r"<img\b", brand_post[2].decode())) == 1,
-       "the sole page image is the exact validated branded preview with escaped alt")
+       and len(re.findall(r"<img\b", without_identity(brand_page))) == len(re.findall(r"<img\b", without_identity(brand_post[2].decode()))) == 1,
+       "the sole sheet image is the exact validated branded preview with escaped alt")
     ok("REQ-RPT-056", len(page_brand_style) == len(page_post_style) == 1
        and page_brand_style[0] == page_post_style[0] == CSS
-       and {key.lower(): value for key, value in brand_page_response[1]}.get("content-security-policy") == plain_page[1].get("content-security-policy") == CSP_REPORT
-       and brand_post[1].get("content-security-policy") == CSP_REPORT and "style=" not in brand_page and "style=" not in brand_post[2].decode(),
+       and {key.lower(): value for key, value in brand_page_response[1]}.get("content-security-policy") == plain_page[1].get("content-security-policy") == CSP_JS
+       and brand_post[1].get("content-security-policy") == CSP_JS and "style=" not in brand_page and "style=" not in brand_post[2].decode(),
        "branding leaves page style bytes and CSP unchanged")
 
     # T12g: A/B branding remains isolated across preview, standalone/print output and pinned links.
@@ -5094,8 +6893,8 @@ def selftest_reports(ok, tmp: Path) -> None:
     a_html, a_print = download_for("marca-a", "html", marca_templates), download_for("marca-a", "imprimir", marca_templates)
     b_html, b_print = download_for("marca-b", "html", marca_templates), download_for("marca-b", "imprimir", marca_templates)
     a_text, b_text = a_html[2].decode(), b_html[2].decode()
-    a_page = brand_page
-    b_page = page_for_brand("marca-b")[2].decode()
+    a_page = without_identity(brand_page)
+    b_page = without_identity(page_for_brand("marca-b")[2].decode())
     a_head = re.search(r'<div class="doc-head">(.*?)</div>', a_page, re.S).group(1)
     b_head = re.search(r'<div class="doc-head">(.*?)</div>', b_page, re.S).group(1)
     mark_page_css = re.search(r"<style>(.*?)</style>", a_page, re.S).group(1)
@@ -5108,56 +6907,36 @@ def selftest_reports(ok, tmp: Path) -> None:
                             pinned_query("marca-a", marca_templates).replace(mark_a.sha256, "0" * 64, 1))
     logo_bad = download_for("marca-a", "html", marca_templates, pinned_query("marca-a", marca_templates).replace(mark_a.sha256, "not-a-sha", 1))
     logo_unpinned = download_for("marca-a", "html", marca_templates, pinned_query("marca-a", marca_templates, logo_pin=False))
-    old_logo_file = (marca_dir / "marcas" / "logo-b.jpg").read_bytes()
-    (marca_dir / "marcas" / "logo-b.jpg").write_bytes(old_logo_file[:20])
-    broken_templates, broken_errors = load_templates(marca_dir)
-    broken_ctx = dataclasses.replace(ctx, templates=marca_dir)
-    broken_page = report_route(broken_ctx, "wsname19b", "/w/wsname19b/reporte", "tipo=marca-a&idioma=es")[2].decode()
-    rejected_brand_page = report_route(broken_ctx, "wsname19b", "/w/wsname19b/reporte", "tipo=marca-b&idioma=es")
-    broken_a_html = report_route(broken_ctx, "wsname19b", "/w/wsname19b/reporte.html",
-                                 pinned_query("marca-a", broken_templates), broken_templates)[2]
-    broken_builtin_response = report_route(broken_ctx, "wsname19b", "/w/wsname19b/reporte.html",
-                                           pinned_query("tecnico", broken_templates), broken_templates)
-    broken_builtin_html = broken_builtin_response[2]
-    stable_hashes = all(broken_templates[key].sha256 == marca_templates[key].sha256 for key in (*BUILTIN, "marca-a"))
+    # spec 027 T1: the broken-logo B case (a logo cut on disk rejected at load) moves to load_brands (T2) and to the
+    # page notice (T3); a brand is no longer read by load_templates.
+    builtin_response = report_route(marca_ctx, "wsname19b", "/w/wsname19b/reporte.html", pinned_query("tecnico", marca_templates), marca_templates)
     ok("REQ-RPT-058", mark_a and mark_b and a_html[0] == a_print[0] == b_html[0] == b_print[0] == 200
        and clean_a in a_text and clean_b not in a_text and gekko_b64 not in a_text
        and clean_b in b_text and clean_a not in b_text and gekko_b64 not in b_text
        and a_text.count("data:image/") == b_text.count("data:image/") == 1
-       and built_html_response[0] == 200 and broken_builtin_response[0] == 200
+       and built_html_response[0] == 200 and builtin_response[0] == 200
        and built_html.count("data:image/") == 1 and gekko_b64 in built_html and clean_a not in built_html and clean_b not in built_html
        and clean_a in a_head and clean_b not in a_head and gekko_b64 not in a_head
        and clean_b in b_head and clean_a not in b_head and gekko_b64 not in b_head
        and clean_b not in a_page and clean_a not in b_page
        and gekko_b64 in mark_page_css and gekko_b64 not in outside_page_css
-       and color_rule_a in a_text and color_rule_b in b_text
+       and color_rule_a not in a_text and color_rule_b not in b_text
        and "Empresa B ficticia" not in a_text and "Empresa A ficticia" not in b_text
        and a_html[2] == a_print[2] and b_html[2] == b_print[2]
-       and len(link_params) == 3 and all(set(params) == {"tipo", "idioma", "ledger", "borrador", "plantilla", "logo"}
-                                         and params["logo"] == [mark_a.sha256] for params in link_params)
-       and f"Logo SHA-256: <code>{mark_a.sha256}</code>" in a_page
-       and f"marcas/logo-a.png" in a_page and "logo=" + mark_a.sha256 in a_page
-       and mark_a.sha256 == hashlib.sha256((marca_dir / "marcas" / "logo-a.png").read_bytes()).hexdigest()
+       and len(link_params) == 3 and all(set(params) == {"tipo", "idioma", "ledger", "borrador", "plantilla", "logo", "logo_cliente"}
+                                         and params["logo"] == [mark_a.sha256] and params["logo_cliente"] == ["ninguno"] for params in link_params)
+       and f"Marca SHA-256: <code>{mark_a.sha256}</code>" in a_page
+       and f"Marca: <code>Empresa A ficticia</code> · <code>{brand_ids['marca-a']}</code>" in a_page and "logo=" + mark_a.sha256 in a_page
+       and mark_a.sha256 == hashlib.sha256((brand_root() / "gekko" / "marcas" / f"{brand_ids['marca-a']}.json").read_bytes()).hexdigest()
        and logo_old[0] == logo_bad[0] == 409 and b"La marca cambi\xc3\xb3" == logo_old[2] == logo_bad[2]
        and all(key.lower() != "content-disposition" for key, _ in logo_old[1])
-       and logo_unpinned[0] == 200 and stable_hashes
-       and "marca-b.json" in "".join(broken_errors) and "marca-b.json" in broken_page
-       and broken_a_html == a_html[2] and broken_builtin_html == built_html_response[2]
-       and "Empresa A ficticia" in broken_page and all(broken_templates[key].sha256 == marca_templates[key].sha256 for key in (*BUILTIN, "marca-a")),
-       "AC17 A/B outputs, preview, provenance and logo pins stay isolated; a broken B is rejected without changing A or built-ins")
-    rejected_page_html = rejected_brand_page[2].decode()
-    rejected_page_styles = re.findall(r"<style>(.*?)</style>", rejected_page_html, re.S)
-    ok("REQ-RPT-056", rejected_brand_page[0] == 200 and len(rejected_page_styles) == 1
-       and rejected_page_styles[0] == CSS
-       and {key.lower(): value for key, value in rejected_brand_page[1]}.get("content-security-policy") == CSP_REPORT
-       and "<img" not in rejected_page_html and "marca-b.json" in rejected_page_html,
-       "a rejected brand is listed while page CSS and CSP remain fixed")
-    ok("REQ-RPT-057", len(link_params) == 3 and all(set(params) == {"tipo", "idioma", "ledger", "borrador", "plantilla", "logo"}
+       and logo_unpinned[0] == 200 and "Empresa A ficticia" in brand_page and builtin_response[2] == built_html_response[2],
+       "AC17 A/B outputs, preview, provenance and logo pins stay isolated and the built-ins stay unmarked")
+    ok("REQ-RPT-057", len(link_params) == 3 and all(set(params) == {"tipo", "idioma", "ledger", "borrador", "plantilla", "logo", "logo_cliente"}
                                                        and params["logo"] == [mark_a.sha256] for params in link_params)
        and logo_old[0] == logo_bad[0] == 409 and logo_unpinned[0] == 200
        and all(key.lower() != "content-disposition" for key, _ in logo_old[1]),
        "branded links pin logo SHA; stale pins fail before a file response while unpinned links use current brand")
-    (marca_dir / "marcas" / "logo-b.jpg").write_bytes(old_logo_file)
 
     # ---- REQ-RPT-053: the folding sidebar
     def barra(value, back="/w/wsname19b/reporte?tipo=ejecutivo", site="same-origin"):
@@ -5197,10 +6976,10 @@ def selftest_reports(ok, tmp: Path) -> None:
                                                       ("/w/wsname19b/reporte", "tipo=ejecutivo"), ("/w/wsname19b/reporte", "tipo=tecnico&vista=md"))]
     sidebar_html = [re.search(r'<aside class="sidebar">.*?</aside>', p, re.S).group(0) for p in pages]
     ok("REQ-RPT-054", all('class="brand-mark"' in s_ and 'class="brand-logo"' in s_ and not re.search(r">\s*G\s*<", s_) for s_ in sidebar_html)
-       and all(not markup_problems(p, report=i >= 4) and not re.search(r"https?://", p) for i, p in enumerate(pages)) and "--logo:url(" in CSS and ".brand .brand-logo" in CSS,
-       "the sidebar draws the kit's logo (open) or isotype (folded) from the CSS; no «G», no external resource, no script on any page")
-    sub_form = globals()["draft_form"](Ctx(root, 4999, True), "ws", "ejecutivo", "es", {"cliente": "Cliente textarea"}, "x")
-    ok("REQ-RPT-017", sub_form.count("Contenido editable") == 1, "the «Contenido editable» subtitle shows even when an input value contains the word textarea")
+       and all(not markup_problems(p, script=i >= 1) and not re.search(r"https?://", p) for i, p in enumerate(pages)) and "--logo:url(" in CSS and ".brand .brand-logo" in CSS,
+       "the sidebar draws the kit's logo (open) or isotype (folded) from the CSS; no «G», no external resource, no script but the pinned one on the interactive pages")
+    sub_form = "".join(globals()["draft_form"](Ctx(root, 4999, True), "ws", "ejecutivo", "es", {"cliente": "Cliente textarea"}, "x"))
+    ok("REQ-RPT-017", sub_form.count("Contenido editorial") == 1, "the «Contenido editorial» panel shows even when an input value contains the word textarea (spec 028: was «Contenido editable»)")
     ok("REQ-RPT-017", short_date("2026-11-17T10:00:00Z") == "17 nov. 2026"
        and all(short_date(v) == dash(v) for v in ("2026-02-31", "0000-01-00", "2026-11-17<script>x</script>", "２０２６-１１-１７", None, {}, 7)),
        "short_date shows only a real ISO date (optionally with time); anything else falls back to the escaped dash() text")
@@ -5209,8 +6988,8 @@ def selftest_reports(ok, tmp: Path) -> None:
     ok("REQ-RPT-054", sorted(f for f, _ in fonts) == ["Michroma", "Space Grotesk"] and michroma[:4] == b"wOF2"
        and hashlib.sha256(michroma).hexdigest() == "d71f1f9eed8b8636bcc7fa436027cd58014dc83f1501281f6edb5502c85f00c2"
        and "SIL OPEN FONT LICENSE" in (HERE / "OFL-Michroma.txt").read_text().upper()
-       and len(CSS.encode()) <= 100000 and '"Michroma"' in CSS.split(".overline{", 1)[1].split("}", 1)[0],
-       f"Michroma ships as the fixed subset next to its licence, only on fixed uppercase text, and the CSS ({len(CSS.encode())} bytes) stays under 100000")
+       and len(CSS.encode()) <= CSS_MAX_BYTES and '"Michroma"' in CSS.split(".overline{", 1)[1].split("}", 1)[0],
+       f"Michroma ships as the fixed subset next to its licence, only on fixed uppercase text, and the CSS ({len(CSS.encode())} bytes) stays under {CSS_MAX_BYTES}")
     ok("REQ-RPT-054", "script-src" not in CSP and "connect-src" not in CSP and "img-src 'self' data:" in CSP and "https:" not in CSP,
        "the CSP of the pages gains no script or connect source")
 
@@ -5218,9 +6997,9 @@ def selftest_reports(ok, tmp: Path) -> None:
     sweep = [post("/w/wsname19b/reporte/borrador", {**form_now["fields"], "accion": "previsualizar"}), post("/w/wsname19b/reporte/borrador", {**form_now["fields"], "ficha": "x"}),
              request("/w/wsname19b/reporte.md", "ledger=bad"), barra("plegada"), page_of("ejecutivo", "es"), page_of("tecnico", "es", vista="md")]
     # only the report-page responses (the preview and the two report views) carry the pinned script and its script-src (REQ-RPT-071)
-    ok("REQ-RPT-054", all(not markup_problems(r[2].decode("utf-8", "replace"), report=i in (0, 4, 5)) and "localStorage" not in r[2].decode("utf-8", "replace")
+    ok("REQ-RPT-054", all(not markup_problems(r[2].decode("utf-8", "replace"), script=i in (0, 4, 5)) and "localStorage" not in r[2].decode("utf-8", "replace")
                           and (r[2].decode("utf-8", "replace").count("<script") == (1 if i in (0, 4, 5) else 0))
-                          and (r[1].get("content-security-policy", "") == CSP_REPORT if i in (0, 4, 5) else "script-src" not in r[1].get("content-security-policy", ""))
+                          and (r[1].get("content-security-policy", "") == CSP_JS if i in (0, 4, 5) else "script-src" not in r[1].get("content-security-policy", ""))
                           for i, r in enumerate(sweep)),
        "preview, refused, stale, bar and report responses carry no event attribute or localStorage; only the three report-page responses carry the one pinned <script and its script-src, and no CSP has a connect source")
     after_other = state_of(other_dir)
@@ -5250,17 +7029,16 @@ def selftest_reports(ok, tmp: Path) -> None:
 
     # ---- UI-r3: compact report page, document cover, state form labels
     ui_page = page_of("ejecutivo", "es")[2].decode()
-    head_row = re.search(r'<div class="page-actions">(.*?)</div></header>', ui_page, re.S)[1]
-    ok("REQ-RPT-021", head_row.count("<a ") + head_row.count("<button") == 6 and 'class="button" href="/w/wsname19b/reporte.imprimir?' in head_row
+    head_row = re.search(r'<div class="top-end">(.*?)<details class="settings"><summary aria-label="Ajustes"', ui_page, re.S)[1]  # spec 029 T1: the actions live in the one bar
+    ok("REQ-RPT-021", head_row.count("<button") == 3 and 'class="button" href="/w/wsname19b/reporte.imprimir?' in head_row
        and 'target="_blank" rel="noopener noreferrer"><svg' in head_row and ".pdf" not in ui_page and "PDF: " not in ui_page
-       and head_row.count('form="borrador"') == 2 and 'value="guardar"' in head_row and 'value="previsualizar"' in head_row
-       and ">Hallazgos</a>" in head_row and ">Markdown</a>" in head_row and ">HTML</a>" in head_row and "Exportar PDF" in head_row
+       and head_row.count('form="borrador"') == 3 and 'value="guardar"' in head_row and 'value="previsualizar"' in head_row
+       and ">Hallazgos</a>" not in head_row and ">Descargar Markdown (.md)</a>" in head_row and ">Descargar HTML (.html)</a>" in head_row and "Exportar PDF" in head_row and 'aria-label="Más acciones"' in head_row
        and 'class="downloads"' not in ui_page and 'class="edit-bar"' not in ui_page and 'id="borrador"' in ui_page and "style=" not in ui_page
-       and re.search(r'<div class="segmented seg-full"><a href="[^"]*">Técnico</a> <a href="[^"]*" aria-current="true">Ejecutivo</a></div>', ui_page)
-       and '<details class="wide" open><summary>Contenido editable</summary>' in ui_page
-       and '<details class="prov"><summary>Procedencia y estado del ledger</summary>' in ui_page
-       and "Estados del ledger" in ui_page.split('class="paper"')[1],
-       "UI-r3: one header row (Hallazgos, Vista previa, Guardar borrador, Markdown, HTML, one primary Exportar PDF); the buttons outside the form submit it; one segmented Técnico/Ejecutivo; Contenido editable is an open details; provenance and ledger states sit in one details")
+       and re.search(r'<div class="segmented"><a href="[^"]*">Técnico</a> <a href="[^"]*" aria-current="true">Ejecutivo</a></div>', ui_page)
+       and '<details class="bloque" id="contenido"' in ui_page
+       and 'id="procedencia"' in ui_page.split('class="paper"')[0] and "Estados del ledger" in ui_page.split('class="paper"')[0],
+       "UI-r3: the header has Vista previa, Guardar borrador, one primary Exportar PDF and a «⋮» menu with Hallazgos, Markdown and HTML; the buttons outside the form submit it; one segmented Técnico/Ejecutivo; Contenido editorial is a panel; provenance and ledger states sit in the Integridad panel")
     kb_ws = make_workspace(root, "kbws", [{**rows[0], "id": "F-KB", "kb": ["KB-CANARY-slug"]}])
     kb_digest = read_ledger(root, "kbws").digest
     kb_out = [request(f"/w/kbws/reporte.{ext}", urlencode({"tipo": t, "idioma": l, "ledger": kb_digest})) for ext in ("md", "html", "imprimir") for t in ("tecnico", "ejecutivo") for l in ("en", "es")]
@@ -5272,7 +7050,7 @@ def selftest_reports(ok, tmp: Path) -> None:
              request("/w/kbws/reporte.html", urlencode({"tipo": "ejecutivo", "idioma": "es", "ledger": kb_digest}))[2].decode(),
              request("/w/kbws/reporte.imprimir", urlencode({"tipo": "tecnico", "idioma": "en", "ledger": kb_digest}))[2].decode()]
     ok("REQ-RPT-052", "INFORME TÉCNICO / kbws" in cover[0] and "`CONFIDENCIAL · BORRADOR`" in cover[0] and "- **Preparado para:** `Cliente no definido`" in cover[0]
-       and "> Documento sujeto a revisión. Los hallazgos no confirmados no se incluyen." in cover[0] and "## 01 Hallazgos" in cover[0]
+       and not any(n in c for c in cover for n in ("Documento sujeto a revisión", "Document subject to review", "doc-note")) and "## 01 Hallazgos" in cover[0]
        and "INFORME EJECUTIVO / kbws" in cover[1] and "<dt>Período de evaluación</dt><dd>Pendiente de definir</dd>" in cover[1]
        and '<ul class="tiles"><li class="t-critical"><b>0</b><span>Críticas</span></li><li class="t-high"><b>1</b><span>Altas</span></li>' in cover[1]
        and "<h2><span class=\"num\">01</span>Hallazgos por severidad</h2>" in cover[1] and "<td>Alta</td>" in cover[1]
@@ -5283,10 +7061,11 @@ def selftest_reports(ok, tmp: Path) -> None:
     ok("REQ-RPT-039", radios == [("hypothesis", "Hipótesis"), ("triaged", "Triado"), ("confirmed", "Confirmado"), ("needs_validation", "Por validar"), ("refuted", "Refutado"), ("remediated", "Remediado")]
        and '<div class="state-actions"><button type="submit">Guardar estado</button><a class="button button-secondary"' in state_page and ">Cancelar</a>" in state_page,
        "UI-r3: the status radios read in Spanish while submitting the ledger values; Guardar estado sits in a flex row next to Cancelar, not as a full-width button")
-    ok("REQ-RPT-021", ui_page.index('<details class="prov">') > ui_page.index('class="paper"')
-       and re.search(r'<p class="paper-head"><span>Vista previa · A4</span><span>\d+ hallazgos incluidos</span></p>', ui_page) is not None
-       and ".report-left{position:sticky" in CSS and ".draft-form ::placeholder{color:var(--faint)}" in CSS,
-       "UI-r3 review: provenance sits under the sheet so both columns start aligned, the sheet header has two spans, the left panel is sticky and placeholders read faint")
+    ok("REQ-RPT-021", ui_page.index('id="procedencia"') < ui_page.index('class="paper"') and 'id="procedencia"' not in ui_page.split('class="report-col report-right"', 1)[0]
+       and '<div class="paper" role="region" aria-label="Vista previa · A4">' in ui_page and "paper-head" not in ui_page and ui_page.count("hallazgos incluidos de") == 1
+       and ".report-left{position:relative;width:40cqw;min-width:320px;max-width:calc(100cqw - 406px);resize:horizontal" in CSS and ".draft-form ::placeholder{color:var(--faint)}" in CSS,
+       "UI-r3 review: provenance sits before the sheet, out of the editor (spec 029 T2), so the sheet starts clean, the sheet's region names the paper (spec 029 T3: no paper-head, an aria-label; the count is in the bar of the preview, said once), "
+       "the editor column is resizable with only technical minimums (spec 029 D3) and placeholders read faint")
     steps = finding_html({"id": "F-9", "title": "t", "status": "confirmed", "severity": "high", "repro": ["uno <b>", "dos"]}, "es")
     ok("REQ-RPT-051", steps.count("Repro") == 1 and "<ol><li>uno &lt;b&gt;</li><li>dos</li></ol>" in steps,
        "UI-r3 review: the repro steps are one escaped ordered list under a single label")
@@ -5297,6 +7076,7 @@ def selftest_reports(ok, tmp: Path) -> None:
 
 
 def selftest_edit_comments(ok, tmp: Path) -> None:
+    urlencode = urlencode_seq  # the forms of the pages carry repeated names (the section `orden`): a list is many pairs
     """The cases of spec 019a: operator comments, the edit mode and the CVSS calculator (REQ-RPT-035…042)."""
     from findings import comments_path, read_comments
     findings_module = sys.modules["findings"]
@@ -5405,7 +7185,7 @@ def selftest_edit_comments(ok, tmp: Path) -> None:
        "the saved notice shows only for the current fingerprint and reloading its URL writes nothing")
     ok("REQ-RPT-039", re.search(r'<p class="notice flash" role="status">Edición guardada · \d{1,2} [a-z]{3,4}\.? \d{4} \d\d:\d\d(?: UTC)?</p>', notice_page[2]) is not None
        and "@keyframes flash" in CSS and "@media(prefers-reduced-motion:reduce){.flash{animation-timing-function:steps(1,end)}}" in CSS
-       and "style=" not in notice_page[2] and "<script" not in notice_page[2],
+       and "style=" not in notice_page[2] and "<script" not in strip_page_js(notice_page[2]),
        "UI-r3: the saved notice carries the CSS-only flash class (fade then collapse after ~4 s, no animation under reduced motion), a short date with the time, no style attribute or script")
     quiet_before = state_of(ws_dir)
     unchanged, omitted = save({}), save({"remediacion": ""})
@@ -5556,14 +7336,14 @@ def selftest_edit_comments(ok, tmp: Path) -> None:
             reset()
             answer = save({form_key: value})
             pages = [request("/w/ws/f/1")[2], request("/w/ws/f/1", "editar=1")[2]]
-            if not (answer[0] == 303 and row_of()[key] == value and all(not markup_problems(page) and not any(c in page for c in "\u202e\u200b\u2066\ufeff") for page in pages)
+            if not (answer[0] == 303 and row_of()[key] == value and all(not markup_problems(page, script=True) and not any(c in page for c in "\u202e\u200b\u2066\ufeff") for page in pages)
                     and ("invisibles" in value or "\x1b" in value or html.escape(value) in pages[0])):
                 problems.append((form_key, value[:20], answer[0]))
         for form_key in ("cwe", "cve", "vector"):
             reset()
             before_hostile = state_of(ws_dir)
             answer = save({form_key: value})
-            if not (answer[0] == 422 and state_of(ws_dir) == before_hostile and not markup_problems(answer[2]) and not any(c in answer[2] for c in "\u202e\u200b\u2066\ufeff")):
+            if not (answer[0] == 422 and state_of(ws_dir) == before_hostile and not markup_problems(answer[2], script=True) and not any(c in answer[2] for c in "\u202e\u200b\u2066\ufeff")):
                 problems.append((form_key, value[:20], answer[0]))
     ok("REQ-RPT-039", not problems, f"hostile and invisible text is stored as typed in every text field, refused in cwe, cve and vector, and no page, 422 included, carries markup or a bidi character ({problems})")
     reset()
@@ -5583,7 +7363,7 @@ def selftest_edit_comments(ok, tmp: Path) -> None:
     ok("REQ-RPT-035", 'href="#comentarios"' in page and section.index(first_id) < section.index(second_id) and "primero editado" in section and "con salto" in section
        and section.count("editado ·") == 1 and re.search(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", section) and ">cli<" in section and ">web<" in section
        and set(forms) == {("borrar", first_id), ("borrar", second_id), ("agregar", "")} and f'href="?comentario={first_id}#comentarios"' in section
-       and "Agregar comentario" in section and "hasta la retención" in section and ".gekko-web/comentarios.jsonl" in section and not markup_problems(page),
+       and "Agregar comentario" in section and "hasta la retención" in section and ".gekko-web/comentarios.jsonl" in section and not markup_problems(page, script=True),
        "the detail lists the comments oldest first with time, «editado · hora», channel, Editar and Borrar, a form to add, and the tombstone note")
     edit_view = request("/w/ws/f/1", f"comentario={first_id}")[2]
     edit_forms = comment_forms(edit_view)
@@ -5618,7 +7398,7 @@ def selftest_edit_comments(ok, tmp: Path) -> None:
         cid = events[0]["comment"]
         stored.append(answer[0] == 303 and [e["text"] for e in events] == [text.replace("\r\n", "\n")])
         pages = [request("/w/ws/f/1")[2], request("/w/ws/f/1", f"comentario={cid}")[2], request("/w/ws/f/2")[2]]
-        shown.append(all(not markup_problems(p) and "\u202e" not in p and "\u200b" not in p and "\u2066" not in p and "\ufeff" not in p for p in pages)
+        shown.append(all(not markup_problems(p, script=True) and "\u202e" not in p and "\u200b" not in p and "\u2066" not in p and "\ufeff" not in p for p in pages)
                      and (html.escape(text.replace("\r\n", "\n")) in pages[0] or "invisibles" in text or "\x1b" in text))
     ok("REQ-RPT-035", all(stored) and all(shown), "hostile and invisible comment text is stored as typed and every page shows it escaped, with no script, image, event attribute or bidi character")
     reset()
@@ -5797,6 +7577,7 @@ def selftest_edit_comments(ok, tmp: Path) -> None:
 
 
 def selftest_remediated_web(ok, tmp: Path) -> None:
+    urlencode = urlencode_seq  # the forms of the pages carry repeated names (the section `orden`): a list is many pairs
     """Spec 024: the `remediated` status over HTTP-shaped calls (AC9, AC10/AC11 web part)."""
     root = tmp / "rem"
     base = {"title": "t", "severity": "high", "target": "x", "evidence": {"command": "c"}}
@@ -5867,69 +7648,306 @@ def selftest_remediated_web(ok, tmp: Path) -> None:
         {"id": "F-2", **base, "title": "sin nota", "status": "remediated", "corroboration": "sig"},
         {"id": "F-3", **base, "title": "dentro", "status": "confirmed", "corroboration": "sig"}])
     out_page = request("/w/O/reporte")[2]
-    block = re.search(r'<details class="prov"><summary>Fuera del reporte \((\d+)\)</summary>(.*?)</details>', out_page, re.S)
-    ok("REQ-RPT-021", block is not None and block.group(1) == "2" and "sin corroboración" in block.group(2) and "sin nota de nueva prueba" in block.group(2)
-       and 'href="/w/O/f/1"' in block.group(2) and 'href="/w/O/f/2"' in block.group(2) and "F-&lt;b&gt;1" in block.group(2) and "<b>1" not in block.group(2)
-       and "confirmados (o remediados)" in block.group(2) and "<summary>Fuera del reporte" in out_page and "<details class=\"prov\" open" not in out_page
+    block = re.search(r'<div class="fuera" id="fuera">(.*?)</div>', out_page, re.S)
+    out_tab = re.search(r'<a href="#fuera">(?:<svg[^>]*><use[^>]*/></svg>)?Fuera del reporte \((\d+)\)</a>', out_page)
+    ok("REQ-RPT-021", block is not None and out_tab is not None and out_tab.group(1) == "2" and "sin corroboración" in block.group(1) and "sin nota de nueva prueba" in block.group(1)
+       and 'href="/w/O/f/1"' in block.group(1) and 'href="/w/O/f/2"' in block.group(1) and "F-&lt;b&gt;1" in block.group(1) and "<b>1" not in block.group(1)
+       and "confirmados (o remediados)" in block.group(1) and 'class="prov"' not in out_page
        and "<ul><li>" not in out_page.replace(block.group(0), ""),
-       "excluded rows go in a closed details.prov with title, count, a line saying why, id, link and reason; no loose <ul>")
+       "excluded rows go in the «Fuera del reporte (n)» tab and its panel with a line saying why, id, link and reason; no loose <ul>")
     make_workspace(root, "P", [{"id": "F-1", **base, "status": "confirmed", "corroboration": "sig"}])
     ok("REQ-RPT-021", "Fuera del reporte" not in request("/w/P/reporte")[2], "with nothing excluded the details does not appear")
 
 
-PINNED_UNSAVED_SHA256 = "c31444541cf6a6db69acd108173ec0ec556d49cd0d38122805f269ad45187bde"  # spec 024 AC4: changing the script means changing this and REQ-RPT-071
-
-
-def selftest_unsaved_script(ok, tmp: Path) -> None:
-    """Spec 024 AC4/AC5: the one pinned script, only on /w/<ws>/reporte (REQ-RPT-071)."""
-    root = tmp / "uns"
+def selftest_no_js_fixes(ok, tmp: Path) -> None:
+    urlencode = urlencode_seq  # the forms of the pages carry repeated names (the section `orden`): a list is many pairs
+    """Spec 025 N1-N4: four fixes that need no script (REQ-RPT-006, REQ-RPT-021, REQ-RPT-041)."""
+    root = tmp / "njs"
     base = {"title": "t", "severity": "high", "target": "x", "evidence": {"command": "c"}, "status": "confirmed", "corroboration": "sig"}
-    make_workspace(root, "U", [{"id": "F-1", **base}, {"id": "F-2", **base, "status": "triaged"}])
-    ctx = Ctx(root, 4989, True)
+    make_workspace(root, "N", [{"id": "F-1", **base}])
+    ctx = Ctx(root, 4990, True)
 
-    def request(path, query="", method="GET", body=b"", site="same-origin"):
-        status, headers, answer = respond(method, path, query, {"Host": f"127.0.0.1:{ctx.port}", "Sec-Fetch-Site": site}, ctx, body)
+    def request(path, query="", method="GET", body=b""):
+        status, headers, answer = respond(method, path, query, {"Host": f"127.0.0.1:{ctx.port}", "Sec-Fetch-Site": "same-origin"}, ctx, body)
+        return status, answer.decode("utf-8", "replace")
+
+    ok("REQ-RPT-006", ".detail-panels p{white-space:pre-wrap}" in CSS and len(CSS.encode()) <= CSS_MAX_BYTES,
+       f"N1: a multi-line text of the detail keeps its line breaks and the page CSS stays within {CSS_MAX_BYTES} bytes ({len(CSS.encode())})")
+    edit = request("/w/N/f/1", "editar=1")[1]
+    buttons = {re.search(r'value="(\w+)"', b).group(1): b for b in re.findall(r"<button\b[^>]*name=\"accion\"[^>]*>", edit)}
+    ok("REQ-RPT-041", 'formaction="/w/N/f/1/editar#registro"' in buttons["calcular"] and "formaction" not in buttons["guardar"],
+       "N2: Calcular goes back to #registro; Guardar keeps its plain 303")
+    page = request("/w/N/reporte")[1]
+    form = form_with(page, "/reporte/borrador")
+    preview_button = re.search(r'<button[^>]*value="previsualizar"[^>]*>', page).group(0)
+    save_button = re.search(r'<button[^>]*value="guardar"[^>]*>', page).group(0)
+    ok("REQ-RPT-021", form["fields"]["vista"] == "documento" and 'formaction="/w/N/reporte/borrador#vista-previa"' in preview_button
+       and "formaction" not in save_button and re.search(r'<section class="report-col report-right" id="vista-previa"', page),
+       "N4: Vista previa goes back to the preview (#vista-previa); Guardar keeps its plain 303; the draft form carries the current view")
+    send = lambda vista: request("/w/N/reporte/borrador", method="POST", body=urlencode({**form["fields"], "vista": vista, "accion": "previsualizar"}).encode())
+    markdown, document, forged = send("md"), send("documento"), send("<b>")
+    ok("REQ-RPT-021", markdown[0] == document[0] == forged[0] == 200 and '<div class="preview"><pre>' in markdown[1]
+       and form_with(markdown[1], "/reporte/borrador")["fields"]["vista"] == "md"
+       and all('<div class="paper" role="region"' in r[1] and form_with(r[1], "/reporte/borrador")["fields"]["vista"] == "documento" for r in (document, forged)),
+       "N3: Vista previa with vista=md answers the Markdown view and keeps it; documento and any other value answer Documento")
+
+
+PINNED_PAGE_SHA256 = "05df9b9ab250d85693fdd3dab08ae3bed76cd8942670878e66d2b7248e574bd4"  # spec 024 AC4: changing the script means changing this and REQ-RPT-071
+
+
+def page_script_responses(tmp: Path) -> tuple[dict, dict]:
+    urlencode = urlencode_seq  # a list is many pairs (the section `orden`)
+    """The responses of spec 025 AC1 (the four pages, GET and seeded rejections) and AC2 (everything else), each by label."""
+    root = tmp / "pgs"
+    base = {"title": "t", "severity": "high", "target": "x", "evidence": {"command": "c"}, "status": "confirmed", "corroboration": "sig"}
+    ws_dir = make_workspace(root, "U", [{"id": "F-1", **base}, {"id": "F-2", **base, "status": "triaged", "corroboration": ""},
+                                        {"id": "F-3", **base, "retest": "VIEJO", "blocker": "bloq"}, {"id": "F-4", **base, "status": "remediated", "retest": "nota"}])
+    (root / ".gekko-state").mkdir()
+    (root / ".gekko-state" / "env").write_text('export GEKKO_LLM_URL="http://127.0.0.1:9/v1"\nexport GEKKO_PROVIDER_KEY="synthetic-key"\nexport GEKKO_PROVIDER="provider"\n')
+    ctx = Ctx(root, 4991, True)
+
+    def request(path, query="", method="GET", body=b"", extra=None):
+        status, headers, answer = respond(method, path, query, {"Host": f"127.0.0.1:{ctx.port}", "Sec-Fetch-Site": "same-origin", **(extra or {})}, ctx, body)
         return status, {k.lower(): v for k, v in headers}, answer.decode("utf-8", "replace")
 
-    pinned = hashlib.sha256(UNSAVED_JS.encode()).hexdigest()
-    b64 = base64.b64encode(bytes.fromhex(PINNED_UNSAVED_SHA256)).decode()
+    def post_gallery_parts(parts):
+        body = b"".join(f'--XB\r\nContent-Disposition: form-data; name="{n}"{f"; filename={chr(34)}{v[0]}{chr(34)}" if isinstance(v, tuple) else ""}\r\n\r\n'.encode()
+                        + (v[1] if isinstance(v, tuple) else v.encode()) + b"\r\n" for n, v in parts)
+        return request("/w/U/galeria", method="POST", body=body + b"--XB--\r\n", extra={"Content-Type": "multipart/form-data; boundary=XB"})
+
+    pages, quiet = {}, {}
+    first = form_with(request("/w/U/f/1")[2], "/comentario")["fields"]
+    request("/w/U/f/1/comentario", method="POST", body=urlencode({**first, "texto": "uno"}).encode())
+    comment_id = re.search(r"comentario=(C-[0-9a-f]{16})", request("/w/U/f/1")[2]).group(1)
+    pages["lista"] = request("/w/U/")
+    pages["detalle"] = request("/w/U/f/1")
+    pages["editar"] = request("/w/U/f/1", "editar=1")
+    pages["salida"] = request("/w/U/f/1", "salida=1")
+    pages["comentario"] = request("/w/U/f/1", f"comentario={comment_id}")
+    pages["detalle 2"], pages["detalle 3"], pages["detalle 4"] = request("/w/U/f/2"), request("/w/U/f/3"), request("/w/U/f/4")
+    pages["galeria"] = request("/w/U/galeria")
+    pages["reporte"] = request("/w/U/reporte")
+    state_old = form_with(pages["detalle"][2], "/estado")["fields"]
+    edit_old = form_with(pages["editar"][2], "/editar")["fields"]
+    comment_old = next(f for f in forms_of(pages["detalle"][2]).forms if f["action"].endswith("/comentario") and f["fields"].get("accion") == "agregar")["fields"]
+    chat_form = form_with(pages["detalle"][2], "/chat")["fields"]
+    draft = form_with(pages["reporte"][2], "/reporte/borrador")["fields"]
+    gallery_ticket = form_with(pages["galeria"][2], "/galeria")["fields"]["ficha"]
+    two = form_with(request("/w/U/f/2")[2], "/estado")["fields"]
+    pages["estado 422"] = request("/w/U/f/2/estado", method="POST", body=urlencode({**two, "estado": "confirmed", "corroboracion": ""}).encode())
+    pages["edicion 422"] = request("/w/U/f/1/editar", method="POST", body=urlencode({**edit_old, "cwe": "nope", "accion": "guardar"}).encode())
+    pages["edicion calcular"] = request("/w/U/f/1/editar", method="POST", body=urlencode({**edit_old, "accion": "calcular"}).encode())
+    pages["comentario 422"] = request("/w/U/f/1/comentario", method="POST", body=urlencode({**comment_old, "texto": "  "}).encode())
+    pages["galeria 422"] = post_gallery_parts([("ficha", gallery_ticket)])
+    pages["borrador previa"] = request("/w/U/reporte/borrador", method="POST", body=urlencode({**draft, "resumen": "cambiado", "accion": "previsualizar"}).encode())
+    pages["borrador 422"] = request("/w/U/reporte/borrador", method="POST", body=urlencode({**draft, "resumen": "x" * 5000, "accion": "guardar"}).encode())
+    saved = request("/w/U/reporte/borrador", method="POST", body=urlencode({**draft, "resumen": "guardado", "accion": "guardar"}).encode())
+    pages["borrador 409"] = request("/w/U/reporte/borrador", method="POST", body=urlencode({**draft, "resumen": "otra pestaña", "accion": "guardar"}).encode())
+    pages["reporte guardado"] = request("/w/U/reporte")
+    upload = post_gallery_parts([("ficha", gallery_ticket), ("archivo", ("a.jpg", selftest_jpeg(63, 63)))])
+    image = re.search(r'src="(/w/U/galeria/[0-9a-f]{64}\.jpg)"', request("/w/U/galeria")[2])
+    quiet["imagen"] = request(image.group(1)) if image else (0, {}, "")
+    changed = request("/w/U/f/1/estado", method="POST", body=urlencode({**state_old, "estado": "triaged"}).encode())
+    pages["estado 409"] = request("/w/U/f/1/estado", method="POST", body=urlencode({**state_old, "estado": "triaged"}).encode())
+    pages["edicion 409"] = request("/w/U/f/1/editar", method="POST", body=urlencode({**edit_old, "cwe": "CWE-79", "accion": "guardar"}).encode())
+    fresh = form_with(request("/w/U/f/1")[2], "/chat")["fields"]
+    with ctx.chat_busy:
+        pages["chat 409"] = request("/w/U/f/1/chat", method="POST", body=urlencode({**fresh, "pregunta": "hola"}).encode())
+    (ws_dir / "evidencia" / "galeria.jsonl").write_text("not json\n")
+    pages["galeria 409"] = post_gallery_parts([("ficha", gallery_ticket), ("archivo", ("b.jpg", selftest_jpeg(31, 31)))])
+    pages["comentario 409"] = request("/w/U/f/1/comentario", method="POST", body=urlencode({**comment_old, "texto": "hola", "elegir": "a" * 64}).encode())
+    pages["chat 502"] = request("/w/U/f/1/chat", method="POST", body=urlencode({**fresh, "pregunta": "hola"}).encode())  # the Provider at :9 refuses
+    delete = next(f for f in forms_of(pages["detalle"][2]).forms if f["fields"].get("accion") == "borrar")["fields"]
+    edit_comment = next(f for f in forms_of(pages["comentario"][2]).forms if f["fields"].get("accion") == "editar")["fields"]
+    edited = request("/w/U/f/1/comentario", method="POST", body=urlencode({**edit_comment, "texto": "dos"}).encode())
+    pages["comentario borrar 409"] = request("/w/U/f/1/comentario", method="POST", body=urlencode(delete).encode())
+    quiet["indice"] = request("/")
+    quiet["404"] = request("/w/U/f/99")
+    quiet["404 ruta"] = request("/nope")
+    quiet["404 workspace"] = request("/w/zz/")
+    quiet["413"] = request("/w/U/f/1/estado", method="POST", body=b"x" * (MAX_BODY + 1))
+    quiet["actualizacion"] = request("/actualizar", method="POST", body=b"")
+    quiet["cuerpo roto"] = request("/w/U/f/1/estado", method="POST", body=b"\xff")
+    downloads = re.findall(r'href="(/w/U/reporte\.(?:md|html|imprimir)\?[^"]+)"', pages["reporte"][2])
+    for href in downloads:
+        quiet[href.split("?")[0].rsplit(".", 1)[1]] = request(html.unescape(href).split("?")[0], html.unescape(href).split("?", 1)[1])
+    real_detail = detail_page
+    globals()["detail_page"] = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("cannot render"))
+    try:
+        quiet["fila anomala"] = request("/w/U/f/2")
+    finally:
+        globals()["detail_page"] = real_detail
+    assert changed[0] == 303 and upload[0] == 303 and saved[0] == 303 and edited[0] == 303 and len(downloads) == 3, (changed[0], upload[0], saved[0], edited[0], downloads)
+    assert pages["chat 502"][0] == 502 and quiet["404 ruta"][0] == quiet["404 workspace"][0] == 404, (pages["chat 502"][0], quiet["404 ruta"][0], quiet["404 workspace"][0])
+    return pages, quiet
+
+
+def check_page_hooks(ok, pages: dict, quiet: dict) -> None:
+    """Spec 025 AC4: the data-… hooks the script finds, present where they belong and absent elsewhere (REQ-RPT-071)."""
+    guarded = lambda body: sorted((f["action"].rsplit("/", 1)[1], f["fields"].get("accion", ""), f["attrs"].get("class", ""))
+                                  for f in forms_of(body).forms if "data-guard" in f["attrs"])
+    ok("REQ-RPT-071", guarded(pages["detalle"][2]) == [("chat", "", "composer"), ("comentario", "agregar", "comment-form"), ("estado", "", "")]
+       and guarded(pages["editar"][2]) == [("chat", "", "composer"), ("editar", "", "edit-form"), ("estado", "", "")] and guarded(pages["lista"][2]) == []
+       and guarded(pages["galeria"][2]) == [("galeria", "", "gal-up")] and [g for g in guarded(pages["reporte"][2]) if g != ("marca", "borrar", "id-del")] == [("borrador", "", "edit-form draft-form"), ("logo-cliente", "subir", "id-up"), ("marca", "subir", "id-up")]
+       and any(a == "editar" for _, a, _ in guarded(pages["comentario"][2])) and not any(a in ("borrar", "vaciar") for _, a, _ in guarded(pages["comentario"][2])),
+       "data-guard is on the state, edit, comment (add and edit), chat, gallery upload, draft, issuer-logo upload and client-logo upload forms, and on no other form (theme, bar, update, delete, filter)")
+    flagged = lambda label: [f["action"].rsplit("/", 1)[1] for f in forms_of(pages[label][2]).forms if "data-sin-guardar" in f["attrs"]]
+    ok("REQ-RPT-071", all(not flagged(label) for label in ("lista", "detalle", "editar", "salida", "comentario", "galeria", "reporte", "reporte guardado", "detalle 3", "detalle 4"))
+       and {label: flagged(label) for label in ("estado 422", "estado 409", "edicion 422", "edicion 409", "edicion calcular", "comentario 422", "comentario 409", "chat 409",
+                                                  "chat 502", "comentario borrar 409", "borrador previa", "borrador 409", "borrador 422", "galeria 422", "galeria 409")}
+       == {"estado 422": ["estado"], "estado 409": ["estado"], "edicion 422": ["editar"], "edicion 409": ["editar"], "edicion calcular": ["editar"],
+           "comentario 422": ["comentario"], "comentario 409": ["comentario"], "chat 409": ["chat"], "chat 502": ["chat"], "comentario borrar 409": [],
+           "borrador previa": ["borrador"], "borrador 409": ["borrador"],
+           "borrador 422": ["borrador"], "galeria 422": [], "galeria 409": []},
+       "data-sin-guardar is only on the form a refusal (state, edit, Calcular, comment, chat, draft) draws again with the operator's values, never on a plain GET")
+    required = lambda label, name: " data-requerido" in re.search(rf'<textarea[^>]*name="{name}"[^>]*>', pages[label][2]).group(0)
+    ok("REQ-RPT-071", [required("detalle", n) for n in ("corroboracion", "bloqueo", "retest")] == [False, True, True]
+       and [required("detalle 2", n) for n in ("corroboracion", "bloqueo", "retest")] == [True, True, True]
+       and [required("detalle 3", n) for n in ("corroboracion", "bloqueo", "retest")] == [False, False, True]
+       and [required("detalle 4", n) for n in ("corroboracion", "bloqueo", "retest")] == [False, True, False],
+       "data-requerido marks corroboracion without corroboration, bloqueo without a blocker and retest unless the row is remediated (an old retest does not count)")
+    inputs = [re.search(r'<input[^>]*type="file"[^>]*>', pages[label][2]).group(0) for label in ("detalle", "comentario", "galeria")]
+    ok("REQ-RPT-071", all(f'data-max-archivos="{UPLOAD_MAX_FILES}"' in tag and f'data-max-bytes="{GALLERY_IMAGE_MAX_BYTES}"' in tag for tag in inputs)
+       and all(len(re.findall(r'<input[^>]*type="file"[^>]*>', pages[label][2])) >= 1 for label in ("detalle", "comentario", "galeria"))
+       and all("data-max-archivos" in tag for label in ("detalle", "comentario", "galeria") for tag in re.findall(r'<input[^>]*type="file"[^>]*>', pages[label][2])),
+       "every file input of the state form, the comment form and «Adjuntos» carries the count and size limits from the constants")
+    composer = re.search(r'<form[^>]*class="composer"[^>]*>', pages["detalle"][2]).group(0)
+    ok("REQ-RPT-071", f'data-espera data-tope="{CHAT_TOTAL_S}"' in composer and "data-espera" not in " ".join(re.findall(r"<form[^>]*>", pages["editar"][2].replace(composer, ""))),
+       "only the chat form carries data-espera and data-tope = CHAT_TOTAL_S")
+    links = re.findall(r'<a [^>]*href="/w/U/reporte\.(?:md|html|imprimir)\?[^>]*>', pages["reporte"][2])
+    ok("REQ-RPT-071", len(links) == 3 and all(" data-descarga" in link for link in links) and strip_page_js(pages["reporte"][2]).count("data-descarga") == 3
+       and "data-descarga" not in strip_page_js(pages["borrador previa"][2]),
+       "the three download links of the report carry data-descarga and nothing else does; a page with unsaved values has no download links")
+    hooks = ("data-fila", "data-ficha", "data-ficha-viva", "data-soltar", "data-guardado", "data-vista-js", "data-zoom", "data-completa", "data-retenida",
+             "data-divisor", "data-editor-abrir", "data-estado-sucio", "data-estado-guardando")  # spec 029 T1: data-retenida; T2: data-divisor, data-editor-abrir; T4: data-estado-*
+    report_labels = ("reporte", "reporte guardado", "borrador previa", "borrador 409", "borrador 422")
+    on_report = "".join(strip_page_js(pages[label][2]) for label in report_labels if label in pages)
+    elsewhere = "".join(strip_page_js(body) for label, (_, _, body) in pages.items() if label not in report_labels and "reporte" not in label)
+    ok("REQ-RPT-071", all(f" {hook}" in on_report for hook in hooks) and not any(f" {hook}" in elsewhere for hook in hooks)
+       and all(f" {hook}" in pages["reporte guardado"][2] for hook in ("data-guardado", "data-fila", "data-ficha", "data-ficha-viva", "data-soltar", "data-vista-js", "data-zoom", "data-completa")),
+       "the editor hooks of spec 028 (data-fila, -ficha, -ficha-viva, -soltar, -guardado, -vista-js, -zoom, -completa) and of spec 029 (data-retenida, -divisor, -editor-abrir, -estado-sucio, -estado-guardando) are on the report page and on no other page")
+    everything = "".join(body for _, _, body in pages.values())
+    ok("REQ-RPT-071", not re.search(r'<[^>]*\s(?:on\w+|style)=', strip_page_js(everything).replace(PAGE_JS, "")) and not markup_problems(pages["detalle"][2], script=True),
+       "the hooks add no event attribute or style= to any page")
+    ok("REQ-RPT-059", 'class="gal-up"' in pages["galeria"][2] and " data-guard" in re.search(r'<form class="gal-up"[^>]*>', pages["galeria"][2]).group(0)
+       and f'data-max-archivos="{UPLOAD_MAX_FILES}"' in pages["galeria"][2] and f"<script>{PAGE_JS}</script></body>" in pages["galeria"][2],
+       "the «Adjuntos» upload form carries the script and its hooks while the server keeps validating")
+    ok("REQ-RPT-061", pages["galeria"][1]["content-security-policy"].replace(f"; script-src 'sha256-{PAGE_JS_HASH}'", "") == CSP and "script-src" not in quiet["imagen"][1].get("content-security-policy", ""),
+       "the gallery page CSP is the base plus only its script-src; the image response keeps its own")
+
+
+FORBIDDEN_IN_PAGE_JS = (r"fetch|XMLHttpRequest|WebSocket|EventSource|sendBeacon|Worker|serviceWorker|localStorage|indexedDB|cookie|eval|Function|import|innerHTML|outerHTML|"
+                        r"insertAdjacentHTML|document\.write|postMessage|open\(|location\.href\s*=|location\.assign|location\.replace|\.action\s*=|formAction|http|</|<!--|(?<!session)Storage")
+PAGE_JS_APIS = {".add(", ".addEventListener(", ".after(", ".append(", ".before(", ".clear(", ".closest(", ".delete(", ".every(", ".filter(", ".floor(", ".focus(", ".get(", ".getAttribute(", ".getBoundingClientRect(", ".getItem(",
+                ".has(", ".hasAttribute(", ".includes(", ".indexOf(", ".isArray(", ".isInteger(", ".map(", ".match(", ".matches(", ".min(", ".now(", ".padStart(", ".parse(", ".pop(", ".prepend(", ".preventDefault(",
+                ".push(", ".querySelector(", ".querySelectorAll(", ".readAsDataURL(", ".remove(", ".removeAttribute(", ".round(", ".set(", ".setAttribute(", ".setItem(", ".some(", ".split(",
+                ".startsWith(", ".stop(", ".stringify(", ".test(", ".setData(", ".requestSubmit(", ".requestFullscreen(",
+                "document.addEventListener", "document.createElement", "document.getElementById", "document.querySelector", "document.querySelectorAll",
+                "document.exitFullscreen", "document.fullscreenElement"}
+PAGE_JS_EVENTS = {"beforeunload", "change", "click", "dragend", "dragover", "dragstart", "drop", "input", "keydown", "load", "paste", "pointerdown", "pointermove", "pointerup", "submit"}  # spec 029 D3: + pointer*
+PAGE_JS_ASSIGNED = {"alt", "className", "disabled", "files", "href", "open", "required", "returnValue", "scrollTop", "src", "textContent", "type", "width"}  # spec 029 D3: + width (one write)  # spec 025 AC3: widening any of these means changing the script on purpose
+
+
+def selftest_page_script(ok, tmp: Path) -> None:
+    """Spec 024 AC4/AC5 and spec 025 AC1-AC3: the one pinned script, on the four interactive pages only (REQ-RPT-071)."""
+    pages, quiet = page_script_responses(tmp)
     csp_plain = (f"default-src 'none'; style-src 'sha256-{CSS_HASH}'; font-src data:; img-src 'self' data:; form-action 'self'; "
                  "base-uri 'none'; frame-ancestors 'none'")
-    csp_report = csp_plain + f"; script-src 'sha256-{b64}'"
+    csp_script = csp_plain + f"; script-src 'sha256-{base64.b64encode(bytes.fromhex(PINNED_PAGE_SHA256)).decode()}'"
+    ok("REQ-RPT-071", hashlib.sha256(PAGE_JS.encode()).hexdigest() == PINNED_PAGE_SHA256 and CSP_JS == csp_script and "UNSAVED_JS" not in globals() and "CSP_REPORT" not in globals(),
+       "PAGE_JS has the pinned sha256, CSP_JS is the base CSP plus exactly script-src 'sha256-<hash>' and the old names are gone")
+    get_labels = {"lista", "detalle", "editar", "salida", "comentario", "galeria", "reporte"}
+    wrong = [label for label, (code, headers, body) in pages.items()
+             if body.count("<script") != 1 or body.count(f"<script>{PAGE_JS}</script></body></html>") != 1 or headers["content-security-policy"] != csp_script
+             or markup_problems(body, script=True)]
+    ok("REQ-RPT-071", not wrong and get_labels <= set(pages) and {c for l, (c, _, _) in pages.items() if l.endswith("409")} == {409}
+       and {c for l, (c, _, _) in pages.items() if l.endswith("422")} == {422},
+       f"{len(pages)} responses of the list, detail (GET, ?editar=1, ?salida=1, ?comentario=, 409/422 of state, edit, comment and chat), «Adjuntos» (GET, 409/422) "
+       f"and report (GET, Vista previa, 409, 422) carry exactly one pinned script right before </body> and the exact CSP; wrong: {wrong}")
     unsaved_attr = lambda p: bool(re.search(r'<form id="borrador"[^>]*\sdata-sin-guardar[\s>]', p))
-    status, headers, page = request("/w/U/reporte")
-    ok("REQ-RPT-071", pinned == PINNED_UNSAVED_SHA256 and page.count("<script") == 1 and page.count(f"<script>{UNSAVED_JS}</script></body>") == 1
-       and headers["content-security-policy"] == csp_report and not unsaved_attr(page) and 'id="borrador"' in page
-       and not re.search(r"<form[^>]*\son\w+=", page),
-       "the report page carries exactly the pinned script right before </body>, the exact CSP with its sha256 and no data-sin-guardar on a plain GET")
-    ok("REQ-RPT-071", not re.search(r"fetch|XMLHttpRequest|WebSocket|sendBeacon|Storage|indexedDB|cookie|eval|import", UNSAVED_JS)
-       and set(re.findall(r"document\.\w+|addEventListener\(\"\w+\"", UNSAVED_JS)) == {"document.getElementById", 'addEventListener("input"', 'addEventListener("submit"', 'addEventListener("beforeunload"'},
-       "UNSAVED_JS only touches the form and beforeunload: no network, storage, cookie, eval or import")
-    form = form_with(page, "/reporte/borrador")
-    prev = request("/w/U/reporte/borrador", method="POST", body=urlencode({**form["fields"], "resumen": "cambiado", "accion": "previsualizar"}).encode())
-    save = request("/w/U/reporte/borrador", method="POST", body=urlencode({**form["fields"], "resumen": "guardado", "accion": "guardar"}).encode())
-    stale = request("/w/U/reporte/borrador", method="POST", body=urlencode({**form["fields"], "resumen": "otra pestaña", "accion": "guardar"}).encode())
-    form_now = form_with(request("/w/U/reporte")[2], "/reporte/borrador")
-    too_long = request("/w/U/reporte/borrador", method="POST", body=urlencode({**form_now["fields"], "resumen": "x" * 5000, "accion": "guardar"}).encode())
-    ok("REQ-RPT-071", save[0] == 303 and not unsaved_attr(request("/w/U/reporte")[2]), "after saving, the page shows no unsaved values")
-    for label, answer, code in (("Vista previa", prev, 200), ("409", stale, 409), ("422", too_long, 422)):
-        ok("REQ-RPT-071", answer[0] == code and answer[2].count(f"<script>{UNSAVED_JS}</script></body>") == 1 and answer[2].count("<script") == 1
-           and answer[1]["content-security-policy"] == csp_report and unsaved_attr(answer[2]),
-           f"{label} of the draft: one pinned script, the report CSP and data-sin-guardar because the page shows unsaved values ({answer[0]})")
-    pages = [request(p, q) for p, q in (("/", ""), ("/w/U/", ""), ("/w/U/f/1", ""), ("/w/U/f/1", "editar=1"), ("/w/U/f/1", "salida=1"), ("/w/U/galeria", ""),
-                                        ("/w/U/f/1/chat", ""), ("/nope", ""), ("/w/zz/", ""))]
-    sent = [request("/w/U/f/1/estado", method="POST", body=b"x=1"), request("/w/U/f/1/comentario", method="POST", body=b"x=1"),
-            request("/w/U/f/1/editar", method="POST", body=b"x=1")]
-    downloads = [request(html.unescape(h).split("?")[0], html.unescape(h).split("?", 1)[1]) for h in re.findall(r'href="(/w/U/reporte\.(?:md|html|imprimir)\?[^"]+)"', request("/w/U/reporte")[2])]
-    ok("REQ-RPT-071", len(downloads) == 3 and all(d[0] == 200 for d in downloads) and all("<script" not in p[2] and "script-src" not in p[1].get("content-security-policy", "")
-       for p in pages + sent + downloads), f"no other route carries <script or script-src: index, list, detail, edit, gallery, chat, 404s, rejections and the three downloads ({len(pages + sent + downloads)} responses)")
-    good = f"<main><script>{UNSAVED_JS}</script></main>"
-    ok("REQ-RPT-071", markup_problems(good, report=True) == [] and markup_problems(good) != []
-       and markup_problems(good.replace("true", "false"), report=True) != [] and markup_problems(good + good, report=True) != []
-       and markup_problems(good + "<script>x</script>", report=True) != [], "markup_problems(report=True) admits exactly one pinned script and nothing else")
+    ok("REQ-RPT-071", not unsaved_attr(pages["reporte"][2]) and not unsaved_attr(pages["reporte guardado"][2]) and 'id="borrador"' in pages["reporte"][2]
+       and all(unsaved_attr(pages[label][2]) for label in ("borrador previa", "borrador 409", "borrador 422"))
+       and not any(re.search(r"<form[^>]*\son\w+=", body) for _, _, body in pages.values()),
+       "the draft form carries data-sin-guardar only when the page shows unsaved values (Vista previa, 409, 422), never on a plain GET or after saving, and no form has an event attribute")
+    ok("REQ-RPT-071", not re.search(FORBIDDEN_IN_PAGE_JS, PAGE_JS), "PAGE_JS names no network, worker, storage, cookie, eval, import, HTML-writing, navigation or URL API, and no closing tag")
+    ok("REQ-RPT-071", set(re.findall(r"document\.\w+|\.\w+\(", PAGE_JS)) == PAGE_JS_APIS and set(re.findall(r'addEventListener\("(\w+)"', PAGE_JS)) == PAGE_JS_EVENTS
+       and set(re.findall(r"\.(\w+)\s*\+?=(?!=)", PAGE_JS)) == PAGE_JS_ASSIGNED,
+       "the DOM calls, the event names and the assigned properties of PAGE_JS are exactly the pinned lists, nothing else")
+    editor_js = PAGE_JS.split('const stamp = document.querySelector("time[data-guardado]");', 1)[1].split('\naddEventListener("load", () => {', 1)[0]
+    ok("REQ-RPT-071", PAGE_JS.count('const stamp = document.querySelector("time[data-guardado]");') == 1 and PAGE_JS.index("data-guardado") < PAGE_JS.rindex('addEventListener("load", () => {')
+       and all(literal in editor_js for literal in ('"hace instantes"', '"⠿"', '" min"', '" h"', '" d"', 'next + "%"'))
+       and re.findall(r"\.requestSubmit\(([^)]*)\)", editor_js) == ["send"] and 'row.querySelector("[data-soltar]")' in editor_js
+       and re.findall(r"\.setData\(([^)]*)\)", editor_js) == ['"text/plain", ""'] and editor_js.count("textContent") == 3,
+       "the spec 028 block sits before the top-level load handler, writes only its literals and numbers, submits only through the row's data-soltar button and sets one empty text/plain drag payload")
+    ok("REQ-RPT-071", PAGE_JS.count("sessionStorage") == 4 and PAGE_JS.count('"lista:"') == 1 and PAGE_JS.count('const key = "lista:" + ') == 1
+       and PAGE_JS.count('"editor:"') == 1 and PAGE_JS.count('const memo = "editor:";') == 1
+       and sorted(re.findall(r"sessionStorage\.(\w+)\((\w+)[,)]", PAGE_JS)) == [("getItem", "key"), ("getItem", "memo"), ("setItem", "key"), ("setItem", "memo")],
+       "sessionStorage appears only to read and write the key built from \"lista:\" and the fixed key \"editor:\" (spec 029 D4)")
+    checked = subprocess.run(["node", "--check", "-"], input=PAGE_JS, capture_output=True, text=True, timeout=30)
+    ok("REQ-RPT-071", checked.returncode == 0 and "Hay cambios sin guardar" not in PAGE_JS and PAGE_JS.count('const held = document.querySelector("[data-retenida]");') == 1
+       and 'held.removeAttribute("hidden")' in PAGE_JS and PAGE_JS.count('document.createElement("p")') == 1
+       and PAGE_JS.index('addEventListener("load", () => {') < PAGE_JS.index('location.hash === "#asistente"')  # :target only matches after parsing: focusing earlier finds the panel hidden
+       and re.search(r"const wait = form => setTimeout\(\(\) => \{[^}]*field\.disabled = true", PAGE_JS, re.S) and PAGE_JS.count("disabled = true") == 1,
+       "node accepts PAGE_JS, the C9 notice is the one the server draws (data-retenida; spec 029 D5: the script shows it, never writes it) and the chat controls are disabled only inside the setTimeout (a synchronous disabled would drop name=accion and pregunta)")
+    # spec 029 T4 (D3-D5, D7): constructors pinned; the one style write; the "editor:" memory; the live states; the zoom modes
+    ok("REQ-RPT-071", set(re.findall(r"new (\w+)\(", PAGE_JS)) == {"DataTransfer", "FileReader", "Map", "Set"} and ".setPointerCapture(" not in PAGE_JS,
+       "spec 029 AC18: PAGE_JS constructs only DataTransfer, FileReader, Map and Set (a blind spot of the call list until now), and takes no pointer capture")
+    ok("REQ-RPT-071", re.findall(r"\.style\b", PAGE_JS) == [".style"] and PAGE_JS.count('left.style.width = chosen + "px";') == 1
+       and PAGE_JS.count("chosen = Math.round(Math.min(most, wanted < 320 ? 320 : wanted));") == 1 and "const most = grid.clientWidth - 400 - divider.offsetWidth;" in PAGE_JS
+       and PAGE_JS.count("let chosen = 0,") == 1 and re.findall(r"(?<![\w.])(?<!let )chosen = ([^;]+);", PAGE_JS) == ["Math.round(Math.min(most, wanted < 320 ? 320 : wanted))", "saved.w"]
+       and "Number.isInteger(saved.w) && saved.w > 0" in PAGE_JS and ".report-left{width:auto!important}" in CSS.split("@media(max-width:1099px){", 1)[1].split("}}", 1)[0] + "}",
+       "spec 029 AC18: the script writes one inline style, the editor column's width, always a rounded number clamped to [320, grid − 400 − separator] plus \"px\" "
+       "(or a stored positive integer, clamped the same way before it is written); below 1100 px the CSS ignores it")
+    ok("REQ-RPT-071", 'divider.addEventListener("pointerdown"' in PAGE_JS and 'document.addEventListener("pointermove"' in PAGE_JS and 'document.addEventListener("pointerup"' in PAGE_JS
+       and 'divider.addEventListener("keydown"' in PAGE_JS and all(k in PAGE_JS for k in ('"ArrowLeft" ? now - 16', '"ArrowRight" ? now + 16', '"Home" ? 320', '"End" ? grid.clientWidth'))
+       and all(f'divider.setAttribute("aria-value{a}"' in PAGE_JS for a in ("min", "max", "now")) and 'divider.removeAttribute("hidden")' in PAGE_JS and 'opener.removeAttribute("hidden")' in PAGE_JS,
+       "spec 029 AC8: the separator is shown by the script, drags with the pointer listened on document, steps 16 px with ←/→ and goes to the minimums with Home/End, and says its aria-value*")
+    ok("REQ-RPT-071", 'JSON.stringify({ w: chosen, c: folded ? 1 : 0 })' in PAGE_JS and "saved.c === 1" in PAGE_JS
+       and '!document.querySelector(".editor-body > [role=alert], #identidad-p[open]")' in PAGE_JS and '!location.hash.startsWith("#fila-")' in PAGE_JS and PAGE_JS.count("editor.open = false") == 1,
+       "spec 029 AC9: the \"editor:\" key holds only {w: the integer width, c: 0|1}; read back, w counts only as a positive integer and c only as 1, "
+       "and a draft alert, an open Identidad (a block, or a refused logo or brand: its alert sits inside the panel, spec 029 T6) or a #fila- anchor keeps the editor open")
+    ok("REQ-RPT-071", '!event.defaultPrevented && event.target === draft && event.submitter && event.submitter.value === "guardar"' in PAGE_JS
+       and '!draft.hasAttribute("data-sin-guardar")' in PAGE_JS and 'addEventListener("beforeunload", event => { if (event.defaultPrevented) state(dirty(draft) ? chips[1] : said); });' in PAGE_JS
+       and all(f'document.querySelector("[data-estado-{c}]")' in PAGE_JS for c in ("sucio", "guardando")) and "Guardando" not in PAGE_JS and "Cambios sin guardar" not in PAGE_JS,
+       "spec 029 AC4: the live states are the server's hidden chips the script only toggles: «Cambios sin guardar» while typing (back to the server's state only without data-sin-guardar) "
+       "and «Guardando…» only when the submitter is «Guardar borrador» and the send was not cancelled (the one-send lock, or «Quedarse» on the leave warning: spec 029 T6)")
+    ok("REQ-RPT-071", "lock(dirty(draft));" in PAGE_JS and PAGE_JS.count("const lock = on =>") == 1 and 'link.setAttribute("aria-disabled", "true")' in PAGE_JS
+       and 'document.addEventListener("keydown", event => { if (held && event.key === "Escape") held.setAttribute("hidden", ""); });' in PAGE_JS and ".button[aria-disabled]{opacity:.45}" in CSS
+       and "span.button[aria-disabled]" not in CSS,
+       "spec 029 D5 (T6): typing in the draft marks the download links aria-disabled (and dimmed) before any click and back to the loaded values clears them; Esc hides the held-download notice")
+    ok("REQ-RPT-071", 'paper.setAttribute("data-modo", "pagina")' in PAGE_JS and 'paper.removeAttribute("data-modo")' in PAGE_JS and '"Página"' in PAGE_JS and '"Ancho"' in PAGE_JS
+       and PAGE_JS.count("const levels = [50, 75, 90, 100, 110, 125, 150];") == 1,
+       "spec 029 D7: the middle zoom button switches «Ancho» and «Página» (data-modo), −/+ step the fixed levels from the size shown")
+    ok("REQ-RPT-071", len(quiet) == 12 and all("<script" not in body and "script-src" not in headers.get("content-security-policy", "") for code, headers, body in quiet.values()),
+       f"index, image, three 404 (row, route, workspace), 413, «Actualización», broken body, anomalous row and the three downloads carry no <script and no script-src ({sorted(quiet)})")
+    ok("REQ-RPT-071", all("connect-src" not in headers.get("content-security-policy", "") for _, headers, _ in [*pages.values(), *quiet.values()]),
+       "no response of any page carries connect-src")
+    check_page_hooks(ok, pages, quiet)
+    settings = lambda body: re.sub(r'name="volver" value="[^"]*"', "", re.search(r'<details class="settings">.*?</details>', body, re.S).group(0))
+    ok("REQ-RPT-014", settings(quiet["indice"][2]) == settings(pages["lista"][2]) == settings(pages["detalle"][2]) and 'method="post" action="/tema"' in settings(pages["lista"][2])
+       and "<script" not in settings(pages["lista"][2]), "the settings menu is the same native details and forms on a page with the script and on one without: it does not depend on it")
+    chat = form_with(pages["detalle"][2], "/chat")
+    shortcuts = re.findall(r'<button type="submit" name="pregunta" value="[^"]*" class="secondary">', pages["detalle"][2])
+    ok("REQ-RPT-025", chat is not None and {"pregunta", "visto", "ficha"} <= set(chat["fields"]) and len(shortcuts) == len(CHAT_SHORTCUTS) and 'href="#asistente"' in pages["detalle"][2],
+       "the assistant is a native POST form with its shortcut buttons and an anchor to its panel: it does not depend on the script")
+    ok("REQ-RPT-038", 'href="?editar=1">Editar</a>' in pages["detalle"][2] and form_with(pages["editar"][2], "/editar") is not None
+       and f'href="/w/U/f/1">Cancelar</a>' in pages["editar"][2], "the edit mode is a plain link to ?editar=1 and a native form with its Cancelar link: it does not depend on the script")
+    page = pages["lista"][2]
+    good, other = "<p>x</p>" + page[: page.index(f"<script>{PAGE_JS}</script>")], PAGE_JS.replace("true", "false")
+    plain = good + "</body></html>"
+    pinned = good + f"<script>{PAGE_JS}</script></body></html>"
+    ok("REQ-RPT-071", strip_page_js(pinned) == plain and markup_problems(pinned, script=True) == [] and markup_problems(pinned) != []
+       and markup_problems(good + f"<script>{other}</script></body></html>", script=True) != []
+       and markup_problems(good + f"<script>{PAGE_JS}</script><script>{PAGE_JS}</script></body></html>", script=True) != []
+       and markup_problems(good + f"<script>{PAGE_JS}</script><script>x</script></body></html>", script=True) != []
+       and markup_problems(good + "<script>x</script></body></html>", script=True) != []
+       and markup_problems(good.replace("<p>x</p>", f"<script>{PAGE_JS}</script>") + "</body></html>", script=True) != []
+       and markup_problems(plain + f"<script>{PAGE_JS}</script>", script=True) != [],
+       "markup_problems(script=True) admits exactly one pinned script right before </body> and nothing else: altered, doubled, foreign and misplaced ones fail")
 
 
 def selftest_comment_images_web(ok, tmp: Path) -> None:
+    urlencode = urlencode_seq  # the forms of the pages carry repeated names (the section `orden`): a list is many pairs
     """Spec 024 AC1-AC3 (WS part): comments with images over HTTP-shaped calls (REQ-RPT-070)."""
     from findings import comments_path, gallery_upload as upload, read_comments
     root = tmp / "cim"
@@ -5987,7 +8005,7 @@ def selftest_comment_images_web(ok, tmp: Path) -> None:
     new_sha = hashlib.sha256(new_png).hexdigest()
     ok("REQ-RPT-070", answer[0] == 303 and comment["images"] == [imgs[0].sha256, imgs[1].sha256, new_sha] and (ws / "evidencia" / f"{new_sha}.png").exists()
        and new_sha in read_gallery(ws).live and shown.count('alt="Captura ') >= 3 and shown.count('<details class="ampliar">') >= 3 and "Abrir original" in shown
-       and not markup_problems(shown), "adding with two chosen and one uploaded: 303, the event unions them, the upload is in Adjuntos and the comment shows each image with the fixed <img> and the enlarge details")
+       and not markup_problems(shown, script=True), "adding with two chosen and one uploaded: 303, the event unions them, the upload is in Adjuntos and the comment shows each image with the fixed <img> and the enlarge details")
     plain_before = snap()
     plain = request("/w/C/f/2/comentario", method="POST", body=urlencode({**form(2), "texto": "solo texto"}).encode())
     last = json.loads(cfile.read_text().splitlines()[-1])
@@ -6032,7 +8050,7 @@ def selftest_comment_images_web(ok, tmp: Path) -> None:
     done = request(fresh_form["action"], method="POST", body=urlencode({**fresh_form["fields"], "confirmar": "1"}).encode())
     after = read_comments(ledger)[0]
     ok("REQ-RPT-070", stale[0] == 409 and done[0] == 303 and all(target not in c["images"] for cs in after.values() for c in cs)
-       and target not in request("/w/C/f/1")[2] and not markup_problems(request("/w/C/f/1")[2]),
+       and target not in request("/w/C/f/1")[2] and not markup_problems(request("/w/C/f/1")[2], script=True),
        "a comment added after the gallery was shown makes the delete 409; the fresh one is 303 and every comment loses the image")
     pre_broken = form(1)
     cfile.write_bytes(cfile.read_bytes() + b"basura\n")
@@ -6047,7 +8065,995 @@ def selftest_comment_images_web(ok, tmp: Path) -> None:
        "the .md, .html and .imprimir downloads are the same bytes with and without comments that carry images")
 
 
+def selftest_report_captures_web(ok, tmp: Path) -> None:
+    urlencode = urlencode_seq  # the forms of the pages carry repeated names (the section `orden`): a list is many pairs
+    """Spec 023b (WS part): captures in the Technical report, never in the Executive one, and what fails (REQ-RPT-063, 064, 067)."""
+    from unittest import mock
+    F = sys.modules["findings"]  # patched below: the module that opens the gallery files
+    root = tmp / "rcw"
+    ctx = Ctx(root, 4985, True)
+    c_gps = b"GPS-CANARY-48.8584N"
+    cap_png, cap_jpg = selftest_png(5, 4), selftest_jpeg(6, 4, segmentos=[(0xe1, b"Exif\x00\x00" + c_gps)])
+    others = [selftest_png(7, 7), selftest_png(8, 8), selftest_png(9, 9)]  # of rows that are left out of the report
+    ws = make_workspace(root, "A", [])
+    ledger = ws / "findings.jsonl"
+    sha_png, sha_jpg, *sha_out = [e.sha256 for e in gallery_upload(ledger, prepare_images([cap_png, cap_jpg])) + gallery_upload(ledger, prepare_images(others))]
+    strip = lambda data: F.strip_image_metadata(data, F.GALLERY_IMAGE_MAX_BYTES, F.GALLERY_MAX_SIDE)
+    copy_png, copy_jpg = strip(cap_png), strip(cap_jpg)
+    b64 = lambda data: base64.b64encode(data).decode()
+    rec = lambda sha, mime, **extra: {"sha256": sha, "type": mime, "estado": "confirmed", "added": "2026-11-18T00:00:00Z", "via": "web", **extra}
+    base = {"title": "t", "severity": "high", "target": "lab", "summary": "s", "evidence": {"command": "c"}}
+    def put_rows(with_shots, first=None):
+        shots = lambda *records: {"evidence": {"command": "c", **({"screenshots": list(records)} if with_shots else {})}}
+        rows = [{"id": "F-1", **base, "status": "confirmed", "corroboration": "sig",
+                 **shots(*(first or [rec(sha_png, "text/html", ancho="grande", alinear="derecha", pie="Pantalla <b>de</b> acceso"), rec(sha_jpg, "image/jpeg")]))},
+                {"id": "F-2", **base, "status": "hypothesis", **shots(rec(sha_out[0], "image/png"))},
+                {"id": "F-3", **base, "status": "refuted", **shots(rec(sha_out[1], "image/png"))},
+                {"id": "F-4", **base, "status": "confirmed", **shots(rec(sha_out[2], "image/png"))}]
+        ledger.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    def get(path, query=""):
+        status, headers, answer = respond("GET", path, query, {"Host": f"127.0.0.1:{ctx.port}"}, ctx)
+        return status, {k.lower(): v for k, v in headers}, answer.decode("utf-8", "replace")
+    def download(ext, tipo="tecnico", lang="es"):
+        return get(f"/w/A/reporte.{ext}", urlencode({"tipo": tipo, "idioma": lang, "ledger": read_ledger(root, "A").digest, "borrador": "ninguno"}))
+    def page(tipo="tecnico", view="documento"):
+        return get("/w/A/reporte", urlencode({"tipo": tipo, "idioma": "es", "vista": view}))
+    everything = lambda tipo="tecnico": {ext: download(ext, tipo) for ext in ("md", "html", "imprimir")}
+    templates = load_templates()[0]
+    opened = []
+    real_open = web_open
+    def spy_open(workspace, parts, flags):
+        opened.append((Path(workspace).name, parts))
+        return real_open(workspace, parts, flags)
+    def spying():
+        return contextlib.ExitStack().__enter__() if False else mock.patch.dict(globals(), {"web_open": spy_open})
+    data_urls = lambda text: re.findall(r'<img src="data:image/(png|jpeg);base64,([A-Za-z0-9+/=]+)"', text)  # the logo is a CSS url(), not an <img>
+    in_tree = lambda: sorted((str(f.relative_to(ws)), f.read_bytes()) for f in ws.rglob("*") if f.is_file())
+
+    # WS-10: the Executive report and the rows left out never carry a capture, and nothing is read for them
+    put_rows(False)
+    without = {t: everything(t) for t in ("ejecutivo", "tecnico")}
+    page_without = page("ejecutivo")
+    put_rows(True)
+    with mock.patch.dict(globals(), {"web_open": spy_open}), mock.patch.object(F, "web_open", spy_open):
+        executive = everything("ejecutivo")
+        page_executive = page("ejecutivo")
+    ok("REQ-RPT-063", executive == without["ejecutivo"] and all(r[0] == 200 for r in executive.values()) and not any("evidencia" in parts for _, parts in opened)
+       and re.sub("[0-9a-f]{12,64}", "H", page_executive[2]) == re.sub("[0-9a-f]{12,64}", "H", page_without[2]),
+       "the Executive report is the same with and without captures in the rows (.md, .html, .imprimir and the page) and opens nothing in evidencia/")
+    technical = everything("tecnico")
+    preview = page()
+    texts = [r[2] for r in technical.values()] + [preview[2]]
+    leaked = [x for x in (*sha_out, *(b64(o)[:40] for o in others), "GPS-CANARY") if any(x in t for t in texts)]
+    ok("REQ-RPT-063", not leaked and technical["html"][2].count("<figure ") == 2,
+       f"the capture of a hypothesis, a refuted and an uncorroborated row is in no download and not in the preview (leaked {leaked})")
+
+    # WS-11: the figure, its shape and its CSS
+    fig1 = (f'<figure class="fig f-g"><img src="data:image/png;base64,{b64(copy_png)}" alt="Captura 1">'
+            '<figcaption>Pantalla &lt;b&gt;de&lt;/b&gt; acceso</figcaption></figure>')
+    fig2 = f'<figure class="fig f-g"><img src="data:image/jpeg;base64,{b64(copy_jpg)}" alt="Captura 2"></figure>'
+    html_dl, print_dl = technical["html"][2], technical["imprimir"][2]
+    ok("REQ-RPT-064", fig1 in html_dl and fig2 in html_dl and html_dl.index(fig1) < html_dl.index(fig2) < html_dl.index("</article>")
+       and html_dl.index("<article>") < html_dl.index(fig1) and html_dl.count("<img ") == 2 and print_dl == html_dl,
+       "each capture is a <figure> with its fixed classes, a data: image of the copy (type from the validator, not from the record) and its escaped caption, in the row's order")
+    only_data = re.compile(r'<img src="data:image/(?:png|jpeg);base64,[A-Za-z0-9+/=]+" alt="Captura \d+">')
+    ok("REQ-RPT-064", all(only_data.fullmatch(t) for t in re.findall(r"<img\b[^>]*>", html_dl)) and "style=" not in html_dl and "<script" not in html_dl
+       and [(k, hashlib.sha256(base64.b64decode(v)).hexdigest()) for k, v in data_urls(html_dl)] == [("png", hashlib.sha256(copy_png).hexdigest()), ("jpeg", hashlib.sha256(copy_jpg).hexdigest())]
+       and c_gps not in b"".join(base64.b64decode(v) for _, v in data_urls(html_dl)) and download("html")[2] == html_dl and not markup_problems(html_dl),
+       "the download has no other <img>, no style attribute, no script, the copy without the GPS canary, and two downloads are the same bytes")
+    tpl = templates["tecnico"]
+    css_plain, hash_plain = download_css(tpl)
+    css_figs, hash_figs = download_css(tpl, figures=True)
+    meta = lambda digest: f"style-src &#x27;sha256-{digest}&#x27;; img-src data:"
+    ok("REQ-RPT-064", css_figs == css_plain + FIGURE_CSS and hash_figs != hash_plain and f"<style>{css_figs}</style>" in html_dl and meta(hash_figs) in html_dl
+       and technical["imprimir"][1]["content-security-policy"] == print_csp(hash_figs) and print_csp(hash_figs).replace(hash_figs, hash_plain) == print_csp(hash_plain)
+       and (hash_plain, css_plain) == (DOWNLOAD_CSS_HASHES["grafito"], DOWNLOAD_CSS_BY_ACCENT["grafito"]) and FIGURE_CSS not in DOWNLOAD_CSS,
+       "with figures the <style> and its hash gain FIGURE_CSS and only style-src of the CSPs changes; without, they are the ones of today")
+    put_rows(False)
+    plain_html = download("html")[2]
+    ok("REQ-RPT-064", f"<style>{css_plain}</style>" in plain_html and meta(hash_plain) in plain_html and "<figure" not in plain_html and FIGURE_CSS not in plain_html
+       and download("imprimir")[1]["content-security-policy"] == print_csp(hash_plain) == PRINT_CSP,
+       "the same report without captures keeps the <style>, the internal CSP and the CSP of .imprimir of before")
+    put_rows(True)
+    shown = page()
+    ok("REQ-RPT-064", shown[0] == 200 and f'data:image/png;base64,{b64(copy_png)}' in shown[2] and f'data:image/jpeg;base64,{b64(copy_jpg)}' in shown[2]
+       and not markup_problems(shown[2], script=True) and "GPS-CANARY" not in shown[2], "the preview shows the copies and the page keeps passing markup_problems")
+    recomputed = [(hashlib.sha256(base64.b64decode(v)).hexdigest()) for _, v in data_urls(html_dl)]
+    proof = re.findall(r"F-1 · original <code>([0-9a-f]{64})</code> · copia <code>([0-9a-f]{64})</code>", shown[2])
+    ok("REQ-RPT-049", proof == [(sha_png, recomputed[0]), (sha_jpg, recomputed[1])] and f"{len(copy_png) + len(copy_jpg)} bytes" in shown[2],
+       "Procedencia names, per capture, the finding, the sha256 of the original and the sha256 of the copy, recomputed from the downloaded bytes")
+    markdown = technical["md"][2]
+    rows_now = [r for _, r in read_ledger(root, "A").rows]
+    figures_now, figures_total = F.report_figures(ws, rows_now, tpl)
+    ok("REQ-RPT-064", markdown == render_report(rows_now, "es", "tecnico", None, "A", templates, figures=figures_now)
+       and "Captura 1:" in markdown and "data:" not in markdown and "![" not in _CODE_SPAN.sub("", markdown),
+       "the .md download is render_report with the figures of the workspace: references only")
+
+    # WS-14: what fails
+    fmt = lambda n: f"{n:,}".replace(",", " ")
+    before_tree = in_tree()
+    with mock.patch.dict(globals(), {"REPORT_IMAGES_MAX_BYTES": figures_total - 1}):
+        over = everything()
+        over_page, over_md = page(), page(view="md")
+    ok("REQ-RPT-067", over["html"][0] == 409 == over["imprimir"][0] and over["md"][0] == 200 and over["md"][2] == technical["md"][2]
+       and fmt(figures_total) in over["html"][2] and fmt(figures_total - 1) in over["html"][2] and over_page[0] == 200 and fmt(figures_total - 1) in over_page[2]
+       and '<img src="data:image' not in over_page[2] and "Captura 1" in over_md[2], "over the limit: .html and .imprimir answer 409 with the total and the limit, .md is 200, the page warns and the preview has no figures")
+    with mock.patch.dict(globals(), {"REPORT_IMAGES_MAX_BYTES": figures_total}):
+        ok("REQ-RPT-067", download("html")[0] == 200 and '<img src="data:image' in page()[2], "a total equal to the limit is accepted")
+    broken = {}
+    for label, damage, restore in (("altered", lambda f: f.write_bytes(cap_png[:-1] + b"\x00"), lambda f: f.write_bytes(cap_png)),
+                                   ("absent", lambda f: f.unlink(), lambda f: f.write_bytes(cap_png))):
+        file = ws / "evidencia" / f"{sha_png}.png"
+        damage(file)
+        got, shown_page = everything(), page()
+        broken[label] = ([r[0] for r in got.values()], all(sha_png in r[2] for r in got.values()), shown_page[0], sha_png in shown_page[2], '<img src="data:image' in shown_page[2],
+                         "no disponible" in shown_page[2])
+        restore(file)
+    ok("REQ-RPT-067", broken == {k: ([409] * 3, True, 200, True, False, True) for k in ("altered", "absent")},
+       f"a capture that is absent or altered is 409 in the three downloads naming its sha256, a notice on the page, no figures in the preview and no hashes (got {broken})")
+    ws_b = make_workspace(root, "B", [])
+    sha_b = gallery_upload(ws_b / "findings.jsonl", prepare_images([selftest_png(11, 11)]))[0].sha256
+    put_rows(True, first=[rec(sha_b, "image/png")])
+    opened.clear()
+    with mock.patch.dict(globals(), {"web_open": spy_open}), mock.patch.object(F, "web_open", spy_open):
+        foreign = everything()
+        foreign_page = page()
+    ok("REQ-RPT-067", [r[0] for r in foreign.values()] == [409] * 3 and all(sha_b in r[2] for r in foreign.values()) and sha_b in foreign_page[2]
+       and '<img src="data:image' not in foreign_page[2] and not any(n == "B" for n, _ in opened),
+       "a hash that is only in another workspace's gallery is 409 / a notice naming it, and that workspace is never opened")
+    put_rows(True)
+    ok("REQ-RPT-067", in_tree() == before_tree, "none of these requests wrote or removed a file in the workspace")
+
+
+def selftest_presentation_web(ok, tmp: Path) -> None:
+    urlencode = urlencode_seq  # the forms of the pages carry repeated names (the section `orden`): a list is many pairs
+    """Specs 023b, 026 (WS part): the caption of each attachment, from the state form to the page, and the width/alignment keys of old rows (REQ-RPT-065)."""
+    root = tmp / "pres"
+    ctx = Ctx(root, 4984, True)
+    base = {"title": "t", "severity": "high", "target": "lab", "summary": "s"}
+    ws = make_workspace(root, "P", [{"id": "F-1", **base, "status": "triaged", "evidence": {"command": "c"}}])
+    ledger = ws / "findings.jsonl"
+    h1, h2, h_free = [e.sha256 for e in gallery_upload(ledger, prepare_images([selftest_png(21, 21), selftest_png(22, 22), selftest_png(23, 23)]))]
+    set_evidence(ledger, "F-1", choose=[h1, h2])
+    other = {"sha256": h1, "type": "image/png", "estado": "triaged", "added": "2026-11-18T00:00:00Z", "via": "web"}
+
+    def request(path, query="", method="GET", body=b""):
+        status, headers, answer = respond(method, path, query, {"Host": f"127.0.0.1:{ctx.port}", "Sec-Fetch-Site": "same-origin"}, ctx, body)
+        return status, {k.lower(): v for k, v in headers}, answer.decode("utf-8", "replace")
+
+    shots = lambda: dict(read_ledger(root, "P").rows)[1]["evidence"]["screenshots"]
+    form = lambda: form_with(request("/w/P/f/1")[2], "/estado")
+    def send(extra=(), drop=(), start=None, n=1):
+        fields = (start or form())["fields"]
+        # FormReader submits every checkbox it sees; a browser sends only the ticked ones, and none of these is
+        pairs = [(k, v) for k, v in fields.items() if k not in drop and not k.startswith(("quitar-", "elegir"))] + list(extra)
+        before = ledger.read_bytes()
+        answer = request(f"/w/P/f/{n}/estado", method="POST", body=urlencode(pairs).encode())
+        return answer, before
+
+    first = form()
+    names = first["names"]
+    evidence_html = re.search(r'<fieldset class="evi">.*?</fieldset></fieldset>|<fieldset class="evi">.*', request("/w/P/f/1")[2], re.S).group(0)
+    ok("REQ-RPT-065", [n for n in names if n.startswith(("ancho-", "alinear-", "pie-"))] == [f"pie-{h}" for h in (h1, h2)]
+       and all(first["fields"][f"pie-{h}"] == "" for h in (h1, h2)) and 'maxlength="200"' in evidence_html and 'type="radio"' not in evidence_html.split("Adjuntar imagen")[0]
+       and not any(word in evidence_html for word in ("pequeña", "ancho completo", "izquierda", "derecha")),
+       "the state form has, per attachment, one caption box (maxlength 200, current value) and no width or alignment radio or word")
+    shots_before = shots()
+    unchanged, before = send()
+    ok("REQ-RPT-065", unchanged[0] == 303 and shots() == shots_before and all(set(x) == set(other) for x in shots()),
+       "sending the form as it came writes no key")
+    saved, _ = send(extra=[(f"pie-{h2}", "Caja <b>1</b>")], drop=[f"pie-{h2}"])
+    one, two = shots()
+    ok("REQ-RPT-065", saved[0] == 303 and one == shots_before[0] and set(two) - set(other) == {"pie"} and two["pie"] == "Caja <b>1</b>",
+       "saving a caption writes only that key, on the attachment it belongs to")
+    bad = {"nombre fuera de forma": [("pie-../../x", "a")], "hash en mayúsculas": [(f"pie-{h1.upper()}", "a")],
+           "pie repetido": [(f"pie-{h1}", "a")], "pie largo": [(f"pie-{h1}", "x" * 201)], "pie con salto": [(f"pie-{h1}", "a\nb")],
+           "hash no adjunto": [(f"pie-{h_free}", "a")], "ancho (quitado)": [(f"ancho-{h1}", "grande")], "alinear (quitado)": [(f"alinear-{h1}", "centro")]}
+    results = {}
+    for label, extra in bad.items():
+        drop = [] if label == "pie repetido" else [e[0] for e in extra if e[0] in first["fields"]]
+        answer, before = send(extra=extra, drop=drop)
+        results[label] = (answer[0], ledger.read_bytes() == before)
+    ok("REQ-RPT-065", all(code == 422 and kept for code, kept in results.values()),
+       f"a field with a name out of form, repeated, a caption too long or with a line break, a hash that is not attached, or the removed ancho-/alinear- is 422 and writes nothing (got {results})")
+    answer, _ = send(extra=[(f"ancho-{h1}", "pequeña"), (f"pie-{h2}", "pie tecleado"), (f"pie-{h_free}", "a")], drop=[f"pie-{h2}"])
+    again = FormReader()
+    again.feed(answer[2])
+    again.close()
+    refilled = next(f for f in again.forms if (f["action"] or "").endswith("/estado"))["fields"]
+    ok("REQ-RPT-065", answer[0] == 422 and refilled[f"pie-{h2}"] == "pie tecleado" and not any(k.startswith(("ancho-", "alinear-")) for k in refilled)
+       and f"-{h_free}" not in answer[2], "after a refusal the typed caption comes back for the attachments of the row, and a field for a hash the row does not have is not echoed")
+    # rows written by hand with the removed keys: kept as evidence, read by nobody
+    hostile_shots = [{**other, "ancho": "x;}body{display:none", "alinear": '" onload=', "pie": "<b>pie</b>"},
+                     {**other, "sha256": h2, "ancho": "ancho completo<i", "alinear": ["a-d"], "pie": 7}]
+    clean_shots = [{k: v for k, v in x.items() if k not in ("ancho", "alinear")} for x in hostile_shots]
+    mine = {"id": "F-2", **base, "status": "confirmed", "corroboration": "sig"}
+    ledger_text = ledger.read_text()
+
+    def pages_with(shots_):
+        ledger.write_text(ledger_text + json.dumps({**mine, "evidence": {"command": "c", "screenshots": shots_}}) + "\n")
+        out = {"detail": request("/w/P/f/2")[2], "preview": request("/w/P/reporte", "tipo=tecnico&idioma=es")[2]}
+        digest = read_ledger(root, "P").digest
+        for ext in ("md", "html", "imprimir"):
+            out[ext] = request(f"/w/P/reporte.{ext}", urlencode({"tipo": "tecnico", "idioma": "es", "ledger": digest, "borrador": "ninguno"}))[2]
+        return {k: re.sub("[0-9a-f]{12,64}", "H", without_identity(v)) for k, v in out.items()}
+
+    pages, pages_clean = pages_with(hostile_shots), pages_with(clean_shots)
+    pages = pages_with(hostile_shots)
+    bad_words = ("x;}body", "onload", "ancho completo<i", "a-d\"")
+    ok("REQ-RPT-065", pages == pages_clean and not [(n, w) for n, t in pages.items() for w in bad_words if w in t]
+       and pages["html"].count('fig f-g"') == 2 and all(not re.search(r'alt="(?!Captura \d+")', t) or "<img" not in t for t in pages.values())
+       and not [n for n, t in pages.items() if n != "md" and "style=" in t] and "&lt;b&gt;pie&lt;/b&gt;" in pages["html"] and "<b>pie" not in pages["html"],
+       "a row with ancho/alinear (valid or hostile) draws the detail, the preview, the .html, the .imprimir and the .md byte for byte as the same row without them; the caption is escaped and is never in an alt")
+    before_hand = ledger.read_bytes()
+    kept, _ = send(n=2, start=form_with(request("/w/P/f/2")[2], "/estado"))
+    after_hand = dict(read_ledger(root, "P").rows)[2]["evidence"]["screenshots"]
+    named, _ = send(n=2, start=form_with(request("/w/P/f/2")[2], "/estado"), extra=[(f"pie-{h2}", "nuevo")], drop=[f"pie-{h2}"])
+    final_hand = dict(read_ledger(root, "P").rows)[2]["evidence"]["screenshots"]
+    ok("REQ-RPT-065", kept[0] == 303 and ledger.read_bytes().count(b'"ancho"') == before_hand.count(b'"ancho"') and after_hand == hostile_shots
+       and named[0] == 303 and final_hand[0] == hostile_shots[0] and final_hand[1] == {**hostile_shots[1], "pie": "nuevo"},
+       "saving the state or a caption of a row with ancho/alinear neither removes nor changes those keys")
+    detail = request("/w/P/f/1")[2]
+    ok("REQ-RPT-006", '<div class="captura">' in detail and "pie: Caja &lt;b&gt;1&lt;/b&gt;" in detail and not re.search(r'class="captura [^"]', detail) and not markup_problems(detail, script=True),
+       "the detail draws each capture in a <div class=\"captura\"> with no presentation class and shows the caption escaped in the metadata line")
+    plain, hand = {"id": "F-1", "title": "t", "evidence": {"command": "c"}}, {"id": "F-1", "title": "t", "evidence": {"command": "c", "screenshots": [{**other, "ancho": "grande", "pie": "SECRETO"}]}}
+    ok("REQ-RPT-065", chat_context(plain, [], True) == chat_context(hand, [], True) and "SECRETO" not in chat_context(hand, [], True)[0],
+       "the caption and the keys of old rows are not in what the Provider is asked")
+    print_rules = CSS[CSS.index("@media print{.f-p img"):]
+    ok("REQ-RPT-054", all(f".{c} img{{max-height:" in print_rules for c in ("f-p", "f-m", "f-g")) and FIGURE_CSS in CSS and len(CSS.encode()) <= CSS_MAX_BYTES,
+       f"each size has its own height cap in print and the page CSS is {len(CSS.encode())} bytes (limit {CSS_MAX_BYTES})")
+    ok("REQ-RPT-065", ".f-p img{max-height:70mm}.f-m img{max-height:110mm}.f-g img{max-height:220mm}" in FIGURE_CSS
+       and not re.findall(r"(?<!max-)width:100%", FIGURE_CSS) and "max-width:100%" in FIGURE_CSS
+       and ".fig.f-m{width:66%}" in FIGURE_CSS and ".fig.f-p{width:40%}" in FIGURE_CSS and ".fig{margin:12px auto" in FIGURE_CSS and "margin:0 auto" in FIGURE_CSS
+       and not any(old in CSS for old in (".f-c", ".a-i", ".a-c", ".a-d", "object-position")),
+       "grande, mediana and pequeña cap the image at 100 %, 66 % and 40 % of the column and never above its own size (so pequeña <= mediana <= grande); always centered; no alignment or full-width class is left")
+    live = dict(re.findall(r"\[value\^?=(\w+)\]:checked\)\{width:([\w%]+)\}", LIVE_SIZE_CSS))
+    ok("REQ-RPT-065", live == {"peque": "40%", "mediana": "66%", "grande": "auto"} and all(s.startswith("peque") or s in live for s in TAMANOS)
+       and LIVE_SIZE_CSS in CSS and LIVE_SIZE_CSS not in FIGURE_CSS and ":has" not in "".join(DOWNLOAD_CSS_BY_ACCENT.values()) + FIGURE_CSS + CLIENT_CSS,
+       "the preview resizes a capture as soon as its radio is checked (CSS :has on the page only, no script, no request); downloads keep the saved class")
+
+
+def selftest_client_logo_web(ok, tmp: Path) -> None:
+    urlencode = urlencode_seq  # the forms of the pages carry repeated names (the section `orden`): a list is many pairs
+    """Spec 027 T5: the client's logo lives in its workspace and shows only on the cover of that workspace's report (REQ-RPT-073, -007, -052, -054)."""
+    root = tmp / "cl"
+    ctx = Ctx(root, 4986, True)
+    outer_library = os.environ["XDG_CONFIG_HOME"]
+    (tmp / "xdg-cl").mkdir()
+    os.environ["XDG_CONFIG_HOME"] = str(tmp / "xdg-cl")
+    assert tmp in brand_root().parents
+    row = {"id": "F-1", "title": "Hallazgo de prueba", "severity": "high", "status": "confirmed", "corroboration": "sig", "target": "lab", "summary": "s"}
+    ws1, ws2 = make_workspace(root, "ws1", [row]), make_workspace(root, "ws2", [row])
+    store = ws1 / ".gekko-web" / "logo-cliente"
+    png = selftest_png(1, 1, chunks=((b"tEXt", b"T5-PNG-CANARY"),))
+    jpeg = selftest_jpeg(1, 1, segmentos=((0xe1, b"T5-JPEG-CANARY"),))
+    canaries = (b"T5-PNG-CANARY", b"T5-JPEG-CANARY")
+
+    def request(path, query="", method="GET", body=b"", ctype="", site="same-origin", host=None):
+        headers = {"Host": host or f"127.0.0.1:{ctx.port}", **({"Sec-Fetch-Site": site} if site else {}), **({"Content-Type": ctype} if ctype else {})}
+        status, answered, answer = respond(method, path, query, headers, ctx, body)
+        return status, {k.lower(): v for k, v in answered}, answer.decode("utf-8", "replace")
+
+    def multipart(parts):
+        out = b""
+        for part in parts:
+            if len(part) == 2:
+                out += f'--XCX\r\nContent-Disposition: form-data; name="{part[0]}"\r\n\r\n'.encode() + part[1].encode() + b"\r\n"
+            else:
+                out += f'--XCX\r\nContent-Disposition: form-data; name="{part[0]}"; filename="{part[1]}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode() + part[2] + b"\r\n"
+        return out + b"--XCX--\r\n"
+
+    def send(fields, files=(), ws="ws1", **more):
+        parts = [(k, v) for k, vs in fields.items() for v in (vs if isinstance(vs, list) else [vs])] + [("archivo", "logo.bin", data) for data in files]
+        return request(f"/w/{ws}/reporte/logo-cliente", method="POST", body=multipart(parts), ctype="multipart/form-data; boundary=XCX", **more)
+
+    page = lambda ws="ws1", tipo="tecnico": request(f"/w/{ws}/reporte", urlencode({"tipo": tipo, "idioma": "es"}))
+
+    def fields_of(accion, ws="ws1"):
+        found = [f for f in forms_of(page(ws)[2]).forms if f["action"] == f"/w/{ws}/reporte/logo-cliente" and f["fields"].get("accion") == accion]
+        assert len(found) == 1, (accion, ws)
+        return {k: v for k, v in found[0]["fields"].items() if k != "archivo"}
+
+    def downloads(ws="ws1"):
+        text = page(ws)[2]
+        found = {m[1]: html.unescape(m[0]) for m in re.findall(r'href="(/w/' + ws + r'/reporte\.(md|html|imprimir)\?[^"]+)"', text)}
+        return {ext: request(*(href.split("?", 1))) for ext, href in found.items()}
+
+    tree = lambda: sorted(str(p.relative_to(root)) for p in root.rglob("*"))
+    clean = strip_image_metadata(png)
+    holders = lambda data: [str(p.relative_to(tmp)) for p in tmp.rglob("*") if p.is_file() and data in p.read_bytes()]
+    cover_dd = lambda text: re.search(r"<dt>Preparado para</dt><dd>(.*?)</dd>", text) or re.search(r"<dt>Prepared for</dt><dd>(.*?)</dd>", text)
+    before = page()
+    before_downloads = downloads()
+    before_md = before_downloads["md"][2]
+
+    # no logo: the form with the hooks of spec 025 and the fixed text of D5; no <img class=dcliente>, the three links pin «ninguno»; nothing created
+    form_tag = re.search(r'<form class="id-up" method="post" action="/w/ws1/reporte/logo-cliente"[^>]*>', before[2]).group(0)
+    file_tag = re.search(r'<input type="file" name="archivo"[^>]*>', before[2].split('id="id-cliente"')[1]).group(0)
+    pins = [parse_qs(urlsplit(link).query).get("logo_cliente") for link in re.findall(r'href="(/w/ws1/reporte\.[a-z]+\?[^"]+)"', html.unescape(before[2]))]
+    ok("REQ-RPT-073", before[0] == 200 and "enctype=\"multipart/form-data\" data-guard" in form_tag and 'data-max-archivos="1"' in file_tag and f'data-max-bytes="{IMAGE_MAX_BYTES}"' in file_tag
+       and "Exclusivo de ws1." in before[2] and "Dato del cliente" not in before[2] and 'class="dcliente"' not in before[2] and 'value="quitar"' not in before[2] and "Sin logo" not in before[2] and ID_HINT in before[2].split('id="id-cliente"')[1]
+       and pins == [["ninguno"]] * 3 and not (ws1 / ".gekko-web").exists() and not markup_problems(before[2], script=True),
+       "the report page offers the client's logo upload (data-guard, one file, the logo cap, the «Exclusivo de ws1.» hint); with none stored the cover has no image and the three links pin «ninguno»")
+    # AC9: upload a PNG with a tEXt canary: the stored file is the clean copy, only in this workspace
+    shown_seen = fields_of("subir")["visto"]
+    up = send({**fields_of("subir")}, [png])
+    stored = store.read_bytes() if store.exists() else b""
+    after = page()
+    imgs = re.findall(r'<img class="dcliente" src="data:(image/png|image/jpeg);base64,([A-Za-z0-9+/=]+)" alt="([^"<>]*)">', without_identity(after[2]))
+    box_imgs = re.findall(r'<img class="dcliente" src="data:(?:image/png|image/jpeg);base64,([A-Za-z0-9+/=]+)" alt="Logo del cliente">', after[2].split('id="id-cliente"')[1].split("</section>")[0])
+    dd = cover_dd(after[2])
+    ok("REQ-RPT-073", shown_seen == "ninguno" and up[0] == 303 and up[1]["location"] == "/w/ws1/reporte?tipo=tecnico&idioma=es" and stored == clean != png and not any(c in stored for c in canaries)
+       and stat.S_IMODE(store.stat().st_mode) == 0o600 and stat.S_IMODE((ws1 / ".gekko-web").stat().st_mode) == 0o700 and strip_image_metadata(stored) == stored
+       and len(imgs) == 1 and base64.b64decode(imgs[0][1]) == clean and imgs[0][2] == "Logo del cliente" and dd and dd[1].startswith('<img class="dcliente"')
+       and holders(clean) == ["cl/engagements/ws1/.gekko-web/logo-cliente"] and not any(c.decode() in after[2] for c in canaries) and not markup_problems(after[2], script=True)
+       and 'value="quitar"' in after[2] and len(box_imgs) == 1 and base64.b64decode(box_imgs[0]) == clean and f"Logo del cliente SHA-256: <code>{hashlib.sha256(stored).hexdigest()}</code>" in after[2],
+       "uploading a PNG with a tEXt canary stores only its clean copy (0600 in a 0700 folder) under that workspace; the preview cover shows one fixed <img class=dcliente> with the clean bytes, Procedencia gives its sha256")
+    one_logo = re.search(r'id="identidad-p"( open)?><summary>.*?<span class="chip">([^<]+)</span>', after[2])
+    ok("REQ-RPT-021", one_logo and one_logo.groups() == (None, "Gekko + cliente"),
+       f"with the client's logo stored the Identidad chip says «Gekko + cliente» (spec 029 D9: fixed words) and the panel stays closed: {one_logo and one_logo.groups()}")
+    other = page("ws2")
+    after_downloads = downloads()
+    sha_logo = hashlib.sha256(stored).hexdigest()
+    html_out, print_out, md_out = after_downloads["html"], after_downloads["imprimir"], after_downloads["md"]
+    style = re.search(r"<style>(.*?)</style>", html_out[2], re.S).group(1)
+    ok("REQ-RPT-073", all(r[0] == 200 for r in after_downloads.values()) and 'class="dcliente"' in html_out[2] and html_out[2] == print_out[2]
+       and f'alt="Logo del cliente"' in html_out[2] and base64.b64encode(clean).decode() in html_out[2] and style.count(CLIENT_CSS) == 1 and CLIENT_CSS in CSS
+       and md_out[2] == before_md and "dcliente" not in md_out[2] and base64.b64encode(clean).decode() not in md_out[2]
+       and 'class="dcliente"' not in other[2] and 'class="dcliente"' not in downloads("ws2")["html"][2] and CLIENT_CSS not in re.search(r"<style>(.*?)</style>", downloads("ws2")["html"][2], re.S).group(1)
+       and f"sha256-{base64.b64encode(hashlib.sha256(style.encode()).digest()).decode()}" in html_out[2].replace("&#x27;", "")
+       and f"sha256-{base64.b64encode(hashlib.sha256(style.encode()).digest()).decode()}" in print_out[1]["content-security-policy"].replace("'", "")
+       and all(ALLOWED_IMG.fullmatch(tag) for tag in re.findall(r"<img\b[^>]*>", html_out[2])),
+       "the .html and .imprimir carry the same fixed <img class=dcliente> and CLIENT_CSS (once, hashed in their CSP); the .md is the one of before; another workspace shows none")
+    en = request("/w/ws1/reporte.html", urlencode({"tipo": "tecnico", "idioma": "en", "ledger": read_ledger(root, "ws1").digest, "borrador": "ninguno", "logo_cliente": sha_logo}))
+    ok("REQ-RPT-007", 'alt="Client logo"' in en[2] and en[0] == 200,
+       "the English cover names the client's logo «Client logo»")
+    # pins: a logo that changes between showing and downloading is a 409 without a file; «ninguno» pins a page shown before the upload
+    link_pin = [parse_qs(urlsplit(link).query).get("logo_cliente") for link in re.findall(r'href="(/w/ws1/reporte\.[a-z]+\?[^"]+)"', html.unescape(after[2]))]
+    stale_old = [request(*(re.search(r'href="(/w/ws1/reporte\.' + ext + r'\?[^"]+)"', html.unescape(before[2])).group(1).split("?", 1))) for ext in ("md", "html", "imprimir")]
+    unpinned = request("/w/ws1/reporte.html", urlencode({"tipo": "tecnico", "idioma": "es", "ledger": read_ledger(root, "ws1").digest, "borrador": "ninguno"}))
+    ok("REQ-RPT-052", link_pin == [[sha_logo]] * 3 and all(r[0] == 409 and "content-disposition" not in r[1] for r in stale_old) and unpinned[0] == 200 and 'class="dcliente"' in unpinned[2],
+       "the three links pin the logo's sha256; links shown before the upload (pin «ninguno») are 409 without a file; an unpinned link takes the current logo")
+    # replacing and removing
+    jpg = send({**fields_of("subir")}, [jpeg])
+    replaced = store.read_bytes()
+    removed = send({**fields_of("quitar")})
+    back = downloads()
+    ok("REQ-RPT-073", jpg[0] == 303 and replaced == strip_image_metadata(jpeg) and not any(c in replaced for c in canaries) and removed[0] == 303 and not store.exists()
+       and back["html"][2] == before_downloads["html"][2] and back["imprimir"][2] == before_downloads["imprimir"][2] and back["md"][2] == before_md and 'class="dcliente"' not in page()[2],
+       "a second upload replaces the file (clean JPEG); removing it gives back the cover, the .html and the .imprimir of before, byte for byte")
+    # AC2 rejections: nothing written, the cause named, the page redrawn with its report
+    def refused(label, status, needle, fields=None, files=None, accion="subir"):
+        state, base = tree(), {**fields_of(accion), **(fields or {})}
+        out = send(base, [png] if files is None and accion == "subir" else files or [])
+        shown = "".join(re.findall(r'<p class="notice" role="alert">(.*?)</p>', out[2]))
+        mine = (out[2].split('id="id-cliente"') + [""])[1].split("</div></details>")[0]
+        inside = "".join(re.findall(r'<p class="notice" role="alert">(.*?)</p>', mine))
+        return (out[0] == status and needle in shown and "No se guardó nada" in shown and shown == inside and ('<details class="id-change" open>' in mine or "Elegir imagen" in mine)
+                and tree() == state and not store.exists() and "Configuración del reporte" in out[2]), (label, out[0], shown[:100])
+    cases = [refused("no es imagen", 422, "formato no admitido", files=[b"GIF89a" + b"x" * 40]), refused("sobre el tope", 422, "límite", files=[png + b"\0" * IMAGE_MAX_BYTES]),
+             refused("lado 2049", 422, "Logo del cliente", files=[selftest_png(2049, 1)]), refused("dos archivos", 422, "solo archivo", files=[png, png]), refused("sin archivo", 422, "solo archivo", files=[]),
+             refused("campo desconocido", 422, "desconocido", {"extra": "x"}), refused("campo repetido", 422, "repetido", {"idioma": ["es", "en"]}),
+             refused("visto mal formado", 422, "huella", {"visto": "xyz"}, files=[png])]
+    # the signature binds `visto`: forge a ticket for the malformed one
+    forged_seen = send({**fields_of("subir"), "visto": "xyz", "ficha": ticket(ctx, "logo-cliente", "subir", "ws1", "xyz")}, [png])
+    ok("REQ-RPT-073", all(c[0] for c in cases[:-1]) and forged_seen[0] == 422 and not store.exists(),
+       f"a text that is not an image, over the cap, 2049 px wide, two files, none, an unknown or repeated field, a malformed hash, or a file when removing: 422, nothing written {[c[1] for c in cases if not c[0]]}")
+    refused_page = send({**fields_of("subir")}, [b"GIF89a" + b"x" * 40])
+    ok("REQ-RPT-021", refused_page[0] == 422 and '<details class="bloque" id="identidad-p" open><summary>' in refused_page[2] and not store.exists(),
+       "a refused client upload draws the page with «Identidad del reporte» open (the refusal sits in its slot)")
+    # AC3: CSRF
+    send({**fields_of("subir")}, [png])
+    quitar_file = send({**fields_of("quitar")}, [png])
+    state, seen_now = tree(), fields_of("quitar")["visto"]
+    mint = lambda accion, ws="ws1", seen=seen_now: ticket(ctx, "logo-cliente", accion, ws, seen)
+    tries = []
+    for accion in ("subir", "quitar"):
+        base = fields_of(accion)
+        other = "quitar" if accion == "subir" else "subir"
+        files = [png] if accion == "subir" else []
+        tries += [send({k: v for k, v in base.items() if k != "ficha"}, files)[0], send({**base, "ficha": "0" * 64}, files)[0], send({**base, "ficha": mint(other)}, files)[0],
+                  send({**base, "ficha": mint(accion, "ws2")}, files)[0], send({**base, "ficha": mint(accion, seen="ninguno")}, files)[0], send({**base, "ficha": ticket(ctx, "galeria", "ws1")}, files)[0]]
+        tries += [send(base, files, site=s)[0] for s in ("cross-site", "same-site", "none")] + [send(base, files, host="evil.test:4986")[0]]
+    methods = [request("/w/ws1/reporte/logo-cliente", method=m)[0] for m in ("PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")]
+    ok("REQ-RPT-073", quitar_file[0] == 422 and set(tries) == {403} and tree() == state and store.read_bytes() == clean and methods == [405] * 5 and request("/w/ws1/reporte/logo-cliente")[0] == 404
+       and send({**fields_of("subir"), "tipo": "nope"}, [png])[0] == 400 and send({**fields_of("subir"), "accion": "otra"}, [png])[0] == 400 and send({**fields_of("subir")}, [png], ws="zz")[0] == 404
+       and body_limit("/w/ws1/reporte/logo-cliente", "multipart/form-data; boundary=x") == BRAND_MAX_BODY and body_limit("/w/ws1/reporte/logo-cliente") == MAX_BODY,
+       "without a ticket, with a false one, one of the other action, workspace or file, or of another kind, from a foreign origin or Host: 403 and nothing written; GET is 404, other methods 405, a bad tipo or action 400")
+    stale_fields = fields_of("quitar")
+    store.write_bytes(strip_image_metadata(jpeg))  # another tab (or another process) replaced the file after the form was shown
+    stale_remove = send(stale_fields)
+    stale_upload = send({**fields_of("subir"), "visto": stale_fields["visto"], "ficha": mint("subir", seen=stale_fields["visto"])}, [png])
+    in_client = lambda out: (" ".join(re.findall(r'<p class="notice" role="alert">(.*?)</p>', (out[2].split('id="id-cliente"') + [""])[1].split("</section>")[0])),
+                             " ".join(re.findall(r'<p class="notice" role="alert">(.*?)</p>', out[2])))
+    ok("REQ-RPT-073", stale_remove[0] == stale_upload[0] == 409 and all("cambió" in in_client(o)[0] and in_client(o)[0] == in_client(o)[1] for o in (stale_remove, stale_upload))
+       and store.read_bytes() == strip_image_metadata(jpeg),
+       "a logo changed after the form was shown makes upload and remove a 409 with the page showing the current one; nothing is written")
+    # a planted logo (not clean, or a link): a notice, never an image, a 409 in the three downloads; the form can still replace it
+    store.write_bytes(png)
+    planted = page()
+    planted_dls = [request(f"/w/ws1/reporte.{ext}", urlencode({"tipo": "tecnico", "idioma": "es", "ledger": read_ledger(root, "ws1").digest, "borrador": "ninguno"})) for ext in ("md", "html", "imprimir")]
+    ok("REQ-RPT-073", planted[0] == 200 and "El logo del cliente no es válido" in planted[2] and 'class="dcliente"' not in planted[2] and not any(c.decode() in planted[2] for c in canaries)
+       and all(r[0] == 409 and "content-disposition" not in r[1] and not any(c.decode() in r[2] for c in canaries) for r in planted_dls)
+       and "Markdown SHA-256: <code>no disponible</code>" in planted[2] and "HTML SHA-256: <code>no disponible</code>" in planted[2],
+       "a client logo planted with a tEXt canary is a notice on the page, no image anywhere and a 409 in the .md, .html and .imprimir")
+    planted_id = re.search(r'id="identidad-p"( open)?><summary>.*?<span class="chip">([^<]+)</span>', planted[2])
+    planted_prov = re.search(r'popovertarget="procedencia"[^>]*aria-label="Integridad y procedencia · ([^"]+)">.*?<span class="chip">([^<]+)</span>', planted[2])  # spec 029 D6: the drawer's trigger
+    ok("REQ-RPT-021", planted_id and planted_id.groups() == (" open", "Revisar") and planted_prov and planted_prov.groups() == ("No disponible", "No disponible"),
+       "a planted client logo opens «Identidad del reporte» with the chip «Revisar» (spec 029 D9; its notice is inside) and «Integridad y procedencia» says «No disponible» (no download hash)")
+    healed = send({**fields_of("subir")}, [jpeg])
+    store.unlink()
+    store.symlink_to(tmp / "victima")
+    (tmp / "victima").write_text("INTACTO")
+    linked = page()
+    through = send({**fields_of("subir")}, [png])
+    ok("REQ-RPT-073", healed[0] == 303 and "no es un archivo regular" in linked[2] and through[0] == 409 and (tmp / "victima").read_text() == "INTACTO" and store.is_symlink(),
+       "the form replaces a planted logo with its clean copy; a link planted in its place is a notice and a 409, its target is never read or written")
+    store.unlink()
+    store.write_bytes(b"\0" * (IMAGE_MAX_BYTES + 1))  # over the cap and a FIFO: a notice, a 409 on upload, no remove form; the operator deletes it by hand (REQ-RPT-073 Límite)
+    big_page, big_up = page(), send({**fields_of("subir")}, [png])
+    big_kept = store.stat().st_size == IMAGE_MAX_BYTES + 1
+    store.unlink()
+    os.mkfifo(store)
+    fifo_page, fifo_up = page(), send({**fields_of("subir")}, [png])
+    fifo_kept = stat.S_ISFIFO(store.lstat().st_mode)
+    store.unlink()
+    ok("REQ-RPT-073", all(p[0] == 200 and "no es válido" in p[2] and 'class="dcliente"' not in p[2] and 'value="quitar"' not in p[2] for p in (big_page, fifo_page))
+       and big_up[0] == fifo_up[0] == 409 and big_kept and fifo_kept,
+       "a logo over the cap or a FIFO is a notice with no image and no remove form, an upload over it is a 409 that leaves it as it was; only a regular file under the cap can be changed or removed from the form")
+    ok("REQ-RPT-054", len(CSS.encode()) <= CSS_MAX_BYTES and hashlib.sha256(PAGE_JS.encode()).hexdigest() == PINNED_PAGE_SHA256,
+       f"the page CSS stays within {CSS_MAX_BYTES} bytes ({len(CSS.encode())}) with CLIENT_CSS, and PAGE_JS is the pinned one")
+    os.environ["XDG_CONFIG_HOME"] = outer_library
+
+
+
+def selftest_brand_library_web(ok, tmp: Path) -> None:
+    """Spec 027 T12 (D10, D11): the issuer library is written from «Identidad del reporte» by POST /w/<ws>/reporte/marca (upload, delete); /marcas is gone
+    (REQ-RPT-072, -009, -019, -071, -007, -058)."""
+    root = tmp / "bl"
+    ctx = Ctx(root, 4987, True)
+    outer_library = os.environ["XDG_CONFIG_HOME"]
+    (tmp / "xdg-bl").mkdir()
+    os.environ["XDG_CONFIG_HOME"] = str(tmp / "xdg-bl")
+    assert tmp in brand_root().parents
+    row = {"id": "F-1", "title": "Hallazgo de prueba", "severity": "high", "status": "confirmed", "corroboration": "sig", "target": "lab", "summary": "s"}
+    ws = make_workspace(root, "ws-a", [row])
+    make_workspace(root, "ws-b", [row])
+    library = brand_root() / "gekko" / "marcas"
+    png = selftest_png(1, 1, chunks=((b"tEXt", b"T4-PNG-CANARY"),))
+    jpeg = selftest_jpeg(1, 1, segmentos=((0xe1, b"T4-JPEG-CANARY"),))
+    BASE = "/w/ws-a/reporte/marca"
+    QUERY = "tipo=tecnico&idioma=es"
+
+    def request(path, query="", method="GET", body=b"", ctype="", extra=None, site="same-origin", host=None, use=None):
+        headers = {"Host": host or f"127.0.0.1:{ctx.port}", **({"Sec-Fetch-Site": site} if site else {}), **({"Content-Type": ctype} if ctype else {}), **(extra or {})}
+        status, answered, answer = respond(method, path, query, headers, use or ctx, body)
+        return status, {k.lower(): v for k, v in answered}, answer.decode("utf-8", "replace")
+
+    def multipart(parts):
+        out = b""
+        for part in parts:
+            if len(part) == 2:
+                out += f'--XBX\r\nContent-Disposition: form-data; name="{part[0]}"\r\n\r\n'.encode() + part[1].encode() + b"\r\n"
+            else:
+                out += f'--XBX\r\nContent-Disposition: form-data; name="{part[0]}"; filename="{part[1]}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode() + part[2] + b"\r\n"
+        return out + b"--XBX--\r\n"
+
+    def send(fields, files=(), path=BASE, **more):
+        parts = [(k, v) for k, vs in fields.items() for v in (vs if isinstance(vs, list) else [vs])] + [("archivo", "logo.bin", data) for data in files]
+        return request(path, method="POST", body=multipart(parts), ctype="multipart/form-data; boundary=XBX", **more)
+
+    report = lambda ws_="ws-a", query=QUERY: request(f"/w/{ws_}/reporte", query)
+    slot = lambda text, which: (text.split('id="id-emisor"')[1].split('id="id-cliente"')[0] if which == "emisor" else text.split('id="id-cliente"')[1].split("</section>")[0])
+    notes = lambda chunk: re.findall(r'<p class="notice" role="alert">(.*?)</p>', chunk)
+
+    def forms(text, accion, ident=None, ws_="ws-a"):
+        return [f for f in forms_of(text).forms if f["action"] == f"/w/{ws_}/reporte/marca" and f["fields"].get("accion") == accion and f["fields"].get("id") == ident]
+
+    def fresh(accion, ident=None, ws_="ws-a"):
+        found = forms(report(ws_)[2], accion, ident, ws_)
+        assert len(found) == 1, (accion, ident)
+        return {k: v for k, v in found[0]["fields"].items() if k != "archivo"}  # the file input is no text part
+
+    def make(name="Marca <b>&\"uno", extra=None, files=None, **more):
+        return send({**fresh("subir"), "nombre": name, **(extra or {})}, [png] if files is None else files, **more)
+
+    def library_state():
+        names = sorted(p.name for p in library.iterdir()) if library.is_dir() else []
+        return names, [(library / n).read_bytes() for n in names if (library / n).is_file()], (ws / "findings.jsonl").read_bytes(), sorted(p.name for p in ws.rglob("*"))
+
+    ids = lambda: sorted(load_brands()[0])
+    brand_sha = lambda i: load_brands()[0][i].sha256
+    canaries = ("T4-PNG-CANARY", "T4-JPEG-CANARY")
+    form_depth = lambda text: max(accumulate((1 if m == "<form" else -1 for m in re.findall(r"<form\b|</form>", text)), initial=0))
+
+    # GET: «Identidad del reporte» is a sibling of #borrador with its two slots, the upload form with the hooks of spec 025, and nothing created on disk
+    empty = report()
+    section = IDENTITY_SECTION.search(empty[2])
+    draft_end = empty[2].index("</form>", empty[2].index('<form id="borrador"'))
+    upload_form = forms(empty[2], "subir")
+    file_tag = re.search(r'<input type="file" name="archivo"[^>]*>', slot(empty[2], "emisor")).group(0)
+    ok("REQ-RPT-072", empty[0] == 200 and section is not None and empty[2].index('id="identidad"') > draft_end and form_depth(empty[2]) == 1
+       and slot(empty[2], "emisor").count('class="id-box"') == 1 and "Logo del emisor" in empty[2] and "Logo del cliente" in empty[2] and empty[2].count(ID_HINT) == 2
+       and len(upload_form) == 1 and 'enctype="multipart/form-data" data-guard' in re.search(r'<form class="id-up" method="post" action="/w/ws-a/reporte/marca"[^>]*>', empty[2]).group(0)
+       and 'data-max-archivos="1"' in file_tag and f'data-max-bytes="{IMAGE_MAX_BYTES}"' in file_tag and " required" in file_tag
+       and 'class="dlogo"' in slot(empty[2], "emisor") and not (brand_root() / "gekko").exists(),
+       "GET of the report draws «Identidad del reporte» as a sibling of #borrador (no nested form), two slots with their box and hint, the upload form with its hooks (data-guard, one file, the cap), Gekko in the box, and creates nothing on disk")
+    ok("REQ-RPT-071", empty[1]["content-security-policy"] == CSP_JS and strip_page_js(empty[2]).count("<script") == 0 and empty[2].endswith(f"<script>{PAGE_JS}</script></body></html>")
+       and not markup_problems(empty[2], script=True) and "connect-src" not in empty[1]["content-security-policy"],
+       "the report page carries exactly the pinned script and CSP_JS, nothing else")
+    # AC1: upload with PNG (tEXt canary) and JPEG (COM canary): 303 back to the report, one new file per brand, only nombre and logo, clean, no canary, nothing chosen
+    first = make()
+    assert first[0] == 303, (first[0], notes(first[2]))
+    first_ids = ids()
+    second = make("Segunda", None, [jpeg])
+    both = ids()
+    files_ok = all(re.fullmatch(r"[0-9a-f]{16}\.json", n) and stat.S_IMODE((library / n).stat().st_mode) == 0o600 for n in os.listdir(library))
+    id_one = first_ids[0]
+    id_two = next(i for i in both if i != id_one)
+    saved_one = json.loads((library / f"{id_one}.json").read_text())
+    saved_two = json.loads((library / f"{id_two}.json").read_text())
+    clean = lambda raw: base64.b64decode(raw)
+    listing = report()
+    ok("REQ-RPT-072", first[0] == second[0] == 303 and first[1]["location"] == "/w/ws-a/reporte?tipo=tecnico&idioma=es" and len(first_ids) == 1 and len(both) == 2 and files_ok
+       and stat.S_IMODE(library.stat().st_mode) == 0o700 and saved_one["nombre"] == 'Marca <b>&"uno' and list(saved_one) == ["nombre", "logo"] and list(saved_two) == ["nombre", "logo"]
+       and clean(saved_one["logo"]) == strip_image_metadata(png) != png and strip_image_metadata(clean(saved_one["logo"])) == clean(saved_one["logo"])
+       and clean(saved_two["logo"]) == strip_image_metadata(jpeg)
+       and not any(c.encode() in (library / f"{i}.json").read_bytes() or c.encode() in clean(json.loads((library / f"{i}.json").read_text())["logo"]) for i in both for c in canaries)
+       and not (ws / ".gekko-web").exists(),
+       "uploading a PNG (tEXt canary) and a JPEG (COM canary) is a 303 to the report; one new <16 hex>.json each (0600 in a 0700 folder) with only nombre and logo, the clean logo, no canary, cleaning again changes nothing; no choice or draft is written")
+    chosen_slot = slot(listing[2], "emisor")
+    imgs = re.findall(r'<img class="dmarca" src="data:(image/png|image/jpeg);base64,([A-Za-z0-9+/=]+)" alt="([^"<>]*)">', chosen_slot)
+    ok("REQ-RPT-007", len(imgs) == len(re.findall(r"<img\b", chosen_slot)) == 2 and {i[2] for i in imgs} == {""}
+       and all(esc(n) in chosen_slot for n in ('Marca <b>&"uno', "Segunda")) and "<b>&" not in listing[2]
+       and not any(c in listing[2] for c in canaries) and not markup_problems(listing[2], script=True)
+       and all(i in listing[2] for i in both),
+       "the list of «Cambiar» draws each brand as the one fixed <img class=dmarca alt=\"\"> (clean bytes), its name as escaped text, and no canary")
+    # no edit: `editar` is a 400 that writes nothing; neither is any other action
+    before_bad = library_state()
+    edit_try = send({**fresh("borrar", id_one), "accion": "editar", "nombre": "Uno editado"})
+    other_try = send({**fresh("subir"), "accion": "crear"})
+    ok("REQ-RPT-072", edit_try[0] == other_try[0] == 400 and library_state() == before_bad,
+       "`accion=editar` (or any action but subir and borrar) is a 400 and writes nothing: renaming is upload again and delete the old one")
+    # AC2: every invalid value is a 422 in plain Spanish inside the issuer's slot (with «Cambiar» open and the typed name kept), nothing outside it, library and workspace identical
+    def refused(label, status, needle, fields=None, files=None, kept=None, again=None, **more):
+        state = library_state()
+        out = send({**fresh("subir"), "nombre": "Valida", **(fields or {})}, [png] if files is None else files, **more)
+        inside, outside = " ".join(notes(slot(out[2], "emisor"))), " ".join(notes(out[2].replace(slot(out[2], "emisor"), "")))
+        again_ok = again is None or (("Vuelve a elegir el archivo" in inside) == again)
+        return (out[0] == status and needle in inside and "No se guardó nada" in inside and not outside and '<details class="id-change" open>' in slot(out[2], "emisor")
+                and library_state() == state and (kept is None or esc(kept) in slot(out[2], "emisor")) and again_ok), (label, out[0], inside[:140], outside[:80])
+    big_side = selftest_png(2049, 1)
+    cases = [refused("nombre vacío", 422, "El nombre debe tener entre 1 y 120", {"nombre": ""}, again=True), refused("nombre 121", 422, "El nombre debe tener entre 1 y 120", {"nombre": "n" * 121}),
+             refused("salto", 422, "El nombre debe tener", {"nombre": "a\nb"}), refused("U+2028", 422, "El nombre debe tener", {"nombre": "a\u2028b"}), refused("control", 422, "El nombre debe tener", {"nombre": "a\x07b"}),
+             refused("pie_es de la 021", 422, "desconocido", {"pie_es": "a"}, kept="Valida", again=True), refused("pie_en de la 021", 422, "desconocido", {"pie_en": "b"}), refused("color de la 021", 422, "desconocido", {"color": "#2b5d8c"}), refused("color sin contraste", 422, "desconocido", {"color": "#ffffff"}),
+             refused("color inyectado", 422, "desconocido", {"color": "#000000;}body{"}), refused("volver ya no existe", 422, "desconocido", {"volver": "/"}),
+             refused("no es imagen", 422, "El logo debe ser PNG o JPEG", files=[b"GIF89a" + b"x" * 40], again=True), refused("sobre el tope", 422, "El logo debe ser PNG o JPEG", files=[png + b"\0" * IMAGE_MAX_BYTES]),
+             refused("lado 2049", 422, "El logo debe ser PNG o JPEG", files=[big_side]), refused("dos archivos", 422, "Elige un solo archivo", files=[png, png]),
+             refused("sin archivo", 422, "Elige un solo archivo", files=[], again=False),
+             refused("campo desconocido", 422, "desconocido", {"extra": "x"}), refused("campo repetido", 422, "repetido", {"nombre": ["a", "b"]}),
+             refused("un archivo vuelve a pedirse", 422, "Vuelve a elegir el archivo", {"nombre": ""}, kept="")]
+    ok("REQ-RPT-072", all(c[0] for c in cases), f"each invalid value is 422 in plain Spanish inside the issuer's slot (Cambiar open, typed name kept, none outside it) and leaves library and workspace identical: {[c[1] for c in cases if not c[0]]}")
+    forged_id = lambda accion, ident, seen: send({"accion": accion, "id": ident, "visto": seen, "ficha": ticket(ctx, "marca", accion, "ws-a", ident, seen), "tipo": "tecnico", "idioma": "es", "nombre": "X", "confirmar": "1"}, [png] if accion == "subir" else [])
+    before = library_state()
+    odd = [forged_id("borrar", "xyz", "ninguno"), forged_id("borrar", "A" * 16, "ninguno"), forged_id("borrar", "e" * 16, "ninguno"),
+           forged_id("borrar", id_one, "no-es-sha"), forged_id("subir", id_one, "ninguno")]
+    ok("REQ-RPT-072", all(r[0] == 422 for r in odd) and library_state() == before and "la marca no existe" in odd[2][2] and "forma del módulo" in odd[0][2],
+       "an id out of form, a well-formed id never shown (visto ninguno), a malformed visto and an id on upload are 422 with nothing written")
+    ok("REQ-RPT-019", send({**fresh("subir"), "nombre": "n"}, [png], use=dataclasses.replace(ctx, too_long=True))[0] == 413 and str(BRAND_MAX_BODY) in request(BASE, method="POST", body=b"", ctype="multipart/form-data; boundary=XBX", use=dataclasses.replace(ctx, too_long=True))[2]
+       and body_limit(BASE, "multipart/form-data; boundary=x") == BRAND_MAX_BODY == IMAGE_MAX_BYTES + MAX_BODY and body_limit(BASE) == MAX_BODY and body_limit(BASE, "application/x-www-form-urlencoded") == MAX_BODY
+       and body_limit("/marcas", "multipart/form-data; boundary=x") == MAX_BODY
+       and send({**fresh("subir"), "nombre": "x" * (MAX_BODY + 1)}, [png])[0] == 413 and library_state() == before
+       and request(BASE, method="POST", body=b"nombre=x", ctype="application/x-www-form-urlencoded")[0] == 400,
+       "the route takes IMAGE_MAX_BYTES + MAX_BODY only as multipart; a body over it or a text part over MAX_BODY is 413; a urlencoded body is 400; nothing is written")
+    # AC3: CSRF in upload and delete: no ticket, a false one, one of another action, another id or another workspace; cross-site, same-site, none; a foreign Host
+    state = library_state()
+    stolen = {"subir": fresh("subir"), "borrar": fresh("borrar", id_two)}
+    def attempt(accion, ficha, **more):
+        base = {**stolen[accion], "nombre": "Ataque", "confirmar": "1"}
+        if ficha is not None:
+            base["ficha"] = ficha
+        else:
+            base.pop("ficha")
+        return send(base, [png] if accion == "subir" else [], **more)
+    forged = []
+    for accion in ("subir", "borrar"):
+        other = "borrar" if accion == "subir" else "subir"
+        ids_ = stolen[accion].get("id", ""), stolen[accion]["visto"]
+        forged += [attempt(accion, None)[0], attempt(accion, "0" * 64)[0], attempt(accion, ticket(ctx, "marca", other, "ws-a", *ids_))[0],
+                   attempt(accion, ticket(ctx, "marca", accion, "ws-b", *ids_))[0], attempt(accion, ticket(ctx, "baja", "ws-a", *ids_))[0],
+                   attempt(accion, ticket(ctx, "marca", accion, "ws-a", id_one, ids_[1]))[0] if accion == "borrar" else 403]
+        forged += [attempt(accion, stolen[accion]["ficha"], site=s)[0] for s in ("cross-site", "same-site", "none")]
+        forged.append(attempt(accion, stolen[accion]["ficha"], host="evil.test:4987")[0])
+    ok("REQ-RPT-019", set(forged) == {403} and library_state() == state,
+       "upload and delete without a ticket, with a false one, one of another action, another workspace or another id, from cross-site, same-site or none, or with a foreign Host: 403 and nothing is written")
+    methods = [request(BASE, method=m)[0] for m in ("PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")]
+    trap = [request(BASE, "accion=borrar&id=" + id_one), request("/marcas"), request("/marcas", "accion=borrar&id=" + id_one), request("/marcas", "volver=/w/ws-a/reporte")]
+    posted_old = send({**stolen["subir"], "nombre": "Vieja"}, [png], path="/marcas")
+    ok("REQ-RPT-009", methods == [405] * 5 and [t[0] for t in trap] == [404] * 4 and posted_old[0] == 405 and library_state() == state
+       and request(BASE, method="POST", body=b"", site="cross-site")[0] == 403 and safe_back("/marcas") == "/" and safe_back("/marcas?volver=/") == "/",
+       "PUT, DELETE, PATCH, HEAD and OPTIONS on the route are 405; GET on it and on /marcas (with or without accion, id or volver) is 404 and writes nothing; POST /marcas is 405; a cross-site POST is 403; safe_back never returns /marcas")
+    # the way back: tipo outside the templates is a 400; idioma with CRLF or unknown becomes «en» and no header is injected
+    bad_tipo = send({**fresh("subir"), "tipo": "nada", "nombre": "T"}, [png])
+    crlf = make("Con CRLF", extra={"idioma": "es\r\nSet-Cookie: a=b"})
+    unknown = make("Otro idioma", extra={"idioma": "fr"})
+    slashes = make("Con barras", extra={"idioma": "//evil.test/x"})
+    crlf_tipo = send({**fresh("subir"), "tipo": "tecnico\r\nX: y", "nombre": "T"}, [png])
+    ok("REQ-RPT-019", bad_tipo[0] == crlf_tipo[0] == 400 and slashes[0] == 303 and slashes[1]["location"] == "/w/ws-a/reporte?tipo=tecnico&idioma=en" and crlf[0] == unknown[0] == 303 and "\r" not in str(crlf[1]) and "set-cookie" not in crlf[1]
+       and crlf[1]["location"] == unknown[1]["location"] == "/w/ws-a/reporte?tipo=tecnico&idioma=en",
+       "the Location is built from the validated workspace, tipo (400 if unknown) and idioma (CRLF or unknown becomes en); there is no volver")
+    for leftover in sorted(set(ids()) - set(both)):
+        (library / f"{leftover}.json").unlink()
+    # 409: another tab deleted or replaced the brand after the form was shown
+    shown = fresh("borrar", id_two)
+    (library / f"{id_two}.json").write_text(json.dumps({"nombre": "Cambiada en otra pestaña", "logo": saved_two["logo"]}))
+    state = library_state()
+    stale = send({**shown, "confirmar": "1"})
+    in_slot = " ".join(notes(slot(stale[2], "emisor")))
+    outside_stale = " ".join(notes(stale[2].replace(slot(stale[2], "emisor"), "")))
+    ok("REQ-RPT-072", stale[0] == 409 and "Otra pestaña cambió o borró este logo. No se borró nada." in in_slot and not outside_stale
+       and "Cambiada en otra pestaña" in slot(stale[2], "emisor") and library_state() == state,
+       "deleting a brand another tab changed is 409 inside the issuer's slot with the current list; nothing is deleted")
+    gone_form = fresh("borrar", id_two)
+    save_brand(None, id_two, None, None, brand_sha(id_two))
+    gone = send({**gone_form, "confirmar": "1"})
+    ok("REQ-RPT-072", gone[0] == 409 and id_two not in ids() and "No se borró nada" in " ".join(notes(slot(gone[2], "emisor"))),
+       "deleting a brand another tab already deleted is 409 in the slot; nothing comes back")
+    # delete: the box is required (422 in the slot), with it the file is gone and the page goes back to the report
+    keep = fresh("borrar", id_one)
+    no_box = send({k: v for k, v in keep.items() if k != "confirmar"})  # the reader counts a checkbox as ticked: leave it out
+    removed = send({**keep, "confirmar": "1"})
+    ok("REQ-RPT-072", no_box[0] == 422 and "casilla de confirmación" in " ".join(notes(slot(no_box[2], "emisor"))) and (library / f"{id_one}.json").exists() is False and removed[0] == 303 and ids() == []
+       and removed[1]["location"].startswith("/w/ws-a/reporte?") and (brand_root() / "gekko" / "marcas").is_dir(),
+       "delete without the box is 422 in the slot; with it the file is gone and the answer is a 303 to the report")
+    # a broken file takes a cap slot: the list offers its delete form (bound to the sha256 of that file), so the operator is never stuck at 16
+    (library / f"{id_one}.json").exists()
+    for index in range(MARCAS_MAX - 1):
+        make(f"M{index}")
+    broken_id = "f" * 16
+    (library / f"{broken_id}.json").write_text("{}")
+    full = make("Dieciséis")
+    broken_forms = forms(report()[2], "borrar", broken_id)
+    gone_broken = send({**{k: v for k, v in broken_forms[0]["fields"].items() if k != "archivo"}, "confirmar": "1"}) if broken_forms else (0,)
+    after_gone = make("Dieciséis")
+    ok("REQ-RPT-072", full[0] == 422 and f"{MARCAS_MAX} logos" in " ".join(notes(slot(full[2], "emisor"))) and len(broken_forms) == 1 and gone_broken[0] == 303
+       and not (library / f"{broken_id}.json").exists() and after_gone[0] == 303,
+       "a readable broken file that fills the sixteenth slot has its own delete form in the list (confirmed, bound to its sha256); once deleted the new brand fits")
+    for leftover in library.iterdir():
+        leftover.unlink()
+    # AC17: no page names /marcas or «Administrar marcas»
+    make("Para volver")
+    pages_ = [request("/"), report(), request("/w/ws-a/"), request("/w/ws-a/galeria"), request("/w/ws-a/reporte", "tipo=ejecutivo&idioma=en"), request("/nope")]
+    ok("REQ-RPT-058", not any("/marcas" in p[2] or "Administrar marcas" in p[2] for p in pages_) and len(CSS.encode()) <= CSS_MAX_BYTES,
+       "no page (index, workspace, report, gallery, 404) links to /marcas or says «Administrar marcas»; the page CSS stays within its cap")
+    for leftover in library.iterdir():
+        leftover.unlink()
+    # AC4: a link planted in place of a brand is never followed
+    victim = tmp / "victima.json"
+    victim.write_text("INTACTO")
+    save_brand(None, None, {"nombre": "Para el enlace"}, png, "ninguno")
+    planted = ids()[0]
+    shown_planted = fresh("borrar", planted)
+    (library / f"{planted}.json").unlink()
+    (library / f"{planted}.json").symlink_to(victim)
+    link_state = library_state()
+    through_link = send({**shown_planted, "confirmar": "1"})
+    link_notes = " ".join(notes(slot(through_link[2], "emisor")))
+    ok("REQ-RPT-072", through_link[0] == 409 and victim.read_text() == "INTACTO" and "arréglalo a mano" in link_notes and str(tmp) not in through_link[2] and (library / f"{planted}.json").is_symlink()
+       and f"La marca {planted} no es válida" in " ".join(notes(slot(report()[2], "emisor"))) and library_state() == link_state,
+       "a link planted where a brand was is a notice in the slot and a 409 on delete; its target is never read or written")
+    (library / f"{planted}.json").unlink()
+    # the 17th brand
+    for n in range(MARCAS_MAX - len(ids())):
+        save_brand(None, None, {"nombre": f"Relleno {n}"}, png, "ninguno")
+    full = ids()
+    state = library_state()
+    seventeenth = make("Diecisiete")
+    ok("REQ-RPT-072", len(full) == MARCAS_MAX and seventeenth[0] == 422 and str(MARCAS_MAX) in " ".join(notes(slot(seventeenth[2], "emisor"))) and library_state() == state,
+       "the 17th brand is 422 inside the slot without writing anything")
+    os.environ["XDG_CONFIG_HOME"] = outer_library
+
+
+def selftest_brand_choice_web(ok, tmp: Path) -> None:
+    urlencode = urlencode_seq  # the forms of the pages carry repeated names (the section `orden`): a list is many pairs
+    """Spec 027 T3: the issuer brand is chosen per report in its draft; the library lives outside the workspace (REQ-RPT-058, -048, -049, -050, -057, -052)."""
+    root = tmp / "bc"
+    ctx = Ctx(root, 4988, True)
+    outer_library = os.environ["XDG_CONFIG_HOME"]  # an empty library of its own, inside tmp: the radios list exactly the brands made here
+    (tmp / "xdg-bc").mkdir()
+    os.environ["XDG_CONFIG_HOME"] = str(tmp / "xdg-bc")
+    assert tmp in brand_root().parents
+    row = {"id": "F-1", "title": "Hallazgo de prueba", "severity": "high", "status": "confirmed", "corroboration": "sig", "target": "lab", "summary": "s"}
+    wss = {name: make_workspace(root, name, [row]) for name in ("ws-a", "ws-b", "ws-c")}
+    png = selftest_png(1, 1, chunks=((b"tEXt", b"T3-PNG-CANARY"),))
+    jpeg = selftest_jpeg(1, 1, segmentos=((0xe1, b"T3-JPEG-CANARY"),))
+    id_a = save_brand(None, None, {"nombre": 'Empresa A <b>&"'}, png, "ninguno")
+    id_b = save_brand(None, None, {"nombre": "Empresa B"}, jpeg, "ninguno")
+    brand = lambda ident: load_brands()[0][ident]
+    b64 = lambda ident: base64.b64encode(brand(ident).limpio).decode()
+
+    def request(path, query="", method="GET", body=b"", raw=False):
+        status, headers, answer = respond(method, path, query, {"Host": f"127.0.0.1:{ctx.port}", "Sec-Fetch-Site": "same-origin"}, ctx, body)
+        text = answer.decode("utf-8", "replace")
+        return status, {k.lower(): v for k, v in headers}, text if raw else without_identity(text)  # T12: the section «Identidad del reporte» lists every logo; T13 rewrites this test with it
+
+    page = lambda ws, tipo="tecnico", raw=False, **more: request(f"/w/{ws}/reporte", urlencode({"tipo": tipo, "idioma": "es", **more}), raw=raw)
+
+    def save(ws, tipo="tecnico", accion="guardar", drop=(), **extra):
+        fields = {k: v for k, v in form_with(page(ws, tipo)[2], "/reporte/borrador")["fields"].items() if k not in drop}
+        return request(f"/w/{ws}/reporte/borrador", method="POST", body=urlencode({**fields, **extra, "accion": accion}).encode())
+
+    draft_of = lambda ws, tipo="tecnico": wss[ws] / ".gekko-web" / "borradores" / f"{tipo}.json"
+    choice_file = lambda ws: wss[ws] / ".gekko-web" / "marca-elegida"
+    saved_choice = lambda ws: choice_file(ws).read_text() if choice_file(ws).exists() else None
+
+    def download(ws, ext, tipo="tecnico", pin=True, **more):
+        draft_digest = read_draft(wss[ws], tipo)[1]
+        chosen = read_brand_choice(wss[ws])[0]
+        params = {"tipo": tipo, "idioma": "es", "ledger": read_ledger(root, ws).digest, "borrador": draft_digest, **more}
+        if pin:
+            params["logo"] = brand(chosen).sha256 if chosen in load_brands()[0] else "ninguno"
+        return request(f"/w/{ws}/reporte.{ext}", urlencode(params))
+
+    # the buttons of «Identidad del reporte»: (id, aria-pressed) per brand and ("", "") for «Quitar»
+    picks = lambda text: re.findall(r'<button form="borrador" type="submit" name="elegir" value="([0-9a-f]*)" formaction="/w/[^"]+/reporte/borrador#vista-previa"(?: aria-pressed="(true|false)")?', text)
+    listed = lambda pressed="": [(i, "true" if i == pressed else "false") for i in sorted((id_a, id_b))] + ([("", "")] if pressed != "" else [])  # the library lists by id; «Quitar» unless Gekko is shown
+
+    def click(ws, value, tipo="tecnico", raw=True, **extra):
+        fields = form_with(page(ws, tipo)[2], "/reporte/borrador")["fields"]
+        return request(f"/w/{ws}/reporte/borrador", method="POST", body=urlencode({**fields, "elegir": value, **extra}).encode(), raw=raw)
+    ledger_bytes = {ws: (wss[ws] / "findings.jsonl").read_bytes() for ws in wss}
+    no_data = lambda text: re.sub(r"data:image/[a-z]+;base64,[A-Za-z0-9+/=]+", "", text)
+
+    # AC5: the selector lists Gekko and the valid brands; an invalid file is named in a notice and never offered
+    first = page("ws-a")
+    first_raw = page("ws-a", raw=True)
+    first_dls = [download("ws-a", ext)[2] for ext in ("md", "html", "imprimir")]
+    cut_logo = base64.b64encode(strip_image_metadata(selftest_png(1, 1))[:-5]).decode()  # valid base64 of a truncated PNG inside an otherwise valid file
+    for bad in ('{"nombre": "Rota", "logo": "###"}', json.dumps({"nombre": "Cortada", "logo": cut_logo})):
+        (brand_root() / "gekko" / "marcas" / ("c" * 16 + ".json")).write_text(bad)
+        with_bad = page("ws-a", raw=True)
+        bad_dls = [download("ws-a", ext)[2] for ext in ("md", "html", "imprimir")]
+        (brand_root() / "gekko" / "marcas" / ("c" * 16 + ".json")).unlink()
+        ok("REQ-RPT-056", with_bad[0] == 200 and re.findall(r"<style>(.*?)</style>", with_bad[2], re.S) == [CSS] and with_bad[1]["content-security-policy"] == CSP_JS
+           and re.findall(r"<img\b", with_bad[2]) == re.findall(r"<img\b", page("ws-a", raw=True)[2]) and bad_dls == first_dls and all(len(d) > 500 for d in first_dls),
+           "an invalid library brand (undecodable or a truncated image) leaves the page <style>, its CSP and its <img> count fixed and the downloads of the other brands byte-identical")
+    ok("REQ-RPT-058", first[0] == 200 and picks(first_raw[2]) == listed() and "Empresa B" in first_raw[2] and "&lt;b&gt;" in first_raw[2] and "<b>&" not in first_raw[2]
+       and not any(t in first_raw[2] for t in ('type="radio"', "<fieldset", "<select", "Marca del emisor", "Administrar marcas"))
+       and picks(with_bad[2]) == listed() and "La marca " + "c" * 16 + " no es válida" in with_bad[2] and "La marca " + "c" * 16 not in first_raw[2]
+       and 'class="dmarca"' not in first[2],
+       "«Cambiar» offers each valid brand as a button of #borrador, none pressed and no «Quitar» (Gekko is shown); an invalid file is a notice naming its id, never a button; no fieldset, radio or select of brand")
+    # preview shows without saving, save writes the choice into the draft only
+    clicked = click("ws-a", id_a)
+    sheet_only = without_identity(clicked[2])
+    imgs = re.findall(r'<img class="dmarca" src="data:(image/png|image/jpeg);base64,([A-Za-z0-9+/=]+)" alt="([^"<>]*)">', sheet_only)
+    ok("REQ-RPT-058", clicked[0] == 200 and not draft_of("ws-a").exists() and not choice_file("ws-a").exists() and len(imgs) == len(re.findall(r"<img\b", sheet_only)) == 1
+       and imgs[0][1] == b64(id_a) and imgs[0][2] == esc(brand(id_a).nombre) and "T3-PNG-CANARY" not in clicked[2]
+       and picks(clicked[2]) == listed(id_a) and "data-sin-guardar" in clicked[2] and "<a data-descarga" not in clicked[2] and '<span class="button" aria-disabled="true" title="Guarda el borrador para exportar">' in clicked[2]
+       and f'name="marca" value="{id_a}"' in clicked[2] and not markup_problems(clicked[2], script=True)
+       and (wss["ws-a"] / "findings.jsonl").read_bytes() == ledger_bytes["ws-a"],
+       "one click on a logo is a 200 preview with that brand (one escaped, clean <img class=dmarca>, pressed, «Quitar» offered, unsaved, no download links and «Exportar PDF» disabled) and writes nothing")
+    emisor_of = lambda page: page.split('id="id-emisor"', 1)[1].split('id="id-cliente"', 1)[0]
+    confirm = '<button form="borrador" type="submit" name="accion" value="guardar">Confirmar marca</button>'
+    ok("REQ-RPT-058", emisor_of(clicked[2]).count(confirm) == 1 and "Marca sin guardar." in emisor_of(clicked[2])
+       and confirm not in first_raw[2] and "Marca sin guardar." not in first_raw[2] and "Sí, borrar" in emisor_of(first_raw[2]) and "> Confirmar<" not in first_raw[2],
+       "a picked, unsaved logo offers «Confirmar marca» in its slot (the draft's own save button); with the saved choice shown there is none; the delete box reads «Sí, borrar»")
+    id_chip = lambda text: (m := re.search(r'id="identidad-p"( open)?><summary>.*?<span class="chip">([^<]+)</span>', text)) and m.groups()
+    ws_logos = make_workspace(root, "ws-logos", [row])
+    save_brand_choice(ws_logos, id_a, "ninguno")
+    save_client_logo(ws_logos, selftest_png(40, 20), "ninguno")
+    ok("REQ-RPT-021", id_chip(clicked[2]) == (" open", "Marca propia") and id_chip(first_raw[2]) == (None, "Gekko") and id_chip(page("ws-logos", raw=True)[2]) == (None, "Marca propia + cliente"),
+       "the Identidad chip names what is shown in fixed words (spec 029 D9: «Gekko», «Marca propia», «Marca propia + cliente»); «Marca sin guardar» opens the panel, a plain GET leaves it closed")
+    both = request("/w/ws-a/reporte/borrador", method="POST", body=urlencode({**form_with(page("ws-a")[2], "/reporte/borrador")["fields"], "elegir": id_a, "accion": "guardar"}).encode())
+    saved = save("ws-a", marca=id_a)
+    ok("REQ-RPT-048", both[0] == 400 and saved[0] == 303 and saved_choice("ws-a") == id_a and (wss["ws-a"] / "findings.jsonl").read_bytes() == ledger_bytes["ws-a"]
+       and (not draft_of("ws-a").exists() or "marca" not in json.loads(draft_of("ws-a").read_text())),
+       "`elegir` together with `accion` is 400; Guardar borrador writes the choice into the workspace file `marca-elegida` and never `marca` into the draft; the ledger keeps its bytes")
+    # AC6: two reports, two brands; no election = Gekko
+    save("ws-b", marca=id_b)
+    shared = page("ws-a", "ejecutivo", raw=True)
+    outputs = {}
+    for ws, tipo in (("ws-a", "tecnico"), ("ws-b", "tecnico"), ("ws-a", "ejecutivo")):
+        outputs[(ws, tipo)] = {ext: download(ws, ext, tipo) for ext in ("md", "html", "imprimir")} | {"page": page(ws, tipo)}
+    def only(key, mine, other):
+        out = outputs[key]
+        mark = brand(mine)
+        sheet = out["page"][2]  # `request` already left out «Identidad del reporte» (it lists every brand by name): only the sheet is compared
+        return (all(out[ext][0] == 200 for ext in out) and all(b64(mine) in text and b64(other) not in text and esc(brand(other).nombre) not in text
+                                                           for text in (out["html"][2], out["imprimir"][2], sheet))
+                and esc(mark.nombre) in out["html"][2] and "acento-marca" not in out["html"][2] and "Pie A" not in out["html"][2]
+                and out["html"][2] == out["imprimir"][2] and brand(other).nombre not in out["md"][2])
+    ok("REQ-RPT-058", only(("ws-a", "tecnico"), id_a, id_b) and only(("ws-b", "tecnico"), id_b, id_a) and only(("ws-a", "ejecutivo"), id_a, id_b) and picks(shared[2]) == listed(id_a),
+       "A in one workspace, B in another (and the Executive report of the first shows A too, pressed: the choice is the workspace's): preview, .html and .imprimir carry only their own logo, name, footer and colour")
+    plain_html = download("ws-c", "html")
+    plain_expected = report_html([row], "es", "tecnico", None, "ws-c", load_templates()[0])
+    ok("REQ-RPT-052", plain_html[0] == 200 and plain_html[2] == plain_expected and GEKKO_LOGO_URL in plain_html[2] and b64(id_a) not in plain_html[2]
+       and "Marca del emisor" not in plain_html[2],
+       "with no election the .html is the bytes of the renderer without a brand (Gekko's logo)")
+    # AC7: what leaves for the client has no controls, and a brand that changes between showing and downloading is a 409
+    leaving = [outputs[("ws-a", "tecnico")][ext][2] for ext in ("html", "imprimir")]
+    shown_pin = brand(id_a).sha256
+    (brand_root() / "gekko" / "marcas" / f"{id_a}.json").write_text(json.dumps({"nombre": 'Empresa A <b>&" II', "logo": base64.b64encode(brand(id_a).limpio).decode()}), encoding="utf-8")  # another tab replaced the file (no edit exists any more: spec 027 D10)
+    edited_id = id_a
+    stale_pin = request("/w/ws-a/reporte.html", urlencode({"tipo": "tecnico", "idioma": "es", "ledger": read_ledger(root, "ws-a").digest,
+                                                          "borrador": read_draft(wss["ws-a"], "tecnico")[1], "logo": shown_pin}))
+    new_pin = download("ws-a", "html")
+    ok("REQ-RPT-057", all(not any(t in text for t in ("<input", "<form", "<label", "Marca del emisor", "Gekko (por defecto)")) for text in leaving)
+       and edited_id == id_a and brand(id_a).sha256 != shown_pin and stale_pin[0] == 409 and "content-disposition" not in stale_pin[1]
+       and new_pin[0] == 200 and "content-disposition" in new_pin[1] and brand(id_a).sha256 in page("ws-a")[2],
+       "the .html/.imprimir carry no control of the brand; the brand edited after the page was shown makes the pinned download a 409 without a file, and the new pin works")
+    # AC8: a brand deleted while chosen: the draft keeps the id, the page says so and shows Gekko, the downloads refuse
+    draft_before = choice_file("ws-a").read_bytes()
+    save_brand(None, id_a, None, None, brand(id_a).sha256)
+    gone_page = page("ws-a", raw=True)
+    gone_downloads = [download("ws-a", ext, pin=False) for ext in ("md", "html", "imprimir")]
+    ok("REQ-RPT-058", choice_file("ws-a").read_bytes() == draft_before and gone_page[0] == 200 and "ya no existe" in gone_page[2]
+       and picks(gone_page[2]) == [(id_b, "false"), ("", "")]
+       and 'class="dmarca"' not in without_identity(gone_page[2]) and b64(id_b) not in without_identity(gone_page[2]) and all(r[0] == 409 for r in gone_downloads)
+       and all("content-disposition" not in r[1] for r in gone_downloads)
+       and "Markdown SHA-256: <code>no disponible</code>" in gone_page[2] and "HTML SHA-256: <code>no disponible</code>" in gone_page[2],
+       "a deleted brand that the workspace chose stays chosen by id; the page says it is gone, shows no button pressed («Quitar» is offered) and no brand, the three downloads are 409 and Procedencia gives no hash for them")
+    kept = save("ws-a", drop=("marca",))
+    again = click("ws-a", id_a)
+    bad_form = save("ws-a", marca="xyz")
+    twice = request("/w/ws-a/reporte/borrador", method="POST", body=(urlencode({k: v for k, v in form_with(page("ws-a")[2], "/reporte/borrador")["fields"].items() if k != "marca"})
+                                                                  + f"&marca={id_b}&marca={id_b}&accion=guardar").encode())
+    ok("REQ-RPT-048", kept[0] == 303 and saved_choice("ws-a") == id_a and again[0] == 409 and "ya no existe" in again[2] and "No se guardó nada" in again[2]
+       and picks(again[2]) == [(id_b, "false"), ("", "")] and bad_form[0] == 422 and twice[0] == 422 and saved_choice("ws-a") == id_a,
+       "saving without a `marca` keeps the saved id; clicking a well-formed id that is gone is 409 with the current list; a malformed or repeated value is 422; nothing is written")
+    back_to_gekko = save("ws-a", marca="")
+    ok("REQ-RPT-058", back_to_gekko[0] == 303 and saved_choice("ws-a") == "" and download("ws-a", "html")[0] == 200
+       and GEKKO_LOGO_URL in download("ws-a", "html")[2],
+       "«Quitar» then Guardar writes an empty choice (Gekko) and the downloads work again with Gekko's logo")
+    # AC10: author by default, the CLI renders the same Markdown from the same library, Gekko does not sign
+    save("ws-b", marca=id_b)
+    preview_b = page("ws-b")
+    placeholder = re.search(r'name="autor" value="" placeholder="([^"]*)"', preview_b[2])
+    md_web = download("ws-b", "md")[2]
+    cli = subprocess.run([sys.executable, str(HERE / "findings.py"), "render", "--ledger", str(wss["ws-b"] / "findings.jsonl"), "--tipo", "tecnico", "--lang", "es"],
+                         capture_output=True, text=True, env={**os.environ})  # no --borrador: the CLI reads the workspace's choice like the web
+    save("ws-b", marca=id_b, autor="Autor propio")
+    with_author = download("ws-b", "md")[2]
+    all_outputs = [md_web, download("ws-b", "html")[2], download("ws-b", "imprimir")[2]]
+    missing = subprocess.run([sys.executable, str(HERE / "findings.py"), "render", "--ledger", str(wss["ws-b"] / "findings.jsonl"), "--tipo", "tecnico",
+                              "--borrador", str(draft_of("ws-b"))], capture_output=True, text=True, env={**os.environ, "XDG_CONFIG_HOME": str(tmp / "otra-biblioteca")})
+    ok("REQ-RPT-049", placeholder is not None and placeholder.group(1) == "Empresa B" and "Empresa B" in md_web and "Autor propio" in with_author
+       and all("gekko" not in no_data(out).casefold() for out in all_outputs[1:]) and "gekko" not in md_web.casefold(),
+       "with a brand the default author (and the placeholder of «Autor») is its name, a typed author wins, and neither the Markdown nor the downloads say gekko")
+    cli_now = subprocess.run([sys.executable, str(HERE / "findings.py"), "render", "--ledger", str(wss["ws-b"] / "findings.jsonl"), "--tipo", "tecnico", "--lang", "es",
+                              "--borrador", str(draft_of("ws-b"))], capture_output=True, text=True, env={**os.environ})
+    ok("REQ-RPT-049", cli.returncode == 0 and cli_now.returncode == 0 and cli_now.stdout == with_author and cli.stdout == md_web
+       and missing.returncode != 0 and not missing.stdout and "no existe" in missing.stderr,
+       "`findings.py render --tipo --borrador` reads the same library and gives the web's Markdown byte for byte; with another library the chosen brand is an error, not another brand")
+    # D6 (T13): the choice file seen rides in the ticket; another tab's change is a 409 that writes nothing; a legacy draft's `marca` shows until the choice is saved
+    fields_c = form_with(page("ws-c")[2], "/reporte/borrador")["fields"]
+    save_brand_choice(wss["ws-c"], id_a, "ninguno")  # another tab chose A after the page was shown
+    stale_choice = request("/w/ws-c/reporte/borrador", method="POST", body=urlencode({**fields_c, "marca": id_b, "accion": "guardar", "resumen": "TEXTO-TECLEADO"}).encode(), raw=True)
+    forged_seen = request("/w/ws-c/reporte/borrador", method="POST", body=urlencode({**fields_c, "visto_marca": "0" * 64, "accion": "guardar"}).encode())
+    ok("REQ-RPT-048", stale_choice[0] == 409 and "La marca elegida cambió" in stale_choice[2] and "TEXTO-TECLEADO" in stale_choice[2] and saved_choice("ws-c") == id_a
+       and not draft_of("ws-c").exists() and forged_seen[0] == 403,
+       "a save whose `visto_marca` is not the choice file now is a 409 with the typed text kept and nothing written; a `visto_marca` the ticket does not sign is 403")
+    wss["ws-d"] = make_workspace(root, "ws-d", [row])
+    save_draft(wss["ws-d"], "tecnico", json.dumps({"marca": id_b}).encode(), "ninguno", load_templates()[0])  # a draft from before the amendment
+    legacy = page("ws-d", raw=True)
+    legacy_dl = download("ws-d", "md", pin=False)  # the file is absent: no pin to read
+    legacy_save = save("ws-d")
+    ok("REQ-RPT-049", picks(legacy[2]) == [(id_b, "true"), ("", "")] and legacy_dl[0] == 200 and "Empresa B" in legacy_dl[2] and legacy_save[0] == 303 and saved_choice("ws-d") == id_b
+       and "marca" not in json.loads(draft_of("ws-d").read_text()),
+       "a draft with an older `marca` and no choice file shows and downloads that brand; saving moves it to the workspace file and the draft is written without it")
+    choice_file("ws-c").write_text("xyz")  # a planted file with no valid identifier
+    planted = page("ws-c", raw=True)
+    planted_dl = [download("ws-c", ext, pin=False) for ext in ("md", "html", "imprimir")]
+    ok("REQ-RPT-058", planted[0] == 200 and "La marca elegida no es válida" in planted[2] and all(not pressed == "true" for _, pressed in picks(planted[2])) and ("", "") in picks(planted[2])
+       and 'class="dmarca"' not in without_identity(planted[2]) and all(r[0] == 409 for r in planted_dl) and choice_file("ws-c").read_text() == "xyz",
+       "a choice file with no valid identifier is a notice, Gekko on the sheet, no button pressed, «Quitar» offered and the three downloads are 409; the page writes nothing")
+    os.environ["XDG_CONFIG_HOME"] = outer_library
+
+
+def selftest_figure_sizes_web(ok, tmp: Path) -> None:
+    urlencode = urlencode_seq  # the forms of the pages carry repeated names (the section `orden`): a list is many pairs
+    """Spec 026 (WS part): the size of each capture lives in the report draft, keyed by sha256, and the downloads draw it (REQ-RPT-048, REQ-RPT-064)."""
+    root = tmp / "sz"
+    ctx = Ctx(root, 4986, True)
+    ws = make_workspace(root, "S", [])
+    ledger = ws / "findings.jsonl"
+    a, b, c = [e.sha256 for e in gallery_upload(ledger, prepare_images([selftest_png(31, 31), selftest_png(32, 32), selftest_png(33, 33)]))]
+    rec = lambda sha: {"sha256": sha, "type": "image/png", "estado": "confirmed", "added": "2026-11-18T00:00:00Z", "via": "web"}
+    base = {"title": "t", "severity": "high", "target": "lab", "summary": "s"}
+    confirmed = {**base, "status": "confirmed", "corroboration": "sig"}
+    ledger.write_text("".join(json.dumps(r) + "\n" for r in [
+        {"id": "F-1", **confirmed, "evidence": {"command": "c", "screenshots": [rec(a), rec(b)]}},
+        {"id": "F-2", **confirmed, "evidence": {"command": "c", "screenshots": [rec(a)]}},
+        {"id": "F-3", **base, "status": "hypothesis", "evidence": {"command": "c", "screenshots": [rec(c)]}}]))
+    draft_file = ws / ".gekko-web" / "borradores" / "tecnico.json"
+
+    def request(path, query="", method="GET", body=b""):
+        status, headers, answer = respond(method, path, query, {"Host": f"127.0.0.1:{ctx.port}", "Sec-Fetch-Site": "same-origin"}, ctx, body)
+        return status, {k.lower(): v for k, v in headers}, answer.decode("utf-8", "replace")
+
+    page = lambda tipo="tecnico", **more: request("/w/S/reporte", urlencode({"tipo": tipo, "idioma": "es", **more}))
+
+    def save(sizes=(), accion="guardar", tipo="tecnico", **extra):
+        fields = {k: v for k, v in form_with(page(tipo)[2], "/reporte/borrador")["fields"].items() if not k.startswith("tamano-")}
+        pairs = list({**fields, **extra, "accion": accion}.items()) + [(f"tamano-{sha}", size) for sha, size in sizes]
+        return request("/w/S/reporte/borrador", method="POST", body=urlencode(pairs).encode())
+
+    def download(ext, tipo="tecnico"):
+        return request(f"/w/S/reporte.{ext}", urlencode({"tipo": tipo, "idioma": "es", "ledger": read_ledger(root, "S").digest,
+                                                          "borrador": read_draft(ws, tipo)[1]}))
+
+    classes = lambda text: re.findall(r'<figure class="fig (f-[pmg])">', text)
+    saved_sizes = lambda: json.loads(draft_file.read_text())["tamanos"]
+    ledger_bytes = ledger.read_bytes()
+    plain = {ext: download(ext) for ext in ("md", "html", "imprimir")}
+    ok("REQ-RPT-064", classes(plain["html"][2]) == ["f-g"] * 3 and plain["imprimir"][2] == plain["html"][2],
+       "with no draft every figure is grande (the default)")
+    saved = save([(a, "pequeña"), (b, "mediana")])
+    ok("REQ-RPT-048", saved[0] == 303 and saved_sizes() == {a: "pequeña", b: "mediana"} and ledger.read_bytes() == ledger_bytes,
+       "Guardar borrador writes the sizes under `tamanos` of the draft and never touches the ledger")
+    after = {ext: download(ext) for ext in ("md", "html", "imprimir")}
+    ok("REQ-RPT-064", classes(after["html"][2]) == ["f-p", "f-m", "f-p"] and after["imprimir"][2] == after["html"][2] and after["md"][2] == plain["md"][2]
+       and all(r[0] == 200 for r in after.values()) and not any(t in after[ext][2] for ext in ("html", "imprimir") for t in ("tamano-", "<input", "<form", "<label")) and not markup_problems(after["html"][2]),
+       "the .html and the .imprimir draw each figure with the class of its saved size (the same capture, the same size, in every finding) and the .md does not change")
+    save([(a, "grande"), (b, "mediana")])
+    ok("REQ-RPT-048", saved_sizes() == {b: "mediana"}, "grande is the default: it is not stored")
+    old_tab = {k: v for k, v in form_with(page()[2], "/reporte/borrador")["fields"].items() if not k.startswith("tamano-")}
+    save([(a, "pequeña"), (b, "mediana")])  # another tab
+    stale = request("/w/S/reporte/borrador", method="POST", body=urlencode(list({**old_tab, "resumen": "T1", "accion": "guardar"}.items())
+                                                                         + [(f"tamano-{a}", "grande"), (f"tamano-{b}", "mediana")]).encode())
+    ok("REQ-RPT-048", stale[0] == 409 and f"Tamaños guardados vigentes: {a[:12]}: pequeña" in stale[2] and f"{b[:12]}: mediana" not in stale[2]
+       and saved_sizes() == {a: "pequeña", b: "mediana"},
+       "a save refused as stale names the sizes another tab saved that differ from the ones sent, and writes nothing")
+    save([(b, "mediana")])
+    before_bad = draft_file.read_bytes()
+    bad = {"valor fuera de lista": [(a, "enorme")], "nombre fuera de forma": [("../x", "grande")], "mayúsculas": [(a.upper(), "grande")],
+           "repetido": [(a, "grande"), (a, "mediana")], "captura de una fila no incluida": [(c, "grande")], "sha ajeno": [("f" * 64, "grande")]}
+    results = {}
+    for label, sizes in bad.items():
+        answer = save(sizes, resumen="RESUMEN-TECLEADO")
+        results[label] = (answer[0], draft_file.read_bytes() == before_bad and ledger.read_bytes() == ledger_bytes, "RESUMEN-TECLEADO" in answer[2] and "tamaño" in answer[2])
+    executive = save([(a, "grande")], tipo="ejecutivo")
+    ok("REQ-RPT-048", all(r == (422, True, True) for r in results.values()) and executive[0] == 422 and not draft_file.with_name("ejecutivo.json").exists(),
+       f"a size outside the list, a field out of form or repeated, a capture of a row that is not included or foreign, or any size on the Executive report is 422, keeps what was typed and writes nothing (got {results})")
+    previewed = save([(a, "pequeña")], accion="previsualizar")
+    ok("REQ-RPT-048", previewed[0] == 200 and draft_file.read_bytes() == before_bad, "Vista previa with a size writes nothing")
+    save(resumen="otro", vista="md")
+    ok("REQ-RPT-048", saved_sizes() == {b: "mediana"} and json.loads(draft_file.read_text())["resumen"] == "otro",
+       "a save from a page without size controls (Markdown view) keeps the sizes already saved")
+    hand = {"e" * 64: "pequeña", a: "mediana"}
+    draft_file.write_text(json.dumps({"tamanos": hand}))
+    handed = download("html")
+    draft_file.write_text(json.dumps({"tamanos": {a: "x;}body{display:none"}}))
+    hostile_page, hostile_dl = page(), download("html")
+    ok("REQ-RPT-064", classes(handed[2]) == ["f-m", "f-g", "f-m"] and "e" * 64 not in handed[2]
+       and hostile_page[0] == 200 and "El borrador no es válido" in hostile_page[2] and "x;}body" not in hostile_page[2] and hostile_dl[0] == 409 and "x;}body" not in hostile_dl[2],
+       "a size for a capture that is not drawn is ignored; a hand-written size outside the list makes the draft invalid and reaches no class, CSS or response")
+    draft_file.write_text(json.dumps({"tamanos": {a: "pequeña"}}))
+    shown = page()
+    preview_form = form_with(shown[2], "/reporte/borrador")
+    radios = re.findall(r"<input[^>]*type=\"radio\"[^>]*>", shown[2].split('<section class="report-col report-right"', 1)[1])
+    ok("REQ-RPT-021", len(radios) == 6 and all('form="borrador"' in r for r in radios) and all(f'name="tamano-{x}"' in "".join(radios) for x in (a, b)) and c not in shown[2].split("report-right", 1)[1].replace(f"tamano-{c}", "")
+       and "".join(radios).count(f'name="tamano-{a}"') == 3 and re.findall(r'</figure><div class="tam" role="group"', shown[2]) == ["</figure><div class=\"tam\" role=\"group\""] * 2
+       and [preview_form["fields"][f"tamano-{x}"] for x in (a, b)] == ["pequeña", "grande"] and 'id="borrador"' in shown[2] and not markup_problems(shown[2], script=True) and "style=" not in shown[2],
+       "the preview offers three native radios under the first figure of each included capture (once per sha256), with form=\"borrador\", the saved size marked and grande when there is none, none for a row that is not included")
+    previewed = save([(a, "mediana")], accion="previsualizar")
+    after_preview = form_with(previewed[2], "/reporte/borrador")
+    ok("REQ-RPT-021", previewed[0] == 200 and after_preview["fields"][f"tamano-{a}"] == "mediana" and "data-guard" in after_preview["attrs"]
+       and "data-sin-guardar" in after_preview["attrs"] and classes(previewed[2]) == ["f-m", "f-g", "f-m"] and draft_file.read_text() == json.dumps({"tamanos": {a: "pequeña"}}),
+       "Vista previa draws the chosen size and marks it, as an unsaved value, without writing the draft")
+    md_view, executive_page = page(vista="md"), page("ejecutivo")
+    ok("REQ-RPT-021", "tamano-" not in md_view[2] and "tamano-" not in executive_page[2],
+       "the Markdown view and the Executive report offer no size control")
+    fields = {k: "\u20ac" * 1365 for k in ("titulo", "cliente", "periodo", "version", "autor", "clasificacion", "resumen", "alcance", "metodologia", "limitaciones", "recomendaciones")}
+    shas = [f"{i:064x}" for i in range(GALLERY_MAX_LIVE)]
+    body = urlencode([*fields.items(), ("tipo", "tecnico"), ("accion", "guardar"), ("visto", "0" * 64), ("ficha", "0" * 64), *((f"tamano-{x}", "pequeña") for x in shas)])
+    worst = json.dumps({**{k: "\x01" * 4096 for k in fields}, "tamanos": {x: "mediana" for x in shas}}, ensure_ascii=False).encode()
+    ok("REQ-RPT-048", len(body) <= DRAFT_MAX_BODY and len(worst) <= DRAFT_MAX_BYTES,
+       f"eleven full fields plus 200 sizes fit the body limit ({len(body)} of {DRAFT_MAX_BODY}) and the file limit ({len(worst)} of {DRAFT_MAX_BYTES})")
+
+
 def selftest_gallery_web(ok, tmp: Path) -> None:
+    urlencode = urlencode_seq  # the forms of the pages carry repeated names (the section `orden`): a list is many pairs
     """Spec 023a over HTTP-shaped calls: the state route in multipart (T6), then the gallery (T7) and the form (T8)."""
     root = tmp / "gal"
     row = {"title": "t", "severity": "low", "status": "triaged", "target": "x", "evidence": {"command": "c"}}
@@ -6262,7 +9268,8 @@ def selftest_gallery_web(ok, tmp: Path) -> None:
     ok("REQ-RPT-061", custody == [404] * 3 and custody_page[0] == 200 and "imagen ausente o alterada" in custody_page[2] and sha(jpg_big) in custody_page[2]
        and f'<img src="/w/G1/galeria/{sha(jpg_big)}.jpg"' not in custody_page[2], f"HTML under its own sha256, a PNG filed as image/jpeg and an altered file are 404; the page says «imagen ausente o alterada» with the hash ({custody})")
     csp = custody_page[1]["content-security-policy"]
-    ok("REQ-RPT-061", "img-src 'self' data:" in csp and "default-src 'none'" in csp and "script" not in csp, "the page CSP allows images from itself and data: and nothing more")
+    ok("REQ-RPT-061", "img-src 'self' data:" in csp and "default-src 'none'" in csp and csp.replace(f"; script-src 'sha256-{PAGE_JS_HASH}'", "") == CSP,
+       "the page CSP allows images from itself and data: and nothing more than its pinned script-src")
     make_workspace(root, "G3", [{"id": "F-1", **row}])
     (root / "engagements" / "G3" / "evidencia").mkdir()
     (root / "engagements" / "G3" / "evidencia" / "galeria.jsonl").write_text("".join(json.dumps({"evento": "alta", "sha256": f"{i:064x}", "type": "image/png", "bytes": 1,
@@ -6284,13 +9291,13 @@ def selftest_gallery_web(ok, tmp: Path) -> None:
     set_evidence(g4 / "findings.jsonl", "F-1", status="triaged", choose=[sha(png_a)])
     form_page = request("/w/G4/f/2")[2]
     own_form = form_with(form_page, "/estado")
-    evi_block = re.search(r'<fieldset class="evi">.*?</fieldset>', form_page, re.S)[0]
+    evi_block = re.search(r'<fieldset class="evi">.*?</details></fieldset>', form_page, re.S)[0]  # 023b: a presentation fieldset is nested in it
     ok("REQ-RPT-006", evi_block and 'enctype="multipart/form-data"' in form_page and '<details class="adjuntar">' in evi_block and 'name="archivo"' in evi_block and 'type="file"' in evi_block
        and evi_block.count('name="elegir"') == 2 and not re.search(r'<label class="need-[^>]*>(?:(?!</label>).)*<fieldset class="evi"', form_page, re.S)
        and not re.search(r"<script|\son\w+=|style=", evi_block) and own_form["fields"]["estado"] == "triaged",
        "the state form carries a visible «Evidencia» block, outside the confirm and blocker fields, with one box per gallery image the finding lacks, a file input and multipart encoding")
     one_attached = request("/w/G4/f/1")[2]
-    one_evi = re.search(r'<fieldset class="evi">.*?</fieldset>', one_attached, re.S)[0]  # the page also has the comment form's own adjuntar block
+    one_evi = re.search(r'<fieldset class="evi">.*?</details></fieldset>', one_attached, re.S)[0]  # the page also has the comment form's own adjuntar block
     ok("REQ-RPT-006", f'name="quitar-{sha(png_a)}" value="1"' in one_attached and one_evi.count('name="elegir"') == 1 and "Quitar de este hallazgo" in one_attached
        and f'name="elegir" value="{sha(png_a)}"' not in one_evi, "an attached image brings «Quitar de este hallazgo» and is not offered again")
     text_page, hostile_page = request("/w/G4/f/3")[2], request("/w/G4/f/4")[2]
@@ -6327,9 +9334,9 @@ def selftest_gallery_web(ok, tmp: Path) -> None:
     gallery_html = request("/w/G4/galeria")[2]
     html_tags = [t for t in re.findall(r"<img\b[^>]*>", form_page + one_attached + hostile_page + gallery_html)]
     fixed_img = re.compile(r'<img src="/w/G4/galeria/[0-9a-f]{64}\.(?:png|jpg)" alt="Captura \d+" loading="lazy">')
-    ok("REQ-RPT-061", html_tags and all(fixed_img.fullmatch(t) for t in html_tags) and not any(markup_problems(p) for p in (form_page, one_attached, hostile_page, gallery_html)),
+    ok("REQ-RPT-061", html_tags and all(fixed_img.fullmatch(t) for t in html_tags) and not any(markup_problems(p, script=True) for p in (form_page, one_attached, hostile_page, gallery_html)),
        f"the only <img> of the pages are the fixed capture form ({len(html_tags)} seen) and markup_problems accepts nothing else")
-    ok("REQ-RPT-054", DETAIL_SECTIONS == ("resumen", "evidencia", "registro", "comentarios") and ".detail-panels:has(#evidencia:target) #resumen" in CSS and len(CSS.encode()) <= 100000,
+    ok("REQ-RPT-054", DETAIL_SECTIONS == ("resumen", "evidencia", "registro", "comentarios") and ".detail-panels:has(#evidencia:target) #resumen" in CSS and len(CSS.encode()) <= CSS_MAX_BYTES,
        f"the detail tabs keep their sections and the page CSS stays under 100000 bytes ({len(CSS.encode())})")
 
 
@@ -6355,6 +9362,11 @@ def cmd_selftest() -> None:
 
     with tempfile.TemporaryDirectory(prefix="gekko-report-") as tmp_name:
         tmp = Path(tmp_name).resolve()
+        # spec 027: the brand library comes only from the environment; no case may read or write the user's real one.
+        os.environ["XDG_CONFIG_HOME"], os.environ["HOME"] = str(tmp / "xdg"), str(tmp / "home")
+        (tmp / "xdg").mkdir()
+        (tmp / "home").mkdir()
+        assert tmp in brand_root().parents and brand_root() == tmp / "xdg", "the brand library must be inside the selftest tmp"
         servers: list = []
         try:
             # ---- REQ-RPT-001
@@ -6482,7 +9494,7 @@ def cmd_selftest() -> None:
             detail_state = view(ctx_state, "/w/ws/f/1")[2]
             ok("REQ-RPT-018", "<details id=\"estado\"" in detail_state
                and all(f'value="{s}"' in detail_state for s in STATUSES)
-               and "<script" not in detail_state and "form-action 'self'" in view(ctx_state, "/w/ws/f/1")[1]["content-security-policy"],
+               and "<script" not in strip_page_js(detail_state) and "form-action 'self'" in view(ctx_state, "/w/ws/f/1")[1]["content-security-policy"],
                "state form is collapsed, uses exact status tokens and stays within the existing CSP")
             invalid_state = state_body(ctx_state, "ws", 1, dict(read_ledger(root_state, "ws").rows)[1], estado="CONFIRMED")
             incomplete = b"estado=triaged"
@@ -6505,7 +9517,7 @@ def cmd_selftest() -> None:
                and hostile_row["severity"] == "low" and "summary" not in hostile_row and "cvss" not in hostile_row
                and hostile_row["id"] == "F-1"
                and hostile_row.get("evidence") == current_state.get("evidence")
-               and "<script" not in hostile_page and "<img" not in hostile_page and "<svg onload" not in hostile_page
+               and "<script" not in strip_page_js(hostile_page) and "<img" not in hostile_page and "<svg onload" not in hostile_page
                and "&lt;script&gt;" in hostile_page and "\u202e" not in hostile_page and "\x1b" not in hostile_page,
                "submitted text is retained, extra fields ignored, and hostile text stays escaped")
             make_workspace(root_state, "reject-hostile", [{"id": "F-1", "status": "hypothesis"}])
@@ -6516,7 +9528,7 @@ def cmd_selftest() -> None:
             reject_hostile_page = view(reject_ctx, "/w/reject-hostile/f/1/estado", method="POST",
                                        body=reject_form)
             ok("REQ-RPT-007", reject_hostile_page[0] == 422 and "&lt;script&gt;" in reject_hostile_page[2]
-               and "<script" not in reject_hostile_page[2] and "<img" not in reject_hostile_page[2],
+               and "<script" not in strip_page_js(reject_hostile_page[2]) and "<img" not in reject_hostile_page[2],
                "rejection preserves hostile text only as escaped form content")
             duplicate_dir = make_workspace(root_state, "duplicate", [dict(hostile_row), dict(hostile_row)])
             duplicate_row = dict(read_ledger(root_state, "duplicate").rows)[1]
@@ -6621,7 +9633,7 @@ def cmd_selftest() -> None:
                and not any(old in simple_form for old in ("Corroboración actual", "Corroboración nueva", "Bloqueo actual", "Bloqueo nuevo"))
                and '<span class="current">Actual: &quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;</span>' in simple_form and '<span class="current">Actual: bloq actual</span>' in simple_form
                and not re.search(r'placeholder="[^"]*(script|bloq actual)', simple_form)
-               and "<script>" not in simple_form and 'rows="3"' in simple_form and "style=" not in simple_form
+               and "<script>" not in strip_page_js(simple_form) and 'rows="3"' in simple_form and "style=" not in simple_form
                and "#estado form:has(input[value=confirmed]:checked) .need-confirmed{display:grid}" in has_rules
                and "#estado form:has(input[value=needs_validation]:checked) .need-blocked{display:grid}" in has_rules
                and "#estado form:has(input[value=remediated]:checked) .need-retest{display:grid}" in has_rules
@@ -6937,7 +9949,7 @@ def cmd_selftest() -> None:
                and 'href="<b>' not in confirmed16 and "Ledger con líneas rotas (1): 3" in confirmed16,
                "literal output stays escaped in a closed details/pre; broken ledger lines remain explicitly visible in detail")
             ok("REQ-RPT-016", view(ctx16, "/export")[0] == 404
-               and "Exportar" not in confirmed16 and "<script" not in confirmed16
+               and "Exportar" not in confirmed16 and "<script" not in strip_page_js(confirmed16)
                and confirmed16.count('<section id="asistente"') == 1 and confirmed16.count('href="#asistente"') == 1,
                "no export destination or script is added; the only extra destination is the assistant panel of spec 018")
             ok("REQ-RPT-021", view(ctx16, "/w/ws/reporte")[0] == 200
@@ -6967,15 +9979,15 @@ def cmd_selftest() -> None:
                and "F-IN" in report_page_body and "desconocido: mystery" in report_page_body and "sin estado: 1" in report_page_body,
                "report page shows included and excluded findings, digest and status counts")
             md_view = view(report_ctx, "/w/ws/reporte", "vista=md")[2]
-            ok("REQ-RPT-021", "<pre>" in md_view and "idioma=en" in md_view and md_view.count("<script") == 1 and not markup_problems(md_view, report=True) and "&lt;img" in md_view,
+            ok("REQ-RPT-021", "<pre>" in md_view and "idioma=en" in md_view and md_view.count("<script") == 1 and not markup_problems(md_view, script=True) and "&lt;img" in md_view,
                "document and Markdown views escape hostile text and preserve language/view links")
-            sheet_part = report_page_body.split('class="preview sheet doc"', 1)[1].split('<details class="prov">', 1)[0] if 'class="preview sheet doc"' in report_page_body else ""
+            sheet_part = report_page_body.split('class="preview sheet doc p-a4"', 1)[1] if 'class="preview sheet doc p-a4"' in report_page_body else ""
             before_sheet = report_page_body.split('class="paper"', 1)[0]
             ok("REQ-RPT-021", report_page_body.count('class="paper"') == 1 and "Vista previa · A4" in report_page_body and "hallazgos incluidos" in report_page_body
-               and "F-IN" in sheet_part and "<iframe" not in report_page_body and "Estados del ledger" not in before_sheet and "Estados del ledger" not in sheet_part and "Estados del ledger" in report_page_body
-               and 'class="page-actions"' in report_page_body and "Exportar PDF" in report_page_body and "<pre>" in md_view and 'class="preview sheet doc"' not in md_view
+               and "F-IN" in sheet_part and "<iframe" not in report_page_body and "Estados del ledger" in before_sheet and 'id="procedencia"' in before_sheet and "Estados del ledger" not in sheet_part
+               and '<div class="top-t">' in report_page_body and "Exportar PDF" in report_page_body.split("</header>", 1)[0] and "<pre>" in md_view and 'class="preview sheet doc"' not in md_view
                and "background:#fff" in CSS.split(".sheet{", 1)[1].split("}", 1)[0],
-               "the Documento view renders report_body_for inline in a white .sheet under a «Vista previa · A4» header; Markdown view is unchanged and the ledger states stay outside the sheet")
+               "the Documento view renders report_body_for inline in a white .sheet in a region named «Vista previa · A4» (spec 029: no paper-head); Markdown view is unchanged and the ledger states sit in the provenance drawer before the sheet, outside it")
             hostile_class = {"clasificacion": "</footer><b>CLASS-INJ</b>"}
             hostile_print = report_html([r for _, r in report_ledger.rows], "es", "tecnico", hostile_class, "ws")
             print_css = hostile_print.split("<style>", 1)[1].split("</style>", 1)[0]
@@ -7125,7 +10137,7 @@ def cmd_selftest() -> None:
             ctx7 = Ctx(root7, 4999, True)
             pages7 = [view(ctx7, p, q) for p, q in (("/", ""), ("/w/ws/", ""), ("/w/ws/f/1", ""), ("/w/ws/", "q=" + hostile), ("/nope", ""))]
             bodies = "".join(p[2] for p in pages7)
-            ok("REQ-RPT-007", not re.search(r"<script|<img", bodies) and not event_attributes(bodies) and foreign_svg(bodies).count("<svg ") == 4 and "\x1b" not in bodies
+            ok("REQ-RPT-007", not re.search(r"<script|<img", "".join(strip_page_js(p[2]) for p in pages7)) and not event_attributes(bodies) and foreign_svg(bodies).count("<svg ") == 4 and "\x1b" not in bodies
                and "&lt;script&gt;" in pages7[2][2],
                "hostile values in every field come out escaped: no <script, <img, event attribute or ESC byte; no <svg other than the module's own icons and gear")
             ok("REQ-RPT-007", not re.search(r"<[^>]*javascript:", "".join(p[2] for p in pages7[:3])) and 'style="' not in bodies and "�" in pages7[2][2], "ledger-derived javascript: never sits inside a tag (the echoed search box is operator input), no style attributes, controls become U+FFFD")
@@ -7138,7 +10150,7 @@ def cmd_selftest() -> None:
             themed7 = [view(dataclasses.replace(ctx7, loaded_hash="stale"), p, extra={"Cookie": c})
                        for c in ("gekko_tema=claro", "gekko_tema=oscuro") for p in ("/", "/w/ws/", "/w/ws/f/1")]
             themed_bodies = "".join(p[2] for p in themed7)
-            ok("REQ-RPT-007", not re.search(r"<script|<img|https?://", themed_bodies) and not event_attributes(themed_bodies) and 'style="' not in themed_bodies
+            ok("REQ-RPT-007", not re.search(r"<script|<img|https?://", "".join(strip_page_js(p[2]) for p in themed7)) and not event_attributes(themed_bodies) and 'style="' not in themed_bodies
                and all(f"style-src 'sha256-{digest}'" in p[1]["content-security-policy"]
                        and re.search(r"<style>(.*?)</style>", p[2], re.S).group(1) == css_in_page for p in themed7),
                "pages rendered with each theme cookie (and with the new-code notice) keep: no script, no style attribute, no external origin, CSS equal to the hashed one")
@@ -7390,7 +10402,7 @@ def cmd_selftest() -> None:
                and respond("POST", "/tema", "", {"Host": f"127.0.0.1:{ctx3.port}"}, dataclasses.replace(ctx3, peer_ok=False))[0] == 403,
                "GET /tema answers 404, other methods 405; the Host and peer checks still come first")
             back_form = view(ctx3, "/w/ws/", 'q="><script>x</script>&sev=high')[2]
-            ok("REQ-RPT-014", 'name="volver" value="/w/ws/?q=&quot;&gt;&lt;script&gt;x&lt;/script&gt;&amp;sev=high"' in back_form and "<script" not in back_form
+            ok("REQ-RPT-014", 'name="volver" value="/w/ws/?q=&quot;&gt;&lt;script&gt;x&lt;/script&gt;&amp;sev=high"' in back_form and "<script" not in strip_page_js(back_form)
                and 'name="volver" value="/w/ws/f/1"' in plain["detail"][2], "the return path is built by the server from the request and escaped")
             stale_ctx = dataclasses.replace(ctx3, loaded_hash="not-the-code-on-disk")
             stale_pages = [view(stale_ctx, p, q)[2] for p, q in pages14.values()]
@@ -7413,11 +10425,22 @@ def cmd_selftest() -> None:
                "both themes declare the same tokens and the light block is emitted once per selector")
             ok("REQ-RPT-014", THEMES["dark"]["bg"] == "#090D0C" and THEMES["dark"]["surface"] == "#121816"
                and THEMES["dark"]["text"] == "#F2F6F3" and THEMES["dark"]["accent"] == "#C0F425"
-               and THEMES["light"]["bg"] == "#F2F5F0" and THEMES["light"]["surface"] == "#FFFFFF"
-               and THEMES["light"]["text"] == "#0B110F" and '"Space Grotesk"' in CSS and '"JetBrains Mono"' in CSS
+               and THEMES["light"]["bg"] == "#F6F8F5" and THEMES["light"]["surface"] == "#FFFFFF"
+               and THEMES["light"]["text"] == "#17251D" and '"Space Grotesk"' in CSS and '"JetBrains Mono"' in CSS
                and "grid-template-columns:repeat(3,minmax(0,1fr))" in CSS
                and "@media(max-width:1279px)" in CSS and "@media(max-width:639px)" in CSS,
                "Atlas base colors and type stacks map into the two themes; workspace cards follow the three breakpoints")
+            # spec 029 (tema claro neutro): white fields with a 3:1 edge, a grey preview canvas, dark green (not lime) for
+            # selection marks in light; the dark theme draws exactly the colours it drew before (the new tokens alias old ones)
+            dk, lt = THEMES["dark"], THEMES["light"]
+            ok("REQ-RPT-014", dk["field"] == dk["sunken"] == "#050807" and dk["field-border"] == dk["border"] == "#27332B"
+               and dk["canvas"] == dk["soft"] == "#1A221F"
+               and lt["field"] == "#FFFFFF" and lt["canvas"] == "#E5EAE5" and lt["accent"] == lt["focus"] == lt["link"] == "#315C14"
+               and lt["btn-bg"] == "#C0F425" and min(contrast(lt["field-border"], lt[b]) for b in ("field", "bg", "surface")) >= 3
+               and "background:var(--sunken)" not in "".join(r for r in CSS.split("}") if r.lstrip().startswith(("input", "select", "textarea", ".fila textarea")))
+               and CSS.count("background:var(--field);color:var(--text);border:1px solid var(--field-border)") >= 5
+               and ".report-right{box-sizing:border-box;display:flex;flex-direction:column;overflow:hidden;padding:0 16px;background:var(--canvas)" in CSS,
+               "light theme is neutral: fields are white with a 3:1 edge, the preview sits on a grey canvas, selection marks are dark green and lime stays on the primary button; dark is unchanged")
 
             # ---- REQ-RPT-009
             root9 = tmp / "r9"
@@ -7634,7 +10657,8 @@ def cmd_selftest() -> None:
             env_pids = serving(env_root)
             module_env = b"".join(Path(f"/proc/{p}/environ").read_bytes() for p in env_pids)
             ok("REQ-RPT-012", env_run.returncode == 0 and len(env_pids) == 1 and b"CANARY-KEY" not in module_env and b"GEKKO_LLM_KEY" not in module_env and b"GEKKO_PROVIDER_KEY" not in module_env
-               and b"PATH=" in module_env, "the detached module does not inherit the caller's secrets: only PATH, HOME, LANG, LC_*, TZ")
+               and b"PATH=" in module_env and f"XDG_CONFIG_HOME={tmp / 'xdg'}".encode() in module_env,
+               "the detached module does not inherit the caller's secrets: only PATH, HOME, XDG_CONFIG_HOME, LANG, LC_*, TZ")
             port_b = free_port()
             root_b = tmp / "r12b"
             make_workspace(root_b, "ws", [])
@@ -7678,10 +10702,18 @@ def cmd_selftest() -> None:
             selftest_chat(ok, tmp)
             selftest_edit_comments(ok, tmp)
             selftest_reports(ok, tmp)
+            selftest_spec029(ok, tmp)
             selftest_gallery_web(ok, tmp)
             selftest_remediated_web(ok, tmp)
-            selftest_unsaved_script(ok, tmp)
+            selftest_page_script(ok, tmp)
+            selftest_no_js_fixes(ok, tmp)
             selftest_comment_images_web(ok, tmp)
+            selftest_report_captures_web(ok, tmp)
+            selftest_presentation_web(ok, tmp)
+            selftest_figure_sizes_web(ok, tmp)
+            selftest_brand_choice_web(ok, tmp)
+            selftest_brand_library_web(ok, tmp)
+            selftest_client_logo_web(ok, tmp)
         finally:
             for s in servers:
                 if isinstance(s, subprocess.Popen):

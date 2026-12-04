@@ -7,10 +7,14 @@ REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 command -v python3 >/dev/null && command -v curl >/dev/null || { echo "report-test: faltan python3 y/o curl" >&2; exit 2; }
 
 W="$(mktemp -d)"
-SERVE_PID=""; TEMPLATE_SERVE_PID=""; PROVIDER_PID=""; SPEC24_PID=""
-cleanup() { [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null; [ -n "$TEMPLATE_SERVE_PID" ] && kill -9 "$TEMPLATE_SERVE_PID" 2>/dev/null; [ -n "$PROVIDER_PID" ] && kill -9 "$PROVIDER_PID" 2>/dev/null; [ -n "$SPEC24_PID" ] && kill -9 "$SPEC24_PID" 2>/dev/null; rm -rf "$W"; }
+# Spec 027: la biblioteca de marcas sale del entorno; nunca el ~/.config real del operador.
+mkdir -p "$W/home"
+export XDG_CONFIG_HOME="$W/xdg" HOME="$W/home"
+SERVE_PID=""; TEMPLATE_SERVE_PID=""; PROVIDER_PID=""; SPEC24_PID=""; SPEC23B_PID=""
+cleanup() { [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null; [ -n "$TEMPLATE_SERVE_PID" ] && kill -9 "$TEMPLATE_SERVE_PID" 2>/dev/null; [ -n "$PROVIDER_PID" ] && kill -9 "$PROVIDER_PID" 2>/dev/null; [ -n "$SPEC24_PID" ] && kill -9 "$SPEC24_PID" 2>/dev/null; [ -n "$SPEC23B_PID" ] && kill -9 "$SPEC23B_PID" 2>/dev/null; rm -rf "$W"; }
 trap cleanup EXIT
 PASS=0; FAIL=0
+# A piped grep reads the whole stream (-c, never -q): with pipefail, -q exiting early makes curl die on SIGPIPE and the check flake.
 check() { # check "nombre" "expr"  (expr evaluada con eval)
   if eval "$2" >/dev/null 2>&1; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "FAIL: $1"; fi
 }
@@ -51,7 +55,7 @@ check "HTTP: página expone hashes de ledger, Markdown y HTML" "[ \"\$DIGEST\" !
 check "HTTP: Markdown descargado coincide con render CLI" "curl -fsS '${URL}w/demo-ws/reporte.md?idioma=es&ledger=$DIGEST' -o '$W/report.md' && python3 '$REPO/.claude/tools/findings.py' render --ledger '$W/root/engagements/demo-ws/findings.jsonl' --lang es --tipo tecnico --workspace demo-ws > '$W/cli.md' && cmp '$W/report.md' '$W/cli.md' && [ \"\$(sha256sum '$W/report.md' | cut -d' ' -f1)\" = \"\$MD_SHA\" ] && curl -fsS '${URL}w/demo-ws/reporte.md?idioma=es&ledger=$DIGEST' -o '$W/report2.md' && cmp '$W/report.md' '$W/report2.md' && ! grep -q 'KB:' '$W/report.md'"
 check "HTTP: HTML descargado coincide con su hash y es repetible" "curl -fsS '${URL}w/demo-ws/reporte.html?idioma=es&ledger=$DIGEST' -o '$W/report-dl.html' && [ \"\$(sha256sum '$W/report-dl.html' | cut -d' ' -f1)\" = \"\$HTML_SHA\" ] && curl -fsS '${URL}w/demo-ws/reporte.html?idioma=es&ledger=$DIGEST' -o '$W/report-dl2.html' && cmp '$W/report-dl.html' '$W/report-dl2.html'"
 check "HTTP: cabeceras de descarga y vista de impresión" "curl -fsS -D '$W/headers' '${URL}w/demo-ws/reporte.md?idioma=es&ledger=$DIGEST' -o /dev/null && grep -qi 'Content-Disposition: attachment; filename=\"demo-ws-reporte-es.md\"' '$W/headers' && [ \"\$(grep -ci '^Content-Type:' '$W/headers')\" = 1 ] && grep -qi 'X-Content-Type-Options: nosniff' '$W/headers' && grep -qi 'Cache-Control: no-store' '$W/headers' && curl -fsS -D '$W/print-headers' '${URL}w/demo-ws/reporte.imprimir?idioma=es&ledger=$DIGEST' -o '$W/report-print.html' && ! grep -qi '^Content-Disposition:' '$W/print-headers' && grep -qi '^Content-Type: text/html' '$W/print-headers' && grep -qi 'X-Content-Type-Options: nosniff' '$W/print-headers' && cmp '$W/report-print.html' '$W/report-dl.html' && [ \"\$(sha256sum '$W/report-print.html' | cut -d' ' -f1)\" = \"\$HTML_SHA\" ]"
-check "HTTP: el .pdf del servidor ya no existe, la vista de impresión lleva la ayuda y el @page, y el botón la abre en otra pestaña" "[ \"\$(curl -s -o /dev/null -w '%{http_code}' '${URL}w/demo-ws/reporte.pdf?idioma=es&ledger=$DIGEST')\" = 404 ] && grep -q 'Ctrl+P' '$W/report-print.html' && grep -q '@page' '$W/report-print.html' && curl -fsS '${URL}w/demo-ws/reporte?tipo=tecnico&idioma=es' | grep -q 'reporte.imprimir?[^\"]*\" target=\"_blank\" rel=\"noopener noreferrer\"'"
+check "HTTP: el .pdf del servidor ya no existe, la vista de impresión lleva la ayuda y el @page, y el botón la abre en otra pestaña" "[ \"\$(curl -s -o /dev/null -w '%{http_code}' '${URL}w/demo-ws/reporte.pdf?idioma=es&ledger=$DIGEST')\" = 404 ] && grep -q 'Ctrl+P' '$W/report-print.html' && grep -q '@page' '$W/report-print.html' && curl -fsS '${URL}w/demo-ws/reporte?tipo=tecnico&idioma=es' | grep -c 'reporte.imprimir?[^\"]*\" target=\"_blank\" rel=\"noopener noreferrer\"'"
 
 
 LEDGER="$W/root/engagements/demo-ws/findings.jsonl"
@@ -174,11 +178,11 @@ post_comment() { # post_comment <accion> [campo=valor ...]
 }
 curl -fsS "${URL}w/demo-ws/f/2" > "$W/comment-0.html"
 ADD_CODE="$(post_comment agregar 'texto=nota del operador' "nuevo=$(form_value "$W/comment-0.html" 'action="/w/demo-ws/f/2/comentario"' nuevo)" "ficha=$(form_value "$W/comment-0.html" 'action="/w/demo-ws/f/2/comentario"' ficha)")"
-check "comentario HTTP: agregar responde 303 y aparece en la página y en la CLI" "[ '$ADD_CODE' = 303 ] && curl -fsS '${URL}w/demo-ws/f/2' | grep -q 'nota del operador' && python3 '$FINDINGS' comment list --ledger '$LEDGER' | grep -q 'nota del operador'"
+check "comentario HTTP: agregar responde 303 y aparece en la página y en la CLI" "[ '$ADD_CODE' = 303 ] && curl -fsS '${URL}w/demo-ws/f/2' | grep -c 'nota del operador' && python3 '$FINDINGS' comment list --ledger '$LEDGER' | grep -c 'nota del operador'"
 check "comentario HTTP: reenviar el mismo formulario escribe una sola vez" "[ \"\$(post_comment agregar 'texto=nota del operador' \"nuevo=\$(form_value '$W/comment-0.html' 'action=\"/w/demo-ws/f/2/comentario\"' nuevo)\" \"ficha=\$(form_value '$W/comment-0.html' 'action=\"/w/demo-ws/f/2/comentario\"' ficha)\")\" = 303 ] && [ \"\$(grep -c 'nota del operador' '$W/root/engagements/demo-ws/.gekko-web/comentarios.jsonl')\" = 1 ]"
 check "comentario HTTP: una ficha falsa es 403 y no escribe" "[ \"\$(post_comment agregar 'texto=forjado' 'nuevo=0123456789abcdef' 'ficha=x')\" = 403 ] && ! grep -q forjado '$W/root/engagements/demo-ws/.gekko-web/comentarios.jsonl'"
 check "comentario: el archivo es 0600 y está cubierto por .gitignore" "[ \"\$(stat -c %a '$W/root/engagements/demo-ws/.gekko-web/comentarios.jsonl')\" = 600 ] && git -C '$REPO' check-ignore -q engagements/demo-ws/.gekko-web/comentarios.jsonl"
-check "comentario: el reporte no lleva el texto del comentario" "! curl -fsS '${URL}w/demo-ws/reporte?idioma=es' | grep -q 'nota del operador' && ! python3 '$FINDINGS' render --ledger '$LEDGER' --all | grep -q 'nota del operador'"
+check "comentario: el reporte no lleva el texto del comentario" "! curl -fsS '${URL}w/demo-ws/reporte?idioma=es' | grep -c 'nota del operador' && ! python3 '$FINDINGS' render --ledger '$LEDGER' --all | grep -c 'nota del operador'"
 
 # Tres rondas: diez filas distintas se guardan a la vez que diez altas al mismo ledger.
 BASE="$(wc -l < "$LEDGER")"  # filas del fixture, sin fijar el número aquí
@@ -278,6 +282,18 @@ done
 check "descargas: el Ejecutivo no lleva evidencia, comandos ni corroboración" "! grep -qi 'independent fixture signal' '$W/ejecutivo.md' '$W/ejecutivo.html'"
 check "descargas: el HTML lleva el logo como data: y la CSP img-src data:" "grep -q 'url(data:image/png;base64,' '$W/ejecutivo.html' && grep -q 'img-src data:' '$W/ejecutivo.html' && ! grep -q '<script' '$W/ejecutivo.html'"
 check "borrador HTTP: guardar con la huella vieja es 409 y un enlace viejo de descarga es 409 sin archivo" "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' --data-urlencode 'tipo=tecnico' --data-urlencode 'accion=guardar' --data-urlencode 'visto=ninguno' --data-urlencode \"ficha=\$(form_value '$W/draft-page.html' 'action=\"/w/demo-ws/reporte/borrador\"' ficha)\" '${URL}w/demo-ws/reporte/borrador')\" != 303 ] && [ \"\$(post_draft tecnico guardar 'titulo=Cambiado' 'resumen=Otro')\" = 303 ] && [ \"\$(curl -s -o /dev/null -w '%{http_code}' '${URL}w/demo-ws/reporte.md?tipo=tecnico&idioma=es&ledger=$L_SHA&borrador=$D_SHA')\" = 409 ]"
+# Spec 028 (T7): orden y papel por HTTP real. Recomendaciones primero y Carta, guardados por el formulario; el .md es el de la CLI, el .html y la
+# vista de impresión traen un solo @page{size:letter;} con el hash de su <style> en la <meta> y en la cabecera, y sin orden ni papel (Ejecutivo) todo sigue como antes.
+check "spec 028 HTTP: guardar con orden y papel=carta responde 303 y el borrador guarda las dos claves" "[ \"\$(post_draft tecnico guardar 'resumen=Resumen técnico' 'recomendaciones=Parchear ya' 'orden=recomendaciones' 'orden=resumen' 'orden=alcance' 'orden=metodologia' 'orden=limitaciones' 'orden=hallazgos' 'papel=carta')\" = 303 ] && python3 -c \"import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get('orden')==['recomendaciones','resumen','alcance','metodologia','limitaciones','hallazgos'] and d.get('papel')=='carta' else 1)\" '$DRAFTS/tecnico.json'"
+curl -fsS "${URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/rep-orden.html"
+O_L="$(sed -n 's/.*Ledger SHA-256: <code>\([0-9a-f]*\)<\/code>.*/\1/p' "$W/rep-orden.html")"
+O_D="$(sed -n 's/.*Borrador SHA-256: <code>\([0-9a-f]*\)<\/code>.*/\1/p' "$W/rep-orden.html")"
+O_H="$(sed -n 's/.*HTML SHA-256: <code>\([0-9a-f]*\)<\/code>.*/\1/p' "$W/rep-orden.html")"
+OQ="tipo=tecnico&idioma=es&ledger=$O_L&borrador=$O_D"
+check "spec 028 HTTP: la página lleva las filas en el orden guardado y «Vista previa · Carta»" "[ \"\$(grep -o 'id=\"fila-[a-z0-9-]*\"' '$W/rep-orden.html' | head -1)\" = 'id=\"fila-recomendaciones\"' ] && grep -c 'Vista previa · Carta' '$W/rep-orden.html'"
+check "spec 028 HTTP: .md == findings.py render --tipo --borrador y la primera sección es Recomendaciones" "curl -fsS '${URL}w/demo-ws/reporte.md?$OQ' -o '$W/orden.md' && python3 '$FINDINGS' render --ledger '$LEDGER' --tipo tecnico --borrador '$DRAFTS/tecnico.json' --lang es > '$W/orden-cli.md' && cmp '$W/orden.md' '$W/orden-cli.md' && grep -c '^## 01 Recomendaciones' '$W/orden.md'"
+check "spec 028 HTTP: .html e .imprimir con Carta: un solo @page{size:letter;}, el hash del <style> en la <meta> y en la cabecera, el hash de la página" "curl -fsS '${URL}w/demo-ws/reporte.html?$OQ' -o '$W/orden.html' && curl -fsS -D '$W/orden-headers' '${URL}w/demo-ws/reporte.imprimir?$OQ' -o '$W/orden.print.html' && cmp '$W/orden.html' '$W/orden.print.html' && [ \"\$(grep -o '@page{size:letter;' '$W/orden.html' | wc -l)\" = 1 ] && [ \"\$(grep -c 'size:A4' '$W/orden.html')\" = 0 ] && [ \"\$(sha256sum '$W/orden.html' | cut -d' ' -f1)\" = '$O_H' ] && python3 -c \"import re,sys,hashlib,base64; h=open(sys.argv[1]).read(); style=re.search(r'<style>(.*?)</style>',h,re.S)[1]; b=base64.b64encode(hashlib.sha256(style.encode()).digest()).decode(); sys.exit(0 if 'sha256-'+b in h and 'sha256-'+b in open(sys.argv[2]).read() else 1)\" '$W/orden.html' '$W/orden-headers'"
+check "spec 028 HTTP: el Ejecutivo guardado sin orden ni papel sigue en A4 y sin las claves nuevas" "! grep -c 'orden\\|papel' '$DRAFTS/ejecutivo.json' && curl -fsS '${URL}w/demo-ws/reporte?tipo=ejecutivo&idioma=es' > '$W/rep-a4.html' && grep -c 'Vista previa · A4' '$W/rep-a4.html' && curl -fsS \"\${URL}w/demo-ws/reporte.html?tipo=ejecutivo&idioma=es&ledger=\$L_SHA&borrador=\$(sed -n 's/.*Borrador SHA-256: <code>\\([0-9a-f]*\\)<\\/code>.*/\\1/p' '$W/rep-a4.html')\" | grep -c '@page{size:A4;'"
 BAR_CODE="$(curl -s -o /dev/null -D "$W/bar-headers" -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' --data 'barra=plegada&volver=/w/demo-ws/reporte' "${URL}barra")"
 check "barra HTTP: POST /barra pone la cookie y las páginas traen la clase" "[ '$BAR_CODE' = 303 ] && grep -qi 'Set-Cookie: gekko_barra=plegada' '$W/bar-headers' && grep -qi 'Location: /w/demo-ws/reporte' '$W/bar-headers' && curl -fsS -H 'Cookie: gekko_barra=plegada' '$URL' -o '$W/bar-page.html' && grep -q '<html lang=\"es\" class=\"barra-plegada\"' '$W/bar-page.html' && curl -fsS '$URL' -o '$W/bar-open.html' && ! grep -q 'class=\"barra-plegada\"' '$W/bar-open.html'"
 
@@ -299,7 +315,7 @@ SHA_A="$(sha256sum "$W/a.png" | cut -d' ' -f1)"; SHA_B="$(sha256sum "$W/b.png" |
 curl -fsS "${URL}w/gal-a/galeria" > "$W/gal-0.html"
 GAL_TICKET="$(form_value "$W/gal-0.html" 'action="/w/gal-a/galeria"' ficha)"
 UP_CODE="$(curl -s -o /dev/null -w '%{http_code}' -H 'Sec-Fetch-Site: same-origin' --form-string "ficha=$GAL_TICKET" -F "archivo=@$W/a.png;filename=../../scope.txt" -F "archivo=@$W/c.jpg" "${URL}w/gal-a/galeria")"
-check "W-1 Adjuntos: subir PNG y JPEG da 303 y guarda los bytes bajo su sha256 sin usar el filename" "[ '$UP_CODE' = 303 ] && [ \"\$(sha256sum '$GAL/evidencia/$SHA_A.png' | cut -d' ' -f1)\" = '$SHA_A' ] && [ \"\$(sha256sum '$GAL/evidencia/$SHA_C.jpg' | cut -d' ' -f1)\" = '$SHA_C' ] && [ \"\$(cat '$GAL/scope.txt')\" = 10.0.0.5 ] && curl -fsS '${URL}w/gal-a/galeria' | grep -q '$SHA_A'"
+check "W-1 Adjuntos: subir PNG y JPEG da 303 y guarda los bytes bajo su sha256 sin usar el filename" "[ '$UP_CODE' = 303 ] && [ \"\$(sha256sum '$GAL/evidencia/$SHA_A.png' | cut -d' ' -f1)\" = '$SHA_A' ] && [ \"\$(sha256sum '$GAL/evidencia/$SHA_C.jpg' | cut -d' ' -f1)\" = '$SHA_C' ] && [ \"\$(cat '$GAL/scope.txt')\" = 10.0.0.5 ] && curl -fsS '${URL}w/gal-a/galeria' | grep -c '$SHA_A'"
 check "W-2 Adjuntos: la imagen de un workspace da 404 en otro" "[ \"\$(curl -s -o /dev/null -w '%{http_code}' '${URL}w/gal-b/galeria/$SHA_A.png')\" = 404 ] && [ \"\$(curl -s -o /dev/null -w '%{http_code}' '${URL}w/gal-a/galeria/$SHA_A.png')\" = 200 ]"
 curl -fsS "${URL}w/gal-a/f/1" > "$W/gal-state.html"
 G_SEEN="$(form_value "$W/gal-state.html" 'action="/w/gal-a/f/1/estado"' visto)"; G_TICKET="$(form_value "$W/gal-state.html" 'action="/w/gal-a/f/1/estado"' ficha)"
@@ -364,7 +380,7 @@ check "T11 serve: la copia responde en su puerto efímero" "[ '$TEMPLATE_URL' = 
 template_selector() { # file → ordered names and the aria-current selection from the selector links
   python3 - "$1" <<'PY'
 import re,sys
-page=open(sys.argv[1],encoding="utf-8").read().split('<div class="report-opts">',1)[0]
+page=open(sys.argv[1],encoding="utf-8").read().split('id="config"',1)[1].split('<span>Idioma',1)[0]
 links=re.findall(r'<a href="\?tipo=([^&"]+)[^"]*"([^>]*)>([^<]+)</a>',page)
 selected=next((name for name,attrs,_label in links if 'aria-current="true"' in attrs),"")
 print(",".join(name for name,_attrs,_label in links)+"|"+selected)
@@ -387,7 +403,7 @@ check "T11 AC3: los enlaces del selector conservan aria-current" "grep -q 'href=
 PRUEBA_PAGE_LEDGER="$(template_field "$W/template-prueba-page.html" 'Ledger SHA-256')"
 PRUEBA_PAGE_TEMPLATE="$(template_field "$W/template-prueba-page.html" 'Plantilla SHA-256')"
 curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte.html?tipo=prueba&idioma=es&ledger=$PRUEBA_PAGE_LEDGER&borrador=ninguno&plantilla=$PRUEBA_PAGE_TEMPLATE" > "$W/template-prueba-download.html"
-check "T11 AC4: el acento de prueba llega a preview y HTML" "grep -q 'class=\"preview sheet doc acento acento-azul\"' '$W/template-prueba-page.html' && grep -q 'class=\"doc acento acento-azul\"' '$W/template-prueba-download.html'"
+check "T11 AC4: el acento de prueba llega a preview y HTML" "grep -q 'class=\"preview sheet doc acento acento-azul p-a4\"' '$W/template-prueba-page.html' && grep -q 'class=\"doc acento acento-azul\"' '$W/template-prueba-download.html'"
 
 template_tree_sha() {
   python3 - "$1" <<'PY'
@@ -478,116 +494,202 @@ mv "$W/prueba-removed.json" "$TEMPLATE_CODE/report-templates/prueba.json"
 curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=prueba&idioma=es" > "$W/template-prueba-returned.html"
 check "T11 AC11: ficha de Técnico no vale en Prueba y su borrador persiste al quitar/reponer plantilla" "[ '$CROSS_TICKET_CODE' = 403 ] && [ '$PRUEBA_DRAFT_SHA' = '$PRUEBA_DRAFT_SHA_AFTER_REMOVE' ] && grep -q 'T10-PRUEBA-DRAFT' '$W/template-prueba-returned.html'"
 
-# Spec 021 T12h: branded fixtures live only in the copied T11 tree.
+# Spec 027 T1 (antes 021 T12h): `marca` en una plantilla JSON ya no existe; un marcas/ plantado no cambia nada.
+# El recorrido de marca por HTTP vuelve en T6 desde la biblioteca (POST /marcas).
 mkdir -p "$TEMPLATE_CODE/report-templates/marcas"
 python3 -I -c '
 import copy,json,sys
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
-from findings import SELFTEST_MARCA,selftest_png,selftest_jpeg,strip_image_metadata
+from findings import SELFTEST_MARCA,selftest_png
 code,templates,marks,work=map(Path,sys.argv[1:])
 png=selftest_png(1,1,chunks=((b"tEXt",b"T12H-PNG-CANARY"),))
-jpeg=selftest_jpeg(1,1,segmentos=((0xe1,b"T12H-JPEG-CANARY"),))
-def write(slug,label,name,logo,pie,color=None):
-    data=copy.deepcopy(SELFTEST_MARCA)
-    data["etiqueta"]=label
-    data["marca"].update(nombre=name,logo=logo,pie={"es":pie,"en":"Fictional test use"})
-    if color is None: data["marca"].pop("color",None)
-    else: data["marca"]["color"]=color
-    (templates/(slug+".json")).write_text(json.dumps(data,ensure_ascii=False),encoding="utf-8")
-write("marca-prueba","Marca prueba","Empresa Ficticia & Asociados","marca-prueba","Pie ficticio","#2B5D8C")
-write("marca-jpeg","Marca JPEG","Empresa JPEG ficticia","marca-jpeg","Pie JPEG ficticio")
+data=copy.deepcopy(SELFTEST_MARCA)
+data["etiqueta"]="Marca prueba"
+data["marca"]={"nombre":"Empresa Ficticia & Asociados","logo":"marca-prueba","pie":{"es":"Pie ficticio","en":"Fictional test use"},"color":"#2B5D8C"}
+(templates/"marca-prueba.json").write_text(json.dumps(data,ensure_ascii=False),encoding="utf-8")
 broken=copy.deepcopy(SELFTEST_MARCA)
 broken["etiqueta"]="Marca rota"
-broken["marca"]["logo"]="../x"
+broken["marca"]={"nombre":"Rota","logo":"../x"}
 (templates/"marca-rota.json").write_text(json.dumps(broken,ensure_ascii=False),encoding="utf-8")
 (marks/"marca-prueba.png").write_bytes(png)
-(marks/"marca-jpeg.jpg").write_bytes(jpeg)
-(work/"marca-prueba-clean.png").write_bytes(strip_image_metadata(png))
-(work/"marca-jpeg-clean.jpg").write_bytes(strip_image_metadata(jpeg))
 ' "$TEMPLATE_CODE" "$TEMPLATE_CODE/report-templates" "$TEMPLATE_CODE/report-templates/marcas" "$W"
-check "T12h fixtures: PNG/JPEG ficticios sólo en la copia temporal" "test -f '$TEMPLATE_CODE/report-templates/marca-prueba.json' && test -f '$TEMPLATE_CODE/report-templates/marca-jpeg.json' && grep -aFq T12H-PNG-CANARY '$TEMPLATE_CODE/report-templates/marcas/marca-prueba.png' && grep -aFq T12H-JPEG-CANARY '$TEMPLATE_CODE/report-templates/marcas/marca-jpeg.jpg'"
-
-BRAND_PAGE_CODE="$(curl -s -o "$W/marca-prueba-page.html" -D "$W/marca-prueba-page.headers" -w '%{http_code}' "${TEMPLATE_URL}w/demo-ws/reporte?tipo=marca-prueba&idioma=es")"
-JPEG_PAGE_CODE="$(curl -s -o "$W/marca-jpeg-page.html" -D "$W/marca-jpeg-page.headers" -w '%{http_code}' "${TEMPLATE_URL}w/demo-ws/reporte?tipo=marca-jpeg&idioma=es")"
-BRAND_LEDGER="$(template_field "$W/marca-prueba-page.html" 'Ledger SHA-256')"
-BRAND_DRAFT="$(template_field "$W/marca-prueba-page.html" 'Borrador SHA-256')"
-BRAND_TEMPLATE="$(template_field "$W/marca-prueba-page.html" 'Plantilla SHA-256')"
-BRAND_LOGO="$(template_field "$W/marca-prueba-page.html" 'Logo SHA-256')"
-JPEG_LEDGER="$(template_field "$W/marca-jpeg-page.html" 'Ledger SHA-256')"
-JPEG_DRAFT="$(template_field "$W/marca-jpeg-page.html" 'Borrador SHA-256')"
-JPEG_TEMPLATE="$(template_field "$W/marca-jpeg-page.html" 'Plantilla SHA-256')"
-JPEG_LOGO="$(template_field "$W/marca-jpeg-page.html" 'Logo SHA-256')"
-BRAND_QUERY="tipo=marca-prueba&idioma=es&ledger=$BRAND_LEDGER&borrador=$BRAND_DRAFT&plantilla=$BRAND_TEMPLATE&logo=$BRAND_LOGO"
-JPEG_QUERY="tipo=marca-jpeg&idioma=es&ledger=$JPEG_LEDGER&borrador=$JPEG_DRAFT&plantilla=$JPEG_TEMPLATE&logo=$JPEG_LOGO"
-BRAND_HTML_CODE="$(curl -s -o "$W/marca-prueba.html" -D "$W/marca-prueba.html.headers" -w '%{http_code}' "${TEMPLATE_URL}w/demo-ws/reporte.html?$BRAND_QUERY")"
-BRAND_PRINT_CODE="$(curl -s -o "$W/marca-prueba.print.html" -D "$W/marca-prueba.print.headers" -w '%{http_code}' "${TEMPLATE_URL}w/demo-ws/reporte.imprimir?$BRAND_QUERY")"
-JPEG_HTML_CODE="$(curl -s -o "$W/marca-jpeg.html" -D "$W/marca-jpeg.html.headers" -w '%{http_code}' "${TEMPLATE_URL}w/demo-ws/reporte.html?$JPEG_QUERY")"
-JPEG_PRINT_CODE="$(curl -s -o "$W/marca-jpeg.print.html" -D "$W/marca-jpeg.print.headers" -w '%{http_code}' "${TEMPLATE_URL}w/demo-ws/reporte.imprimir?$JPEG_QUERY")"
+check "T12h fixtures: plantillas con marca y un marcas/ plantado sólo en la copia temporal" "test -f '$TEMPLATE_CODE/report-templates/marca-prueba.json' && test -f '$TEMPLATE_CODE/report-templates/marca-rota.json' && grep -aFq T12H-PNG-CANARY '$TEMPLATE_CODE/report-templates/marcas/marca-prueba.png'"
 TECH_PAGE_CODE="$(curl -s -o "$W/marca-tecnico-page.html" -D "$W/marca-tecnico-page.headers" -w '%{http_code}' "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es")"
 TECH_LEDGER="$(template_field "$W/marca-tecnico-page.html" 'Ledger SHA-256')"
 TECH_DRAFT="$(template_field "$W/marca-tecnico-page.html" 'Borrador SHA-256')"
 TECH_TEMPLATE="$(template_field "$W/marca-tecnico-page.html" 'Plantilla SHA-256')"
 TECH_QUERY="tipo=tecnico&idioma=es&ledger=$TECH_LEDGER&borrador=$TECH_DRAFT&plantilla=$TECH_TEMPLATE"
 TECH_HTML_CODE="$(curl -s -o "$W/marca-tecnico.html" -D "$W/marca-tecnico.html.headers" -w '%{http_code}' "${TEMPLATE_URL}w/demo-ws/reporte.html?$TECH_QUERY")"
-check "T12h HTTP: páginas y descargas PNG/JPEG y Técnico responden 200" "[ '$BRAND_PAGE_CODE' = 200 ] && [ '$JPEG_PAGE_CODE' = 200 ] && [ '$BRAND_HTML_CODE' = 200 ] && [ '$BRAND_PRINT_CODE' = 200 ] && [ '$JPEG_HTML_CODE' = 200 ] && [ '$JPEG_PRINT_CODE' = 200 ] && [ '$TECH_PAGE_CODE' = 200 ] && [ '$TECH_HTML_CODE' = 200 ]"
-
+BRAND_TYPE_CODE="$(curl -s -o "$W/marca-prueba-page.html" -w '%{http_code}' "${TEMPLATE_URL}w/demo-ws/reporte?tipo=marca-prueba&idioma=es")"
+check "T12h AC11: marca en la plantilla = clave desconocida que nombra archivo y raíz.marca; Técnico sigue con su marca de Gekko" "[ '$TECH_PAGE_CODE' = 200 ] && [ '$TECH_HTML_CODE' = 200 ] && grep -q 'marca-prueba.json' '$W/marca-tecnico-page.html' && grep -q 'marca-rota.json' '$W/marca-tecnico-page.html' && grep -q 'raíz.marca' '$W/marca-tecnico-page.html' && grep -q 'clave desconocida' '$W/marca-tecnico-page.html' && ! grep -q 'class=\"dmarca\"' '$W/marca-tecnico-page.html' && ! grep -aq 'Empresa Ficticia' '$W/marca-tecnico.html'"
 cat > "$W/verify-brand.py" <<'PY_VERIFY_BRAND'
-import base64,hashlib,html,re,sys
+import base64,re,sys
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
 from findings_web import BRAND_PNG
-_,code,brand_page,brand_html,brand_print_headers,png_clean,jpeg_page,jpeg_html,jpeg_print_headers,jpeg_clean,brand_page_headers,tech_page_headers,tech_html=sys.argv
-def need(condition,message):
-    if not condition: raise SystemExit(message)
-def header(path):
-    return next((line.split(":",1)[1].strip() for line in Path(path).read_text().splitlines()
-                 if line.lower().startswith("content-security-policy:")),"")
-def style(path):
-    found=re.findall(r"<style>(.*?)</style>",Path(path).read_text(encoding="utf-8"),re.S)
-    need(len(found)==1,f"{path}: style count")
-    return found[0]
-def preview(path,mime,clean,alt,canary):
-    body=Path(path).read_text(encoding="utf-8")
-    tags=re.findall(r'<img class="dmarca"[^>]*>',body)
-    need(len(tags)==1,f"{path}: preview image count")
-    match=re.fullmatch(r'<img class="dmarca" src="data:(image/png|image/jpeg);base64,([A-Za-z0-9+/=]+)" alt="([^"<>]*)">',tags[0])
-    need(match is not None,f"{path}: preview image form")
-    raw=base64.b64decode(match.group(2),validate=True)
-    need(match.group(1)==mime and raw==Path(clean).read_bytes(),f"{path}: cleaned image")
-    need(match.group(3)==html.escape(alt,quote=True),f"{path}: escaped alt")
-    need(canary not in body and canary.encode() not in raw,f"{path}: metadata leak")
-def document(path,headers,clean,mime,color,name,footer):
-    body=Path(path).read_text(encoding="utf-8")
-    sheet=style(path)
-    encoded=base64.b64encode(Path(clean).read_bytes()).decode()
-    need(f"url(data:{mime};base64,{encoded})" in sheet,f"{path}: logo CSS")
-    need(color in sheet if color else ".acento-marca{" not in sheet,f"{path}: accent CSS")
-    foot=re.search(r'<tfoot class="print-foot"><tr><td>(.*?)</td></tr></tfoot>',body,re.S)
-    need(foot is not None and html.escape(name) in foot.group(1) and html.escape(footer) in foot.group(1),f"{path}: escaped footer")
-    digest=base64.b64encode(hashlib.sha256(sheet.encode()).digest()).decode()
-    need(f"sha256-{digest}" in body,f"{path}: embedded CSP hash")
-    need(f"style-src 'sha256-{digest}'" in header(headers),f"{headers}: response CSP hash")
-preview(brand_page,"image/png",png_clean,"Empresa Ficticia & Asociados","T12H-PNG-CANARY")
-preview(jpeg_page,"image/jpeg",jpeg_clean,"Empresa JPEG ficticia","T12H-JPEG-CANARY")
-document(brand_html,brand_print_headers,png_clean,"image/png",".acento-marca{--al:#2b5d8c;--an:#2b5d8c}","Empresa Ficticia & Asociados","Pie ficticio")
-document(jpeg_html,jpeg_print_headers,jpeg_clean,"image/jpeg","","Empresa JPEG ficticia","Pie JPEG ficticio")
-need(header(brand_page_headers)==header(tech_page_headers),"page CSP changed with branded template")
+_,code,tech_html,planted_png=sys.argv
 tech=Path(tech_html).read_text(encoding="utf-8")
-need("url(data:image/png;base64,"+BRAND_PNG["horizontal-claro"]+")" in style(tech_html),"tecnico HTML missing Gekko logo")
-need(base64.b64encode(Path(png_clean).read_bytes()).decode() not in tech and base64.b64encode(Path(jpeg_clean).read_bytes()).decode() not in tech,"tecnico HTML leaked template logo")
-print("PNG/JPEG preview, download CSS, footer and CSP OK")
+found=re.findall(r"<style>(.*?)</style>",tech,re.S)
+if len(found)!=1: raise SystemExit("tecnico HTML style count")
+if "url(data:image/png;base64,"+BRAND_PNG["horizontal-claro"]+")" not in found[0]: raise SystemExit("tecnico HTML missing Gekko logo")
+if base64.b64encode(Path(planted_png).read_bytes()).decode() in tech or b"T12H-PNG-CANARY" in tech.encode(): raise SystemExit("tecnico HTML leaked the planted marcas/ logo")
+print("planted marcas/ and marca-in-template change no output OK")
 PY_VERIFY_BRAND
-python3 -I "$W/verify-brand.py" "$TEMPLATE_CODE" "$W/marca-prueba-page.html" "$W/marca-prueba.html" "$W/marca-prueba.print.headers" "$W/marca-prueba-clean.png" "$W/marca-jpeg-page.html" "$W/marca-jpeg.html" "$W/marca-jpeg.print.headers" "$W/marca-jpeg-clean.jpg" "$W/marca-prueba-page.headers" "$W/marca-tecnico-page.headers" "$W/marca-tecnico.html"
+python3 -I "$W/verify-brand.py" "$TEMPLATE_CODE" "$W/marca-tecnico.html" "$TEMPLATE_CODE/report-templates/marcas/marca-prueba.png"
 BRAND_VERIFY_CODE=$?
-check "T12h AC14/AC15/AC16: preview PNG/JPEG, CSS, pies y CSP" "[ '$BRAND_VERIFY_CODE' = 0 ] && cmp '$W/marca-prueba.html' '$W/marca-prueba.print.html' && cmp '$W/marca-jpeg.html' '$W/marca-jpeg.print.html'"
-BRAND_LOGO_FILE_SHA="$(sha256sum "$TEMPLATE_CODE/report-templates/marcas/marca-prueba.png" | cut -d' ' -f1)"
-check "T12h AC17: Procedencia logo coincide con SHA-256 del PNG" "[ '$BRAND_LOGO' = '$BRAND_LOGO_FILE_SHA' ] && grep -q 'logo=$BRAND_LOGO' '$W/marca-prueba-page.html'"
-check "T12h AC18: marca-rota se rechaza y el aviso nombra archivo y clave" "grep -q 'marca-rota.json' '$W/marca-prueba-page.html' && grep -q 'marca.logo' '$W/marca-prueba-page.html'"
-cp "$TEMPLATE_CODE/report-templates/marcas/marca-prueba.png" "$W/marca-prueba-original.png"
-python3 -I -c 'import sys; sys.path.insert(0,sys.argv[1]); from findings import selftest_png; open(sys.argv[2],"wb").write(selftest_png(2,1))' "$TEMPLATE_CODE" "$TEMPLATE_CODE/report-templates/marcas/marca-prueba.png"
-STALE_BRAND_CODE="$(curl -s -o "$W/marca-prueba-stale.out" -D "$W/marca-prueba-stale.headers" -w '%{http_code}' "${TEMPLATE_URL}w/demo-ws/reporte.html?$BRAND_QUERY")"
-check "T12h AC17: pin logo obsoleto da 409 sin archivo" "[ '$STALE_BRAND_CODE' = 409 ] && ! grep -qi '^Content-Disposition:' '$W/marca-prueba-stale.headers'"
+check "T12h AC11: un marcas/ plantado no cambia ninguna salida de Técnico (logo de Gekko, sin el plantado ni su canario)" "[ '$BRAND_VERIFY_CODE' = 0 ]"
+check "T12h AC11: la plantilla con marca no se ofrece como tipo (sin su marca ni su canario en la página)" "! grep -aq 'T12H-PNG-CANARY' '$W/marca-prueba-page.html' && ! grep -aq 'class=\"dmarca\"' '$W/marca-prueba-page.html'"
+# Spec 027 T6, reescrito por D10 en T12 (AC1, AC3, AC4, AC7, AC9, AC10, AC17): la biblioteca por HTTP real. Subir dos marcas por POST /w/<ws>/reporte/marca (PNG y JPEG con canarios),
+# elegirlas por borrador, verificar las tres salidas, pin viejo = cambiar el archivo de marca en disco, borrar, /marcas = 404, y el logo del cliente subido y quitado.
+GIT_BEFORE_027="$(git -C "$REPO" status --porcelain 2>/dev/null)"
+LIB="$XDG_CONFIG_HOME/gekko/marcas"
+DEMO_WS="$TEMPLATE_ROOT/engagements/demo-ws"
+python3 -I -c '
+import sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from findings import selftest_png,selftest_jpeg
+w=Path(sys.argv[2])
+(w/"brand-a.png").write_bytes(selftest_png(1,1,chunks=((b"tEXt",b"T6-PNG-CANARY"),)))
+(w/"brand-b.jpg").write_bytes(selftest_jpeg(1,1,segmentos=((0xe1,b"T6-JPEG-CANARY"),)))
+(w/"client.png").write_bytes(selftest_png(1,1,chunks=((b"tEXt",b"T6-CLIENT-CANARY"),)))
+(w/"not-image.txt").write_text("no soy una imagen")
+' "$TEMPLATE_CODE" "$W"
+cat > "$W/verify-brand-027.py" <<'PY_VERIFY_027'
+import base64,hashlib,json,re,sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from findings_web import BRAND_PNG
+_,code,html_file,print_file,md_file,brand_file,planted,mime,pie,color,canary=sys.argv
+page,printed,md=(Path(p).read_text(encoding="utf-8") for p in (html_file,print_file,md_file))
+brand=json.loads(Path(brand_file).read_text(encoding="utf-8"))
+logo=base64.b64decode(brand["logo"])
+fail=lambda why:sys.exit("verify-brand-027: "+why)
+if canary.encode() in logo or canary in page+printed+md: fail("canary in the stored logo or in an output")
+if page!=printed: fail(".html and .imprimir differ")
+styles=re.findall(r"<style>(.*?)</style>",page,re.S)
+if len(styles)!=1: fail("style count")
+if "url(data:"+mime+";base64,"+brand["logo"]+")" not in styles[0]: fail("clean logo not in the signed CSS")
+if BRAND_PNG["horizontal-claro"] in page: fail("Gekko logo still in the page")
+if "acento-marca" in page or "--al:#7a3e9d" in page or "--al:#2b5d8c" in page: fail("brand colour or accent reached the output (spec 027 D7)")
+foot=re.search(r'<tfoot class="print-foot"><tr><td>(.*?)</td></tr></tfoot>',page,re.S)
+if not foot or pie in page or color in page or brand["nombre"].replace("&","&amp;") in foot[1]: fail("footer is the classification only (spec 027 D7)")
+digest=base64.b64encode(hashlib.sha256(styles[0].encode()).digest()).decode()
+if "sha256-"+digest not in page.replace("&#x27;",""): fail("CSP style hash")
+for control in ("<input","<form","<label","Marca del emisor","Dato del cliente","Gekko (por defecto)"):
+    if control in page: fail("control in the deliverable: "+control)
+if base64.b64encode(Path(planted).read_bytes()).decode() in page or b"T12H-PNG-CANARY" in page.encode(): fail("planted marcas/ logo leaked")
+if "gekko" in md.casefold() or "gekko" in re.sub(r"data:image/[a-z]+;base64,[A-Za-z0-9+/=]+","",page).casefold(): fail("«gekko» in an output")
+print("brand outputs OK")
+PY_VERIFY_027
+dl_link() { # dl_link <página> <ext>: el enlace de descarga de la página, con sus &amp; resueltos
+  python3 - "$1" "$2" <<'PY'
+import html,re,sys
+print(html.unescape(re.search(r'href="(/w/demo-ws/reporte\.%s\?[^"]+)"' % sys.argv[2], open(sys.argv[1], encoding="utf-8").read())[1]))
+PY
+}
+fetch_dl() { curl -s -o "$W/$1.$2" -D "$W/$1.$2.headers" -w '%{http_code}' "${TEMPLATE_URL}$(dl_link "$W/$3" "$2" | sed 's|^/||')"; }
+choose_brand() { # choose_brand <id|""> <página de partida>: guarda la elección del workspace con el borrador y devuelve el código
+  local seen ticket seen_brand
+  seen="$(form_value "$W/$2" 'action="/w/demo-ws/reporte/borrador"' visto)"
+  seen_brand="$(form_value "$W/$2" 'action="/w/demo-ws/reporte/borrador"' visto_marca)"
+  ticket="$(form_value "$W/$2" 'action="/w/demo-ws/reporte/borrador"' ficha)"
+  curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' --data-urlencode 'tipo=tecnico' --data-urlencode 'idioma=es' \
+    --data-urlencode 'accion=guardar' --data-urlencode "marca=$1" --data-urlencode "visto=$seen" --data-urlencode "visto_marca=$seen_brand" --data-urlencode "ficha=$ticket" "${TEMPLATE_URL}w/demo-ws/reporte/borrador"
+}
+MARCA_URL="${TEMPLATE_URL}w/demo-ws/reporte/marca"
+MARCA_FORM='class="id-up" method="post" action="/w/demo-ws/reporte/marca"'
+curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/lib-0.html"
+GET_MARCAS="$(curl -s -o /dev/null -w '%{http_code}' "${TEMPLATE_URL}marcas")"; GET_MARCAS_Q="$(curl -s -o /dev/null -w '%{http_code}' "${TEMPLATE_URL}marcas?accion=borrar&volver=/")"
+POST_MARCAS="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' -F accion=subir "${TEMPLATE_URL}marcas")"; GET_NEW_ROUTE="$(curl -s -o /dev/null -w '%{http_code}' "$MARCA_URL")"
+check "T6 AC4/AC17: la sección «Identidad del reporte» (bloque del emisor) con la biblioteca ausente lleva el formulario de subir con los ganchos, no crea nada, y /marcas ya no existe (GET 404, POST 405, la ruta nueva por GET 404)" "grep -q 'id=\"id-emisor\"' '$W/lib-0.html' && grep -q 'data-max-archivos=\"1\"' '$W/lib-0.html' && grep -q 'data-guard' '$W/lib-0.html' && ! grep -q '/marcas\|Administrar marcas' '$W/lib-0.html' && [ ! -e '$XDG_CONFIG_HOME/gekko' ] && [ '$GET_MARCAS' = 404 ] && [ '$GET_MARCAS_Q' = 404 ] && [ '$POST_MARCAS' = 405 ] && [ '$GET_NEW_ROUTE' = 404 ]"
+CREATE_TICKET="$(form_value "$W/lib-0.html" "$MARCA_FORM" ficha)"
+create_brand() { # create_brand <archivo> <mime> <nombre> <pie_es (obsoleto: no se envía)> <color (obsoleto: no se envía)> [ficha]
+  curl -s -o "$W/create.out" -D "$W/create.headers" -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' -F accion=subir -F visto=ninguno -F tipo=tecnico -F idioma=es -F "ficha=${6:-$CREATE_TICKET}" \
+    -F "nombre=$3" -F "archivo=@$1;type=$2" "$MARCA_URL"
+}
+BAD_TICKET_CODE="$(create_brand "$W/brand-a.png" image/png 'X' 'p' '#2B5D8C' 0000000000000000000000000000000000000000000000000000000000000000)"
+NOT_IMAGE_CODE="$(create_brand "$W/not-image.txt" image/png 'X' 'p' '#2B5D8C')"
+LOW_CONTRAST_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' -F accion=subir -F visto=ninguno -F tipo=tecnico -F idioma=es -F "ficha=$CREATE_TICKET" -F nombre=X -F 'pie_es=p' -F 'color=#2B5D8C' -F "archivo=@$W/brand-a.png;type=image/png" "$MARCA_URL")"
+check "T6 AC3/AC2: crear con ficha falsa da 403; un archivo que no es imagen o un pie y un color (campos de la 021) dan 422; la biblioteca sigue sin existir" "[ '$BAD_TICKET_CODE' = 403 ] && [ '$NOT_IMAGE_CODE' = 422 ] && [ '$LOW_CONTRAST_CODE' = 422 ] && [ ! -e '$XDG_CONFIG_HOME/gekko' ]"
+A_CODE="$(create_brand "$W/brand-a.png" image/png 'Empresa Ficticia & Asociados' 'Pie ficticio' '#2B5D8C')"
+BRAND_A="$(ls "$LIB" 2>/dev/null | sed -n 's/^\([0-9a-f]\{16\}\)\.json$/\1/p' | head -n1)"
+check "T6 AC1/AC4: subir por la ruta nueva con un PNG con canario tEXt da 303, un <id>.json 0600 en carpetas 0700, sólo nombre y logo (sin pie ni color) y el logo sin canario" "[ '$A_CODE' = 303 ] && [ -n '$BRAND_A' ] && [ \"\$(stat -c %a '$LIB/$BRAND_A.json')\" = 600 ] && [ \"\$(stat -c %a '$LIB')\" = 700 ] && [ \"\$(stat -c %a '$XDG_CONFIG_HOME/gekko')\" = 700 ] && ! grep -q '\"color\"\\|\"pie\"' '$LIB/$BRAND_A.json' && ! grep -aq T6-PNG-CANARY '$LIB/$BRAND_A.json' && python3 -I -c 'import base64,json,sys; raise SystemExit(1 if b\"T6-PNG-CANARY\" in base64.b64decode(json.load(open(sys.argv[1]))[\"logo\"]) else 0)' '$LIB/$BRAND_A.json'"
+curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/lib-1.html"
+CREATE_TICKET="$(form_value "$W/lib-1.html" "$MARCA_FORM" ficha)"
+B_CODE="$(create_brand "$W/brand-b.jpg" image/jpeg 'Segunda Marca' 'Pie dos' '#7A3E9D')"
+BRAND_B="$(ls "$LIB" | sed -n 's/^\([0-9a-f]\{16\}\)\.json$/\1/p' | grep -v "$BRAND_A" | head -n1)"
+check "T6 AC1: subir un JPEG con canario COM da 303 y su logo guardado no lo trae" "[ '$B_CODE' = 303 ] && [ -n '$BRAND_B' ] && ! grep -aq T6-JPEG-CANARY '$LIB/$BRAND_B.json' && python3 -I -c 'import base64,json,sys; raise SystemExit(1 if b\"T6-JPEG-CANARY\" in base64.b64decode(json.load(open(sys.argv[1]))[\"logo\"]) else 0)' '$LIB/$BRAND_B.json'"
+# elegir A por el borrador de demo-ws y bajar las tres salidas
+curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/brand-page-0.html"
+CHOOSE_A="$(choose_brand "$BRAND_A" brand-page-0.html)"
+curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/brand-page-a.html"
+check "T6 AC5: «Cambiar» lista las dos marcas como botones de #borrador y «Quitar», con A pulsada tras guardar el borrador (4 imágenes de marca: la hoja, el recuadro del emisor y las dos miniaturas de la lista); ni radios ni fieldset de marca" "[ '$CHOOSE_A' = 303 ] && [ \"\$(grep -o 'form=\"borrador\" type=\"submit\" name=\"elegir\"' '$W/brand-page-a.html' | wc -l)\" = 3 ] && grep -q 'name=\"elegir\" value=\"$BRAND_A\" formaction=\"[^\"]*\" aria-pressed=\"true\"' '$W/brand-page-a.html' && ! grep -q 'type=\"radio\"\|<fieldset\|Administrar marcas' '$W/brand-page-a.html' && [ \"\$(cat '$DEMO_WS/.gekko-web/marca-elegida')\" = '$BRAND_A' ] && [ \"\$(grep -o '<img class=\"dmarca\"' '$W/brand-page-a.html' | wc -l)\" = 4 ]"
+A_HTML="$(fetch_dl brand-a html brand-page-a.html)"; A_PRINT="$(fetch_dl brand-a imprimir brand-page-a.html)"; A_MD="$(fetch_dl brand-a md brand-page-a.html)"
+mv "$W/brand-a.imprimir" "$W/brand-a.print.html"
+python3 -I "$W/verify-brand-027.py" "$TEMPLATE_CODE" "$W/brand-a.html" "$W/brand-a.print.html" "$W/brand-a.md" "$LIB/$BRAND_A.json" "$TEMPLATE_CODE/report-templates/marcas/marca-prueba.png" image/png 'Pie ficticio' '#2b5d8c' T6-PNG-CANARY
+BRAND_A_VERIFY=$?
+check "T6 AC6/AC7/AC10: con A elegida las tres salidas dan 200, llevan su logo limpio en el CSS firmado, el pie sólo con la clasificación, sin acento de marca y con su nombre en el .md, sin controles, sin canario, sin el marcas/ plantado y sin «gekko»" "[ '$A_HTML' = 200 ] && [ '$A_PRINT' = 200 ] && [ '$A_MD' = 200 ] && [ '$BRAND_A_VERIFY' = 0 ] && grep -qi 'Content-Disposition: attachment' '$W/brand-a.html.headers' && grep -q 'Empresa Ficticia' '$W/brand-a.md'"
+# AC6 (enm. D6): la marca es del workspace: B guardada desde Ejecutivo la muestra también Técnico; después se vuelve a A para seguir
+curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=ejecutivo&idioma=es" > "$W/brand-page-exec.html"
+EXEC_SEEN="$(form_value "$W/brand-page-exec.html" 'action="/w/demo-ws/reporte/borrador"' visto)"
+EXEC_TICKET="$(form_value "$W/brand-page-exec.html" 'action="/w/demo-ws/reporte/borrador"' ficha)"
+EXEC_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' --data-urlencode 'tipo=ejecutivo' --data-urlencode 'idioma=es' --data-urlencode 'accion=guardar' --data-urlencode "marca=$BRAND_B" --data-urlencode "visto=$EXEC_SEEN" --data-urlencode "visto_marca=$(form_value "$W/brand-page-exec.html" 'action="/w/demo-ws/reporte/borrador"' visto_marca)" --data-urlencode "ficha=$EXEC_TICKET" "${TEMPLATE_URL}w/demo-ws/reporte/borrador")"
+curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=ejecutivo&idioma=es" > "$W/brand-page-b.html"
+B_HTML_URL="${TEMPLATE_URL}$(dl_link "$W/brand-page-b.html" html | sed 's|^/||')"
+B_HTML_CODE="$(curl -s -o "$W/brand-b.html" -w '%{http_code}' "$B_HTML_URL")"
+curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/brand-page-b-tec.html"
+curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/brand-page-b2.html"
+BACK_TO_A="$(choose_brand "$BRAND_A" brand-page-b2.html)"
+curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/brand-page-a.html"
+check "T6 AC6: B elegida desde el reporte Ejecutivo da sólo su logo JPEG (sin pie ni color) y ni el logo ni el nombre de A, y el reporte Técnico del workspace la muestra pulsada (una marca por workspace)" "[ '$EXEC_CODE' = 303 ] && [ '$BACK_TO_A' = 303 ] && grep -q 'name=\"elegir\" value=\"$BRAND_B\" formaction=\"[^\"]*\" aria-pressed=\"true\"' '$W/brand-page-b-tec.html' && [ '$B_HTML_CODE' = 200 ] && grep -q 'url(data:image/jpeg;base64,' '$W/brand-b.html' && ! grep -q 'Pie dos' '$W/brand-b.html' && ! grep -q -- '--al:#7a3e9d' '$W/brand-b.html' && ! grep -q 'Empresa Ficticia' '$W/brand-b.html' && ! grep -aq T6-JPEG-CANARY '$W/brand-b.html'"
+# AC7: el pin de la descarga. Cambiar el archivo de la marca A en disco (como otra pestaña o a mano) invalida el enlace mostrado antes
+A_OLD_LINK="$(dl_link "$W/brand-page-a.html" html)"
+DEL_SEEN="$(form_value "$W/lib-1.html" "name=\"id\" value=\"$BRAND_A\"" visto)"
+DEL_TICKET="$(form_value "$W/lib-1.html" "name=\"id\" value=\"$BRAND_A\"" ficha)"
+python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["nombre"]="Empresa Ficticia II"; open(p,"w").write(json.dumps(d,ensure_ascii=False))' "$LIB/$BRAND_A.json"
+STALE_PIN_CODE="$(curl -s -o "$W/stale-pin.out" -D "$W/stale-pin.headers" -w '%{http_code}' "${TEMPLATE_URL}${A_OLD_LINK#/}")"
+STALE_DEL_CODE="$(curl -s -o "$W/stale-del.out" -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' -F accion=borrar -F confirmar=1 -F tipo=tecnico -F idioma=es -F "id=$BRAND_A" -F "visto=$DEL_SEEN" -F "ficha=$DEL_TICKET" "$MARCA_URL")"
+curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/brand-page-a2.html"
+NEW_PIN_CODE="$(fetch_dl brand-a2 html brand-page-a2.html)"
+check "T6 AC3/AC7: cambiado el archivo de la marca A en disco, el enlace de antes da 409 sin archivo; borrarla con la huella vieja da 409 y conserva el archivo; el enlace nuevo da 200" "[ '$STALE_PIN_CODE' = 409 ] && ! grep -qi '^Content-Disposition:' '$W/stale-pin.headers' && [ '$STALE_DEL_CODE' = 409 ] && [ -e '$LIB/$BRAND_A.json' ] && [ '$NEW_PIN_CODE' = 200 ] && grep -q 'Empresa Ficticia II' '$W/brand-a2.html'"
+# AC8: borrar la marca elegida; el borrador conserva el id y las descargas dan 409
+curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/lib-2.html"
+DEL_MARK="name=\"id\" value=\"$BRAND_A\""
+NOBOX_CODE="$(curl -s -o "$W/nobox.out" -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' -F accion=borrar -F tipo=tecnico -F idioma=es -F "id=$BRAND_A" -F "visto=$(form_value "$W/lib-2.html" "$DEL_MARK" visto)" -F "ficha=$(form_value "$W/lib-2.html" "$DEL_MARK" ficha)" "$MARCA_URL")"
+DEL_CODE_A="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' -F accion=borrar -F confirmar=1 -F tipo=tecnico -F idioma=es -F "id=$BRAND_A" -F "visto=$(form_value "$W/lib-2.html" "$DEL_MARK" visto)" -F "ficha=$(form_value "$W/lib-2.html" "$DEL_MARK" ficha)" "$MARCA_URL")"
+curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/brand-page-gone.html"
+# spec 029 T1: the page no longer draws download links it knows are 409 (Exportación bloqueada); the links shown before the delete are what must fail
+# spec 029 T6: and they fail for the gone brand (its own body), not for any other pin
+GONE_DL="$(for ext in md html imprimir; do curl -s -o "$W/gone-$ext.out" -w '%{http_code} ' "${TEMPLATE_URL}$(dl_link "$W/lib-2.html" $ext | sed 's|^/||')"; done)"
+check "T6 AC8: borrar sin la casilla da 422 (dentro del bloque del emisor) y conserva el archivo; con ella da 303 y lo quita; la página dice que la marca elegida ya no existe, no dibuja descargas («Exportación bloqueada», spec 029) y los enlaces de antes dan 409" "[ '$NOBOX_CODE' = 422 ] && grep -q 'casilla de confirmación' '$W/nobox.out' && [ '$DEL_CODE_A' = 303 ] && [ ! -e '$LIB/$BRAND_A.json' ] && grep -q 'ya no existe' '$W/brand-page-gone.html' && grep -q 'Exportación bloqueada · la marca elegida no está disponible' '$W/brand-page-gone.html' && ! grep -q '<a data-descarga' '$W/brand-page-gone.html' && [ \"\$(cat '$DEMO_WS/.gekko-web/marca-elegida')\" = '$BRAND_A' ] && [ '$GONE_DL' = '409 409 409 ' ] && grep -q 'La marca elegida ya no existe' '$W/gone-md.out' && grep -q 'La marca elegida ya no existe' '$W/gone-html.out' && grep -q 'La marca elegida ya no existe' '$W/gone-imprimir.out'"
+BACK_CODE="$(choose_brand "" brand-page-gone.html)"
+curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/brand-page-back.html"
+BACK_DL="$(fetch_dl brand-back html brand-page-back.html)"
+check "T6 AC8: volver a «Gekko (por defecto)» deja la elección del workspace vacía y la descarga vuelve a 200" "[ '$BACK_CODE' = 303 ] && [ -f '$DEMO_WS/.gekko-web/marca-elegida' ] && [ ! -s '$DEMO_WS/.gekko-web/marca-elegida' ] && [ '$BACK_DL' = 200 ]"
+# AC9: el logo del cliente, subido y quitado
+curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/client-page-0.html"
+CLIENT_HTML_BEFORE="$W/client-before.html"
+curl -s -o "$CLIENT_HTML_BEFORE" "${TEMPLATE_URL}$(dl_link "$W/client-page-0.html" html | sed 's|^/||')"
+LOGO_ACTION="${TEMPLATE_URL}w/demo-ws/reporte/logo-cliente"
+UP_TICKET="$(form_value "$W/client-page-0.html" 'class="id-up" method="post" action="/w/demo-ws/reporte/logo-cliente"' ficha)"
+UP_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' -F accion=subir -F tipo=tecnico -F idioma=es -F visto=ninguno -F "ficha=$UP_TICKET" -F "archivo=@$W/client.png;type=image/png" "$LOGO_ACTION")"
+UP_FORGED="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: cross-site' -F accion=subir -F tipo=tecnico -F idioma=es -F visto=ninguno -F "ficha=$UP_TICKET" -F "archivo=@$W/client.png;type=image/png" "$LOGO_ACTION")"
+curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/client-page-1.html"
+CLIENT_HTML_CODE="$(fetch_dl client html client-page-1.html)"; CLIENT_PRINT_CODE="$(fetch_dl client imprimir client-page-1.html)"; CLIENT_MD_CODE="$(fetch_dl client md client-page-1.html)"
+check "T6 AC9: subir el logo del cliente da 303 (cross-site da 403), guarda sólo la copia limpia en el workspace y no deja nada más en el árbol" "[ '$UP_CODE' = 303 ] && [ '$UP_FORGED' = 403 ] && [ -f '$DEMO_WS/.gekko-web/logo-cliente' ] && [ \"\$(stat -c %a '$DEMO_WS/.gekko-web/logo-cliente')\" = 600 ] && ! grep -aq T6-CLIENT-CANARY '$DEMO_WS/.gekko-web/logo-cliente' && [ \"\$(find '$TEMPLATE_ROOT' '$W/xdg' -name 'logo-cliente*' | wc -l)\" = 1 ]"
+check "T6 AC9: la portada de la página (y el recuadro del bloque del cliente, dos en la página), el .html y el .imprimir llevan una sola <img class=dcliente> con el logo limpio y el .md ninguna" "[ '$CLIENT_HTML_CODE' = 200 ] && [ '$CLIENT_PRINT_CODE' = 200 ] && [ '$CLIENT_MD_CODE' = 200 ] && [ \"\$(grep -o '<img class=\"dcliente\"' '$W/client-page-1.html' | wc -l)\" = 2 ] && [ \"\$(grep -o '<img class=\"dcliente\"' '$W/client.html' | wc -l)\" = 1 ] && cmp -s '$W/client.html' '$W/client.imprimir' && ! grep -q dcliente '$W/client.md' && ! grep -aq T6-CLIENT-CANARY '$W/client.html' '$W/client-page-1.html'"
+RM_TICKET="$(form_value "$W/client-page-1.html" 'name="accion" value="quitar"' ficha)"
+RM_SEEN="$(form_value "$W/client-page-1.html" 'name="accion" value="quitar"' visto)"
+RM_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' -F accion=quitar -F tipo=tecnico -F idioma=es -F "visto=$RM_SEEN" -F "ficha=$RM_TICKET" "$LOGO_ACTION")"
+curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/client-page-2.html"
+curl -s -o "$W/client-after.html" "${TEMPLATE_URL}$(dl_link "$W/client-page-2.html" html | sed 's|^/||')"
+check "T6 AC9: quitar el logo da 303, borra el archivo y el .html vuelve a los bytes de antes" "[ '$RM_CODE' = 303 ] && [ ! -e '$DEMO_WS/.gekko-web/logo-cliente' ] && cmp -s '$CLIENT_HTML_BEFORE' '$W/client-after.html'"
+# AC4: nada de esto toca el repo
+GIT_AFTER_027="$(git -C "$REPO" status --porcelain 2>/dev/null)"
+check "T6 AC4: subir, borrar y subir logo de cliente no cambian el git status del repo, y el XDG real no se tocó" "[ \"\$GIT_BEFORE_027\" = \"\$GIT_AFTER_027\" ] && [ ! -e '$W/home/.config/gekko' ] && [ -d '$XDG_CONFIG_HOME/gekko/marcas' ]"
+
 kill -INT "$TEMPLATE_SERVE_PID" 2>/dev/null
 check "T11 serve: se apaga sólo el PID numérico del servidor de plantillas" "poll '! kill -0 $TEMPLATE_SERVE_PID'"
 TEMPLATE_SERVE_PID=""
@@ -623,10 +725,18 @@ C_NUEVO="$(scrape "$W/comment-form.html" '/comentario"' nuevo)"; C_FICHA="$(scra
 COMMENT_CODE="$(curl -s -o /dev/null -w '%{http_code}' -H 'Sec-Fetch-Site: same-origin' -F "archivo=@$W/comentario.png" \
   --form-string 'texto=captura de la nueva prueba' --form-string 'accion=agregar' --form-string "nuevo=$C_NUEVO" --form-string "ficha=$C_FICHA" "${URL}w/demo-ws/f/2/comentario")"
 PNG_SHA="$(sha256sum "$W/comentario.png" | cut -d' ' -f1)"
-check "spec 024 AC1: comentario con imagen subida por curl -F da 303 y guarda el mismo sha256" "[ '$COMMENT_CODE' = 303 ] && [ \"\$(sha256sum '$W/root24/engagements/demo-ws/evidencia/$PNG_SHA.png' | cut -d' ' -f1)\" = '$PNG_SHA' ] && curl -fsS '${URL}w/demo-ws/f/2' | grep -q 'alt=\"Captura 1\"'"
+check "spec 024 AC1: comentario con imagen subida por curl -F da 303 y guarda el mismo sha256" "[ '$COMMENT_CODE' = 303 ] && [ \"\$(sha256sum '$W/root24/engagements/demo-ws/evidencia/$PNG_SHA.png' | cut -d' ' -f1)\" = '$PNG_SHA' ] && curl -fsS '${URL}w/demo-ws/f/2' | grep -c 'alt=\"Captura 1\"'"
 curl -fsS -D "$W/report-csp.headers" "${URL}w/demo-ws/reporte" -o "$W/report-csp.html"
 curl -fsS -D "$W/list-csp.headers" "${URL}w/demo-ws/" -o /dev/null
-check "spec 024 AC5: la CSP del reporte lleva script-src con hash y la de la lista no" "grep -qi \"^Content-Security-Policy:.*script-src 'sha256-\" '$W/report-csp.headers' && ! grep -qi 'script-src' '$W/list-csp.headers' && [ \"\$(grep -c '<script' '$W/report-csp.html')\" = 1 ]"
+curl -fsS -D "$W/index-csp.headers" "${URL}" -o /dev/null
+curl -fsS -D "$W/detail-csp.headers" "${URL}w/demo-ws/f/2" -o /dev/null
+MD_HREF="$(python3 -I -c 'import html,re,sys; print(html.unescape(re.search(r"href=\"(/w/demo-ws/reporte\.md\?[^\"]+)\"", open(sys.argv[1]).read())[1]))' "$W/report-csp.html")"
+curl -fsS -D "$W/md-csp.headers" "${URL}${MD_HREF#/}" -o /dev/null
+PAGE_JS_HASH="$(python3 -I -c 'import sys; sys.path.insert(0,sys.argv[1]); import findings_web; print(findings_web.PAGE_JS_HASH)' "$REPO/.claude/tools")"
+check "spec 025 AC1: la CSP de la lista, el detalle y el reporte lleva script-src con el hash de PAGE_JS" "grep -qi \"^Content-Security-Policy:.*script-src 'sha256-$PAGE_JS_HASH'\" '$W/list-csp.headers' && grep -qi \"^Content-Security-Policy:.*script-src 'sha256-$PAGE_JS_HASH'\" '$W/detail-csp.headers' && grep -qi \"^Content-Security-Policy:.*script-src 'sha256-$PAGE_JS_HASH'\" '$W/report-csp.headers'"
+check "spec 025 AC1: la lista, el detalle y el reporte traen un solo <script> y el índice ninguno" "[ \"\$(curl -fsS '${URL}w/demo-ws/' | grep -o '<script' | wc -l)\" = 1 ] && [ \"\$(curl -fsS '${URL}w/demo-ws/f/2' | grep -o '<script' | wc -l)\" = 1 ] && [ \"\$(grep -o '<script' '$W/report-csp.html' | wc -l)\" = 1 ] && ! curl -fsS '${URL}' | grep -c '<script'"
+check "spec 025 AC2: ni el índice ni el .md llevan script-src" "! grep -qi 'script-src' '$W/index-csp.headers' && ! grep -qi 'script-src' '$W/md-csp.headers' && grep -qi '^Content-Disposition: attachment' '$W/md-csp.headers'"
+check "spec 025 AC1/AC2: ninguna CSP de índice, lista, detalle, reporte ni .md lleva connect-src" "! grep -qi 'connect-src' '$W/index-csp.headers' '$W/list-csp.headers' '$W/detail-csp.headers' '$W/report-csp.headers' '$W/md-csp.headers'"
 remediar() { # remediar <nota>: confirmed -> remediated sobre F-S4 (línea 2), imprime el código HTTP
   curl -fsS "${URL}w/demo-ws/f/2" > "$W/rem-form.html"
   local seen ficha; seen="$(scrape "$W/rem-form.html" '/estado"' visto)"; ficha="$(scrape "$W/rem-form.html" '/estado"' ficha)"
@@ -635,12 +745,96 @@ remediar() { # remediar <nota>: confirmed -> remediated sobre F-S4 (línea 2), i
 }
 REM_NONE="$(remediar '')"; REM_OK="$(remediar 'se repitió el payload tras el parche y devuelve 403')"
 check "spec 024 AC9: confirmed -> remediated sin nota da 422 y con nota 303" "[ '$REM_NONE' = 422 ] && [ '$REM_OK' = 303 ] && grep -q '\"status\": \"remediated\"\|\"status\":\"remediated\"' '$LEDGER'"
-check "spec 024 AC9: la lista filtra por remediado y muestra la insignia" "curl -fsS '${URL}w/demo-ws/?status=remediated' | grep -q 'st-remediated'"
+check "spec 024 AC9: la lista filtra por remediado y muestra la insignia" "curl -fsS '${URL}w/demo-ws/?status=remediated' | grep -c 'st-remediated'"
 for prompt in .claude/agents/report-writer.md .pi/agents/report-writer.md .codex/agents/report-writer.toml; do
   check "spec 024 AC12: $prompt nombra remediated" "grep -q 'remediated' '$REPO/$prompt'"
 done
 CSS_BYTES="$(python3 -I -c 'import sys; sys.path.insert(0,sys.argv[1]); import findings_web; print(len(findings_web.CSS.encode()))' "$REPO/.claude/tools")"
-check "spec 024 AC13: el CSS de las páginas es ≤ 100000 bytes ($CSS_BYTES)" "[ '$CSS_BYTES' -le 100000 ]"
+check "spec 024 AC13 / spec 025 AC12 / spec 027 D9 / spec 028 D12 / spec 029 T2, T3: el CSS de las páginas es ≤ 115000 bytes ($CSS_BYTES)" "[ '$CSS_BYTES' -le 115000 ]"
+
+# spec 023b: capturas en el reporte Técnico por HTTP real (curl -F para los archivos, --form-string para el texto)
+python3 -I -c '
+import sys; sys.path.insert(0, sys.argv[1])
+from findings import selftest_png, selftest_jpeg
+open(sys.argv[2] + "/cap.png", "wb").write(selftest_png(5, 4))
+open(sys.argv[2] + "/cap.jpg", "wb").write(selftest_jpeg(6, 4, segmentos=[(0xe1, b"Exif\x00\x00GPS-W-CANARY-48.8584N")]))
+' "$REPO/.claude/tools" "$W"
+mkdir -p "$W/root23/engagements/demo-ws"
+echo "10.0.0.5" > "$W/root23/engagements/demo-ws/scope.txt"
+cat > "$W/root23/engagements/demo-ws/findings.jsonl" <<'JSON'
+{"id":"F-C1","title":"confirmed with captures","severity":"high","status":"confirmed","corroboration":"independent fixture signal","target":"fixture-one","summary":"resumen"}
+JSON
+LEDGER23="$W/root23/engagements/demo-ws/findings.jsonl"
+PORT23="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+python3 "$REPO/.claude/tools/findings_web.py" serve --root "$W/root23" --port "$PORT23" > "$W/serve23.out" 2> "$W/serve23.err" &
+SPEC23B_PID=$!
+poll "[ -s '$W/serve23.out' ]"
+URL23="$(head -n1 "$W/serve23.out")"
+curl -fsS "${URL23}w/demo-ws/f/1" > "$W/cap-form.html"
+CAP_SEEN="$(scrape "$W/cap-form.html" '/estado"' visto)"; CAP_FICHA="$(scrape "$W/cap-form.html" '/estado"' ficha)"
+ATTACH_CODE="$(curl -s -o /dev/null -w '%{http_code}' -H 'Sec-Fetch-Site: same-origin' -F "archivo=@$W/cap.png" -F "archivo=@$W/cap.jpg" \
+  --form-string 'estado=confirmed' --form-string 'corroboracion=' --form-string 'bloqueo=' --form-string 'retest=' --form-string "visto=$CAP_SEEN" --form-string "ficha=$CAP_FICHA" "${URL23}w/demo-ws/f/1/estado")"
+PNG23="$(sha256sum "$W/cap.png" | cut -d' ' -f1)"; JPG23="$(sha256sum "$W/cap.jpg" | cut -d' ' -f1)"
+EVID23="$W/root23/engagements/demo-ws/evidencia"
+check "spec 023b: dos capturas subidas con curl -F al estado de un confirmado dan 303 y quedan con su sha256" "[ '$ATTACH_CODE' = 303 ] && [ \"\$(sha256sum '$EVID23/$PNG23.png' | cut -d' ' -f1)\" = '$PNG23' ] && [ \"\$(sha256sum '$EVID23/$JPG23.jpg' | cut -d' ' -f1)\" = '$JPG23' ]"
+ORIG_BEFORE="$(sha256sum "$EVID23/$PNG23.png" "$EVID23/$JPG23.jpg"; stat -c '%i %Y' "$EVID23/$PNG23.png" "$EVID23/$JPG23.jpg")"
+curl -fsS "${URL23}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/fig-page.html"
+FIG_LEDGER="$(sed -n 's/.*Ledger SHA-256: <code>\([0-9a-f]*\)<\/code>.*/\1/p' "$W/fig-page.html")"
+FIG_QUERY="tipo=tecnico&idioma=es&ledger=$FIG_LEDGER"
+curl -fsS "${URL23}w/demo-ws/reporte.md?$FIG_QUERY" -o "$W/fig.md"
+curl -fsS "${URL23}w/demo-ws/reporte.html?$FIG_QUERY" -o "$W/fig.html"
+python3 "$REPO/.claude/tools/findings.py" render --ledger "$LEDGER23" --lang es --tipo tecnico --workspace demo-ws > "$W/fig-cli.md"
+check "W-11: el .md de las capturas es findings.py render --tipo tecnico y sólo lleva referencias" "cmp '$W/fig.md' '$W/fig-cli.md' && grep -q 'Captura 1:' '$W/fig.md' && grep -q 'Captura 2:' '$W/fig.md' && ! grep -q 'data:' '$W/fig.md' && ! grep -q '!\[' '$W/fig.md'"
+python3 -I - "$W/fig.html" "$W/fig-page.html" "$W" > "$W/fig-pairs.txt" <<'PY_FIGS'
+import base64, re, sys
+html, page, work = (open(sys.argv[1], encoding="utf-8").read(), open(sys.argv[2], encoding="utf-8").read(), sys.argv[3])
+images = re.findall(r'<img src="data:image/(?:png|jpeg);base64,([A-Za-z0-9+/=]+)" alt="Captura \d+">', html)
+pairs = re.findall(r"F-C1 · original <code>([0-9a-f]{64})</code> · copia <code>([0-9a-f]{64})</code>", page)
+if len(images) != 2 or len(pairs) != 2 or html.count("<img") != 2:
+    raise SystemExit("figuras o Procedencia incompletas")
+for n, (data, (orig, copia)) in enumerate(zip(images, pairs), 1):
+    open(f"{work}/fig-{n}.bin", "wb").write(base64.b64decode(data))
+    print(orig, copia, f"{work}/fig-{n}.bin")
+PY_FIGS
+FIG_PAIRS_CODE=$?
+check "W-11: el .html lleva dos <img data:> y la Procedencia da el original y la copia de cada una" "[ '$FIG_PAIRS_CODE' = 0 ] && [ \"\$(wc -l < '$W/fig-pairs.txt')\" = 2 ]"
+check "W-11: el sha256sum de cada imagen incrustada es la copia de la Procedencia y el original es el de la galería" "(while read -r orig copia file; do [ \"\$(sha256sum \"\$file\" | cut -d' ' -f1)\" = \"\$copia\" ] || exit 1; ls '$EVID23'/\"\$orig\".* >/dev/null || exit 1; done < '$W/fig-pairs.txt') && [ \"\$(cut -d' ' -f1 '$W/fig-pairs.txt' | sort | tr '\n' ' ')\" = \"\$(printf '%s\n%s\n' '$PNG23' '$JPG23' | sort | tr '\n' ' ')\" ]"
+check "W-11: la copia del JPEG ya no lleva el canario EXIF y el original de evidencia/ sí" "! grep -aq GPS-W-CANARY '$W/fig-2.bin' && ! grep -aq GPS-W-CANARY '$W/fig.html' && grep -aq GPS-W-CANARY '$EVID23/$JPG23.jpg'"
+check "W-11: los originales de evidencia/ siguen intactos (sha256, inodo y fecha)" "[ \"\$(sha256sum '$EVID23/$PNG23.png' '$EVID23/$JPG23.jpg'; stat -c '%i %Y' '$EVID23/$PNG23.png' '$EVID23/$JPG23.jpg')\" = \"$ORIG_BEFORE\" ]"
+# W-14: una captura alterada hace fallar las tres descargas con su sha256, nunca las omite
+cp "$EVID23/$PNG23.png" "$W/cap-backup.png"
+printf '\0' >> "$EVID23/$PNG23.png"
+for ext in md html imprimir; do
+  eval "CODE_$ext=\"\$(curl -s -o '$W/fig-409.$ext' -w '%{http_code}' '${URL23}w/demo-ws/reporte.$ext?$FIG_QUERY')\""
+done
+PAGE_CODE_BROKEN="$(curl -s -o "$W/fig-broken-page.html" -w '%{http_code}' "${URL23}w/demo-ws/reporte?tipo=tecnico&idioma=es")"
+check "W-14: captura alterada = 409 con su sha256 en .md, .html e .imprimir" "[ '$CODE_md' = 409 ] && [ '$CODE_html' = 409 ] && [ '$CODE_imprimir' = 409 ] && grep -q '$PNG23' '$W/fig-409.md' && grep -q '$PNG23' '$W/fig-409.html' && grep -q '$PNG23' '$W/fig-409.imprimir'"
+check "W-14: la página sigue en 200, avisa con el sha256 y no muestra figuras" "[ '$PAGE_CODE_BROKEN' = 200 ] && grep -q '$PNG23' '$W/fig-broken-page.html' && ! grep -q '<img src=\"data:image' '$W/fig-broken-page.html'"
+cp "$W/cap-backup.png" "$EVID23/$PNG23.png"
+check "W-14: restaurada la captura las descargas vuelven a 200" "[ \"\$(curl -s -o /dev/null -w '%{http_code}' '${URL23}w/demo-ws/reporte.html?$FIG_QUERY')\" = 200 ]"
+# spec 026: el tamaño de cada captura vive en el borrador; la vista previa trae los radios y las descargas sólo la clase
+field() { python3 -I -c 'import re,sys; print(re.search(r"name=\"%s\" value=\"([^\"]+)\"" % sys.argv[2], open(sys.argv[1]).read().split("/reporte/borrador\"")[1])[1])' "$@"; }
+curl -fsS "${URL23}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/size-page.html"
+LEDGER23_BEFORE="$(sha256sum "$LEDGER23" | cut -d' ' -f1)"
+SIZE_CODE="$(curl -s -o /dev/null -w '%{http_code}' -H 'Sec-Fetch-Site: same-origin' --data-urlencode tipo=tecnico --data-urlencode idioma=es --data-urlencode vista=documento \
+  --data-urlencode accion=guardar --data-urlencode "visto=$(field "$W/size-page.html" visto)" --data-urlencode "ficha=$(field "$W/size-page.html" ficha)" \
+  --data-urlencode "tamano-$PNG23=pequeña" --data-urlencode "tamano-$JPG23=mediana" "${URL23}w/demo-ws/reporte/borrador")"
+curl -fsS "${URL23}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/size-page2.html"
+SIZE_DRAFT="$(sed -n 's/.*Borrador SHA-256: <code>\([0-9a-f]*\)<\/code>.*/\1/p' "$W/size-page2.html")"
+SIZE_QUERY="tipo=tecnico&idioma=es&ledger=$FIG_LEDGER&borrador=$SIZE_DRAFT"
+curl -fsS "${URL23}w/demo-ws/reporte.html?$SIZE_QUERY" -o "$W/size.html"
+curl -fsS "${URL23}w/demo-ws/reporte.imprimir?$SIZE_QUERY" -o "$W/size.imprimir"
+curl -fsS "${URL23}w/demo-ws/reporte.md?$SIZE_QUERY" -o "$W/size.md"
+SIZE_BAD="$(curl -s -o /dev/null -w '%{http_code}' -H 'Sec-Fetch-Site: same-origin' --data-urlencode tipo=tecnico --data-urlencode idioma=es --data-urlencode vista=documento \
+  --data-urlencode accion=guardar --data-urlencode "visto=$(field "$W/size-page2.html" visto)" --data-urlencode "ficha=$(field "$W/size-page2.html" ficha)" \
+  --data-urlencode "tamano-$PNG23=enorme" "${URL23}w/demo-ws/reporte/borrador")"
+check "spec 026 AC3: un tamaño guardado por POST da 303, queda en el borrador y el ledger no cambia" "[ '$SIZE_CODE' = 303 ] && grep -q '\"tamanos\"' '$W/root23/engagements/demo-ws/.gekko-web/borradores/tecnico.json' && [ \"\$(sha256sum '$LEDGER23' | cut -d' ' -f1)\" = '$LEDGER23_BEFORE' ]"
+check "spec 026 AC3: la vista previa trae los seis radios nativos form=borrador con los tamaños guardados marcados" "[ \"\$(grep -o 'type=\"radio\" form=\"borrador\" name=\"tamano-' '$W/size-page2.html' | wc -l)\" = 6 ] && grep -q 'name=\"tamano-$PNG23\" value=\"pequeña\" checked' '$W/size-page2.html' && grep -q 'name=\"tamano-$JPG23\" value=\"mediana\" checked' '$W/size-page2.html'"
+check "spec 026 AC4: el .html y el .imprimir dibujan f-p y f-m en el orden de las capturas, sin controles ni campos de tamaño" "grep -o '<figure class=\"fig f-[pmg]\">' '$W/size.html' | tr '\n' ' ' | grep -c 'f-p\"> <figure class=\"fig f-m\">' && cmp '$W/size.html' '$W/size.imprimir' && ! grep -Eq '<input|<form|<label|tamano-' '$W/size.html' && ! grep -q 'tamano-' '$W/size.md'"
+check "spec 026 AC3: un tamaño fuera de la lista es 422 y no cambia el borrador" "[ '$SIZE_BAD' = 422 ] && [ \"\$(sha256sum '$W/root23/engagements/demo-ws/.gekko-web/borradores/tecnico.json' | cut -d' ' -f1)\" = '$SIZE_DRAFT' ]"
+kill -INT "$SPEC23B_PID" 2>/dev/null
+poll "! kill -0 $SPEC23B_PID"
+SPEC23B_PID=""
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

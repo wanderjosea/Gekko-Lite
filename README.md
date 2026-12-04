@@ -26,7 +26,9 @@ gitignored and never published.
   changes (including *Remediated*), evidence, comments with attached screenshots,
   an optional per-finding chat with an OpenAI-compatible endpoint, and a report page
   with Technical and Executive templates (English / Spanish), Markdown and HTML
-  downloads and a print view for PDF.
+  downloads and a print view for PDF. The report page is an editor with a live
+  preview (A4 or Letter, reorderable sections), an issuer-brand library, the client's
+  logo on the cover and per-finding screenshots in the Technical report.
 - **Workspaces and shells**: each engagement is a workspace
   (`engagements/NAME/`) holding its scope, ledger and Pi sessions. The agent's shells
   are persistent tmux windows that you can watch and type into, and a workspace can run
@@ -76,8 +78,8 @@ flowchart LR
   VPN modes.
 - **Workspace** `engagements/NAME/`: `scope.txt`, `findings.jsonl`, tmux shells.
 - **Report module:** `findings.py` → `findings_web.py`, en / es; status changes (including
-  *Remediated*), evidence, comments with screenshots, the «Adjuntos» gallery and an
-  optional chat with the Provider.
+  *Remediated*), evidence, comments with screenshots, the «Adjuntos» gallery, brands,
+  the report editor and an optional chat with the Provider.
 - **Spec and gates:** every requirement has an executed test case; selftests and
   `.githooks` run them.
 - **Subagents:** recon-mapper, finding-analyzer, finding-verifier, coverage-critic,
@@ -139,14 +141,14 @@ needs adaptation.
 normalizes and indexes new material. The autonomous benchmark runner used in
 the private edition is not included in Lite.
 
-## Finished feature specs included
+## Features included
 
-`001-pi-control-panel`, `008-tui-panel`, `010-workspace`, `011-espejo-shells`,
-`012-report-module`, `013-lanzador-unico`, `014-shells-en-toolbox`,
-`015-reportes-rediseno`, `016-estado-desde-web`, `017-descargar-reporte`,
-`018-chat-hallazgo`, `019-reportes-ui-v3`, `021-plantillas-reporte`,
-`024-remediado-comentarios`. Specs still in progress are not part of Lite. Each
-`tasks.md` holds the per-requirement evidence.
+Control panel and hardened guard, TUI panel (card rail and status bar), mandatory
+workspaces, shell mirror, single launcher with shells on the host or in the toolbox, and
+the report module (status from the web, per-finding chat, templates, downloads and print
+view, screenshots and gallery, *Remediated* with comments, brands and the report
+editor). The per-feature specs (spec, plan, tasks, evidence) stay in the private
+workspace; the living guardrails spec ships in `specs/`.
 
 ## Tests
 
