@@ -6,8 +6,10 @@ operator: every finding is traceable to a command, payload or artifact, and
 the report is generated from that record instead of being retyped.
 
 > **Disclaimer.** Gekko-Lite is a reduced edition. For security reasons it does
-> **not** include the offensive techniques, payloads and skills of the full
-> (private) version; it ships the framework, the guardrails and the reporting.
+> **not** include the full set of offensive techniques, payloads and skills of the
+> complete (private) version. It ships the framework, the guardrails, the
+> reporting and only a few skills and knowledge-base entries, as examples of how
+> they are written.
 
 This repository is the framework, not an engagement. Live target data
 (`engagements/`), deliverables (`reports/`) and local labs (`labs/`) are
