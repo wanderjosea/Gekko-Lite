@@ -14,8 +14,11 @@ and cvss_justification live on the row; operator comments live apart, in .gekko-
   blocker   str    only on needs_validation: the exact fact the operator must
                    observe to resolve it (sandbox/paste-back reality)
   target    str    the authorized in-scope asset this is about
-  evidence  {command, artifact, output}        how it was proven; artifact is a
-                                                PATH, not inlined secrets
+  evidence  {command, artifact, output, quote} how it was proven; artifact is a
+                                                PATH, not inlined secrets; quote is a verbatim
+                                                excerpt of it, and `confirmed` is refused
+                                                unless it appears in that file (REQ-LED-012,
+                                                which then records its artifact_sha256)
   summary / impact / remediation   str   optional, free text
   cvss      number optional, 0.0-10.0
   cwe       str    optional, CWE-<digits>
@@ -331,6 +334,9 @@ def cmd_add(a) -> None:
                  f"`set` (which demands --corroboration / --blocker / --retest)")
     extra = _optional_fields(a)
     cvss_check(extra)({"severity": a.severity})
+    evidence = {"command": a.command, "artifact": a.artifact, "output": a.output}
+    if getattr(a, "quote", None) is not None:  # REQ-LED-012: only when given, so rows without it stay byte-identical
+        evidence["quote"] = a.quote
     with _locked(ledger):
         rows = _load(ledger)
         row = {
@@ -339,7 +345,7 @@ def cmd_add(a) -> None:
             "severity": a.severity,
             "status": a.status,
             "target": a.target,
-            "evidence": {"command": a.command, "artifact": a.artifact, "output": a.output},
+            "evidence": evidence,
             "repro": a.repro or [],
             "kb": a.kb or [],
             **extra,
@@ -351,8 +357,50 @@ def cmd_add(a) -> None:
     print(row["id"])
 
 
+_QUOTE_WS = re.compile(rb"[ \t\n\r\f\v]+")
+
+
+def _quote_confirm_check(ledger: Path, fid: str, r: dict) -> None:
+    """REQ-LED-012: `confirmed` also needs a quote of the row's artifact — evidence.quote must appear verbatim
+    (runs of ASCII whitespace collapsed to one space) inside evidence.artifact, read inside the workspace
+    (the ledger's folder) without following a link. The sha256 of the artifact that was checked is recorded.
+    `remediated` does not re-check: the quote was verified when the row became `confirmed`."""
+    evidence = r.get("evidence")
+    evidence = evidence if isinstance(evidence, dict) else {}
+    quote = evidence.get("quote")
+    if _blank(quote):
+        raise Refusal("no_quote",
+            f"refusing to confirm {fid} without a quote of its artifact: pass --quote with a verbatim excerpt "
+            f"of evidence.artifact that proves the finding (it has to appear verbatim in that file)"
+        )
+    artifact = _t(evidence.get("artifact"))
+    parts = Path(artifact).parts
+    if _blank(artifact) or Path(artifact).is_absolute() or ".." in parts:
+        raise Refusal("artifact_unreadable", f"refusing to confirm {fid}: evidence.artifact {artifact!r} is not a "
+                                            f"readable path inside the workspace (blank, absolute, or with a `..` part)")
+    try:
+        fd = web_open(ledger.parent, parts, os.O_RDONLY)
+        try:
+            data = _read_all(fd, LEDGER_MAX_BYTES)
+        finally:
+            os.close(fd)
+    except (Refusal, OSError) as error:
+        raise Refusal("artifact_unreadable", f"refusing to confirm {fid}: evidence.artifact {artifact!r} cannot be "
+                                            f"read inside the workspace (missing, not a regular file, or too large)") from error
+    def normalize(raw: bytes) -> bytes:
+        return _QUOTE_WS.sub(b" ", raw).strip()
+    try:
+        wanted = normalize(quote.encode("utf-8"))
+    except UnicodeEncodeError as error:  # a lone surrogate in the row cannot be bytes any artifact could hold
+        raise Refusal("quote_not_found", f"refusing to confirm {fid}: the quote of {fid} is not valid UTF-8") from error
+    if wanted not in normalize(data):
+        raise Refusal("quote_not_found", f"refusing to confirm {fid}: the quote recorded on it does not appear verbatim "
+                                         f"in evidence.artifact {artifact!r}")
+    r["evidence"]["artifact_sha256"] = hashlib.sha256(data).hexdigest()
+
+
 def set_row(ledger: Path, fid: str, *, status=None, corroboration=None, blocker=None, extra=None,
-            artifact=None, expect=None, max_bytes=None, drop: tuple[str, ...] = (), check=None,
+            artifact=None, quote=None, expect=None, max_bytes=None, drop: tuple[str, ...] = (), check=None,
             retest=None) -> tuple[str | None, dict]:
     extra = extra or {}
     if drop and (expect is None or not set(drop) <= set(DROPPABLE_FIELDS)):
@@ -367,6 +415,10 @@ def set_row(ledger: Path, fid: str, *, status=None, corroboration=None, blocker=
         previous = r.get("status")
         if expect is not None and fingerprint(r) != expect:
             raise Refusal("stale", f"finding {fid} changed since it was displayed")
+        if artifact is not None:  # applied before the quote check: the artifact of this call is the one verified
+            r.setdefault("evidence", {})["artifact"] = artifact
+        if not _blank(quote):
+            r.setdefault("evidence", {})["quote"] = quote
         if not _blank(corroboration):
             r["corroboration"] = corroboration
         if not _blank(blocker):
@@ -381,6 +433,12 @@ def set_row(ledger: Path, fid: str, *, status=None, corroboration=None, blocker=
                 f"describing the independent second signal that agrees (style.md: a single "
                 f"positive is a lead, corroboration makes it a finding)"
             )
+        # REQ-LED-012: the second signal is not enough on its own — `confirmed` also has to point at the exact
+        # text of its artifact that proves it, checked against the file itself (refused before any _save).
+        # A row already `confirmed` re-saved as such (the web state form) is not re-checked unless the call brings a new
+        # artifact or quote: rows confirmed before this rule stay editable.
+        if status == "confirmed" and (previous != "confirmed" or artifact is not None or not _blank(quote)):
+            _quote_confirm_check(ledger, fid, r)
         # needs_validation is the sandbox/paste-back state: the vector is understood but
         # blocked on a fact only the operator can observe. It carries the EXACT blocker so
         # the finding is actionable, not a vague "TODO" — mirror the corroboration guardrail.
@@ -408,8 +466,6 @@ def set_row(ledger: Path, fid: str, *, status=None, corroboration=None, blocker=
             r.pop(key, None)
         if status:
             r["status"] = status
-        if artifact is not None:
-            r.setdefault("evidence", {})["artifact"] = artifact
         r["updated"] = _now()
         _save(ledger, rows)
     return previous, r
@@ -1215,7 +1271,7 @@ def set_evidence(ledger: Path, fid: str, *, status=None, corroboration=None, blo
 
 def cmd_set(a) -> None:
     extra = _optional_fields(a)
-    _, row = set_row(Path(a.ledger), a.id, status=a.status,
+    _, row = set_row(Path(a.ledger), a.id, status=a.status, quote=getattr(a, "quote", None),
                      corroboration=getattr(a, "corroboration", None), blocker=getattr(a, "blocker", None),
                      retest=getattr(a, "retest", None), extra=extra, artifact=getattr(a, "artifact", None), check=cvss_check(extra))
     print(f"{a.id} -> {row.get('status')}")
@@ -3262,6 +3318,73 @@ def cmd_selftest(_a) -> None:
                    "second signal that agrees (style.md: a single positive is a lead, corroboration makes it a finding)")
     ok("REQ-LED-003", cli.returncode == 1 and cli.stderr.strip() == cli_message,
        "CLI set retains its exit code and refusal text")
+    # REQ-LED-012: `confirmed` also needs a quote that appears verbatim (ASCII whitespace runs collapsed) in the
+    # row's artifact, read inside the workspace (the ledger's folder) without following a link; the sha256 of the
+    # artifact that was checked is recorded. A refusal writes nothing, not even the quote or artifact of the call.
+    qws = tmp / "quote-ws"
+    (qws / "evidence").mkdir(parents=True)
+    (qws / "evidence" / "id.txt").write_bytes(b"$ id\nuid=0(root)  gid=0(root)\n")
+    (qws / "evidence" / "cap.bin").write_bytes(b"\x00\xff\x10GET /admin HTTP/1.1\r\nHost: lab\r\n\x00\xfe")
+    (tmp / "quote-outside.txt").write_bytes(b"uid=0(root) gid=0(root)\n")
+    (qws / "evidence" / "linked.txt").symlink_to(tmp / "quote-outside.txt")
+    qled = qws / "findings.jsonl"
+    qrow = {**sample, "corroboration": "second signal", "evidence": {"command": "id", "artifact": "evidence/id.txt", "output": ""}}
+
+    def quote_try(row: dict, **kwargs):
+        _save(qled, [row])
+        before = qled.read_bytes()
+        try:
+            _, saved = set_row(qled, "F-1", status="confirmed", **kwargs)
+            return None, saved, qled.read_bytes() == before
+        except Refusal as error:
+            return error.kind, None, qled.read_bytes() == before
+
+    for desc, row, kwargs, want in (
+            ("no quote anywhere", qrow, {}, "no_quote"),
+            ("a whitespace-only quote", qrow, {"quote": " \n\t "}, "no_quote"),
+            ("a quote the artifact does not contain", qrow, {"quote": "uid=1000(user)"}, "quote_not_found"),
+            ("a quote with an artifact that does not exist", qrow, {"quote": "uid=0", "artifact": "evidence/missing.txt"}, "artifact_unreadable"),
+            ("a quote with a blank artifact", {**qrow, "evidence": {"artifact": ""}}, {"quote": "uid=0"}, "artifact_unreadable"),
+            ("an artifact that is a symlink out of the workspace", qrow, {"quote": "uid=0(root)", "artifact": "evidence/linked.txt"}, "artifact_unreadable"),
+            ("an artifact path with ..", qrow, {"quote": "uid=0(root)", "artifact": "../quote-outside.txt"}, "artifact_unreadable"),
+            ("an absolute artifact path", qrow, {"quote": "uid=0(root)", "artifact": str(tmp / "quote-outside.txt")}, "artifact_unreadable")):
+        kind, _, unchanged = quote_try(row, **kwargs)
+        ok("REQ-LED-012", kind == want and unchanged, f"confirm with {desc} is refused as {want} and writes nothing")
+    kind, saved, _ = quote_try(qrow, quote="uid=0(root) gid=0(root)")
+    ok("REQ-LED-012", kind is None and saved["status"] == "confirmed" and saved["evidence"]["quote"] == "uid=0(root) gid=0(root)"
+       and saved["evidence"]["artifact_sha256"] == hashlib.sha256((qws / "evidence" / "id.txt").read_bytes()).hexdigest(),
+       "a quote found after collapsing whitespace runs confirms, and the quote and the artifact's sha256 are recorded")
+    kind, saved, _ = quote_try({**qrow, "evidence": {**qrow["evidence"], "quote": "$ id uid=0(root)"}})
+    ok("REQ-LED-012", kind is None and saved["status"] == "confirmed", "a quote already on the row (spanning a newline) is checked and confirms")
+    kind, saved, _ = quote_try(qrow, quote="GET /admin HTTP/1.1 Host: lab", artifact="evidence/cap.bin")
+    ok("REQ-LED-012", kind is None and saved["evidence"]["artifact"] == "evidence/cap.bin"
+       and saved["evidence"]["artifact_sha256"] == hashlib.sha256((qws / "evidence" / "cap.bin").read_bytes()).hexdigest(),
+       "plain text inside a binary artifact (CRLF collapsed) confirms with the artifact passed in the same call")
+    kind, _, _ = quote_try(qrow, quote="UID=0(ROOT)")
+    ok("REQ-LED-012", kind == "quote_not_found", "the match is case-sensitive")
+    _save(qled, [{**qrow, "evidence": {**qrow["evidence"], "quote": "uid=0(root)"}, "status": "confirmed"}])
+    _, saved = set_row(qled, "F-1", status="remediated", retest="re-ran id after the fix: uid=1000")
+    ok("REQ-LED-012", saved["status"] == "remediated", "remediated from confirmed does not re-check the quote")
+    legacy = {**qrow, "status": "confirmed"}  # confirmed before the rule: no quote on the row
+    _save(qled, [legacy])
+    _, saved = set_row(qled, "F-1", status="confirmed", corroboration="second signal, edited", expect=fingerprint(legacy))
+    ok("REQ-LED-012", saved["status"] == "confirmed" and saved["corroboration"] == "second signal, edited",
+       "re-saving a row that is already confirmed (the web state form) does not re-check: legacy rows stay editable")
+    _save(qled, [legacy])
+    kind, _, unchanged = quote_try(legacy, quote="not in the file")
+    ok("REQ-LED-012", kind == "quote_not_found" and unchanged, "an already-confirmed row given a new quote in the call is checked again")
+    _save(qled, [qrow])
+    qcli = subprocess.run([sys.executable, __file__, "set", "--ledger", str(qled), "--id", "F-1", "--status", "confirmed"],
+                          capture_output=True, text=True)
+    ok("REQ-LED-012", qcli.returncode == 1 and "--quote" in qcli.stderr and _load(qled)[0]["status"] == sample["status"],
+       "CLI set without a quote exits 1 naming --quote and writes nothing")
+    qcli = subprocess.run([sys.executable, __file__, "set", "--ledger", str(qled), "--id", "F-1", "--status", "confirmed",
+                           "--quote", "uid=0(root)  gid=0(root)"], capture_output=True, text=True)
+    ok("REQ-LED-012", qcli.returncode == 0 and _load(qled)[0]["status"] == "confirmed", "CLI set --quote confirms")
+    qadd = subprocess.run([sys.executable, __file__, "add", "--ledger", str(qled), "--title", "t", "--severity", "low",
+                           "--target", "lab", "--artifact", "evidence/id.txt", "--quote", "uid=0(root)"], capture_output=True, text=True)
+    ok("REQ-LED-012", qadd.returncode == 0 and _load(qled)[-1]["evidence"].get("quote") == "uid=0(root)"
+       and _load(qled)[-1]["status"] == "hypothesis", "add --quote stores the quote on a hypothesis")
     # REQ-LED-007: with max_bytes (the web's call) set_row never reads through a symlink, never blocks on a
     # FIFO and refuses a ledger over the cap, all before saving.
     import threading, time
@@ -3397,9 +3520,11 @@ def cmd_selftest(_a) -> None:
        "a number that overflows to infinity is a bad line and set_row refuses without writing")
     # the report never shows the blocker of a confirmed row; the ledger keeps it
     blocked_ledger = tmp / "blocked.jsonl"
+    (tmp / "blocked-proof.txt").write_text("the operator pasted the response back\nuid=0(root)\n")
     _save(blocked_ledger, [{"id": "F-1", "status": "hypothesis", "title": "t", "severity": "low"}])
     set_row(blocked_ledger, "F-1", status="needs_validation", blocker="operator pastes the response")
-    set_row(blocked_ledger, "F-1", status="confirmed", corroboration="second signal")
+    set_row(blocked_ledger, "F-1", status="confirmed", corroboration="second signal",
+            artifact="blocked-proof.txt", quote="uid=0(root)")
     blocked_rows = _load(blocked_ledger)
     ok("REQ-LED-002", blocked_rows[0]["blocker"] == "operator pastes the response"
        and all("operator pastes" not in render_md(blocked_rows, lang) for lang in LABELS)
@@ -3613,6 +3738,8 @@ def cmd_selftest(_a) -> None:
     ok("REQ-LED-006", [r["id"] for r in _load(led)] == ["F-0001", "F-0002"], "ids are sequential")
 
     # §13 — confirming on a single signal is refused; a recorded corroboration is required.
+    (tmp / "evidence").mkdir(exist_ok=True)  # REQ-LED-012: `confirmed` also needs a quote of the artifact it names
+    (tmp / "evidence" / "dump.txt").write_text("HTTP/1.1 200 OK\nuid=0(root) gid=0(root)\n")
     before = led.read_bytes()
     msg = refusal(cmd_set, ns(ledger=str(led), id="F-0001", status="confirmed",
                               artifact="evidence/dump.txt", corroboration=None))
@@ -3620,6 +3747,7 @@ def cmd_selftest(_a) -> None:
        "set confirmed without corroboration is refused and writes nothing")
 
     cmd_set(ns(ledger=str(led), id="F-0001", status="confirmed", artifact="evidence/dump.txt",
+               quote="uid=0(root)  gid=0(root)",
                corroboration="second signal: manual curl repro returned the same 200 + body"))
     r0 = _load(led)[0]
     ok("REQ-LED-003", r0["status"] == "confirmed" and r0["evidence"]["artifact"] == "evidence/dump.txt"
@@ -3692,6 +3820,7 @@ def cmd_selftest(_a) -> None:
 
     # AC3: the fields are projected, and a hostile value cannot break out of its fence
     cmd_set(ns(ledger=str(led), id="F-0003", status="confirmed", corroboration="second signal",
+               artifact="evidence/dump.txt", quote="HTTP/1.1 200 OK",
                summary="x ```\n# not a heading\n```"))
     out = rendered(False)
     ok("REQ-LED-002", all(t in out for t in ("CWE-1", "CVE-1999-0001", "9.0", "r2")) and "````" in out,
@@ -4594,6 +4723,8 @@ def selftest_remediated(tmp: Path) -> None:
         print(f"ok {req} {desc}")
 
     led = tmp / "remediated.jsonl"
+    # REQ-LED-012: a row re-entering `confirmed` here carries an artifact and a quote it contains
+    (tmp / "remediated-proof.txt").write_text("uid=0(root)\n")
     sha = lambda: hashlib.sha256(led.read_bytes()).hexdigest()
 
     def run(fn, **k):
@@ -4609,7 +4740,8 @@ def selftest_remediated(tmp: Path) -> None:
                    blocker=None, retest=k.pop("retest", None), **k)[0]
 
     def row(fid, status, **k):
-        return {"id": fid, "title": fid, "severity": "high", "status": status, "target": "t", "evidence": {}, **k}
+        return {"id": fid, "title": fid, "severity": "high", "status": status, "target": "t",
+                "evidence": {"artifact": "remediated-proof.txt", "quote": "uid=0(root)"}, **k}
 
     _save(led, [row("F-0001", "confirmed", corroboration="second signal"), row("F-0002", "confirmed"),
                 row("F-0003", "triaged", corroboration="x"), row("F-0004", "hypothesis")])
@@ -5051,9 +5183,11 @@ def selftest_gallery(tmp: Path) -> None:
     ws3 = tmp / "g3"
     ws3.mkdir()
     led3 = ws3 / "findings.jsonl"
+    # REQ-LED-012: the rows that the loop moves to `confirmed` carry an artifact and a quote it contains
+    (ws3 / "proof.txt").write_text("second signal: the same uid=0(root) line\n")
     # the last group is set to remediated, which only a corroborated confirmed row may become (REQ-LED-011)
     rows3 = [{"id": f"F-{i:04d}", "title": "t", "severity": "low", "status": "confirmed" if 15 < i <= 18 else st, "corroboration": "x",
-              "evidence": {"command": "c"}, "created": "x", "updated": "x"}
+              "evidence": {"command": "c", "artifact": "proof.txt", "quote": "the same uid=0(root) line"}, "created": "x", "updated": "x"}
              for i, st in enumerate(STATUSES * 3 + ["triaged"] * 4, 1)]
     _save(led3, rows3)
     img_a, img_b = prepare_images([selftest_png(21, 21)])[0], prepare_images([selftest_png(22, 22)])[0]
@@ -5140,7 +5274,9 @@ def selftest_gallery(tmp: Path) -> None:
     ok("REQ-RPT-060", refusals == ("no_corroboration", "no_blocker") and not (ws4 / "evidencia").exists() and led4.read_bytes() == b"".join(
         (json.dumps(r, ensure_ascii=False) + "\n").encode() for r in _load(led4)),
        f"an image never corroborates or blocks: confirmed without corroboration and needs_validation without blocker are refused and not even the file is written (got {refusals})")
-    confirm = subprocess.run([sys.executable, os.path.abspath(__file__), "set", "--ledger", str(led4), "--id", "F-0001", "--status", "confirmed", "--corroboration", "x"], capture_output=True, text=True)
+    (ws4 / "proof.txt").write_text("uid=0(root)\n")  # REQ-LED-012: the CLI confirm needs the artifact the quote comes from
+    confirm = subprocess.run([sys.executable, os.path.abspath(__file__), "set", "--ledger", str(led4), "--id", "F-0001", "--status", "confirmed", "--corroboration", "x",
+                              "--artifact", "proof.txt", "--quote", "uid=0(root)"], capture_output=True, text=True)
     hand = {"id": "F-0003", "status": "confirmed", "evidence": {"screenshots": [{"sha256": img_a.sha256}]}}
     ok("REQ-LED-003", confirm.returncode == 0 and _load(led4)[0]["status"] == "confirmed" and included([hand]) == [],
        "the CLI confirms without images and a hand-written confirmed row with screenshots and no corroboration is not included in a report")
@@ -5558,6 +5694,7 @@ def main() -> None:
     a.add_argument("--target", required=True)
     a.add_argument("--command", default="", help="reproducible command; use placeholders/env vars, never a live secret")
     a.add_argument("--artifact", default="", help="PATH to evidence, never inline secrets")
+    a.add_argument("--quote", help="verbatim excerpt of the artifact that proves the finding; REQUIRED to set status=confirmed")
     a.add_argument("--output", default="", help="short proof excerpt, redacted of secrets/PII")
     a.add_argument("--repro", action="append", help="repeatable; one step per flag")
     a.add_argument("--kb", action="append", help="repeatable; related kb slug")
@@ -5569,6 +5706,7 @@ def main() -> None:
     s.add_argument("--id", required=True)
     s.add_argument("--status", choices=STATUSES)
     s.add_argument("--artifact")
+    s.add_argument("--quote", help="verbatim excerpt of the artifact that proves the finding; REQUIRED to set status=confirmed")
     s.add_argument("--corroboration", help="the independent second signal that agrees; REQUIRED to set status=confirmed (style.md)")
     s.add_argument("--blocker", help="the exact fact the operator must observe; REQUIRED to set status=needs_validation")
     s.add_argument("--retest", help="what was re-tested after the fix and with what result; REQUIRED to set status=remediated")

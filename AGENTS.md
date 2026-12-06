@@ -134,7 +134,8 @@ One append-only `findings.jsonl` per engagement is the auditable spine. Flow:
 `finding-verifier` tries to refute it → main session `set`s status to
 `confirmed`/`refuted` → `report-writer` `render`s only confirmed findings (plus, apart,
 `remediated` ones: after the fix, `set --status remediated --retest "…"`, only from `confirmed`).
-Nothing ships as `confirmed` on a single signal — corroboration is the bar.
+Nothing ships as `confirmed` on a single signal — corroboration is the bar, and
+`confirmed` also needs a `--quote` found verbatim in the `--artifact` file (workspace-relative; REQ-LED-012).
 `--artifact` holds a **path**, never a secret; `--command`/`--output` use
 placeholders/env vars and redacted excerpts. Optional fields: `--summary --impact
 --remediation --cvss --cwe --cve` (format-validated; `--cvss-vector` computes `cvss`, `--cvss-justification` — never guess a CVSS/CWE/CVE);

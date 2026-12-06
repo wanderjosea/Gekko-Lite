@@ -1597,6 +1597,9 @@ def post_state(ctx: Ctx, name: str, line: str, body: bytes, content_type: str = 
                     "no_blocker": "Falta indicar el bloqueo concreto; no se guardó nada.",
                     "no_retest": "Falta la nota de nueva prueba: qué se volvió a probar y con qué resultado; no se guardó nada.",
                     "not_confirmed": "Sólo un hallazgo Confirmado puede pasar a Remediado; no se guardó nada.",
+                    "no_quote": "Falta la cita textual del artefacto (--quote); no se guardó nada.",
+                    "quote_not_found": "La cita no aparece en el artefacto; no se guardó nada.",
+                    "artifact_unreadable": "No se pudo leer el artefacto dentro del workspace; no se guardó nada.",
                     "not_unique": "El id no aparece exactamente una vez; no se guardó nada.",
                     "corrupt": "El ledger contiene una línea inválida; no se guardó nada.",
                     "stale": "La fila cambió desde que se abrió; no se guardó nada.",
@@ -7580,12 +7583,14 @@ def selftest_remediated_web(ok, tmp: Path) -> None:
     urlencode = urlencode_seq  # the forms of the pages carry repeated names (the section `orden`): a list is many pairs
     """Spec 024: the `remediated` status over HTTP-shaped calls (AC9, AC10/AC11 web part)."""
     root = tmp / "rem"
-    base = {"title": "t", "severity": "high", "target": "x", "evidence": {"command": "c"}}
+    base = {"title": "t", "severity": "high", "target": "x",
+            "evidence": {"command": "c", "artifact": "prueba.txt", "quote": "uid=0(root)"}}  # REQ-LED-012: confirm needs a quote of the artifact
     ws_dir = make_workspace(root, "R", [
         {"id": "F-1", **base, "status": "confirmed", "corroboration": "second signal", "blocker": "OLD-BLOCKER-CANARY"},
         {"id": "F-2", **base, "status": "triaged", "corroboration": "x"},
         {"id": "F-3", **base, "status": "confirmed"},
         {"id": "F-4", **base, "status": "confirmed", "corroboration": "sig", "retest": "STALE-NOTE-CANARY"}])
+    (ws_dir / "prueba.txt").write_text("$ id\nuid=0(root)\n")  # the artifact the quote of those rows comes from
     ctx = Ctx(root, 4990, True)
     ledger = ws_dir / "findings.jsonl"
     row_of = lambda n: dict(read_ledger(root, "R").rows)[n]
@@ -8268,10 +8273,13 @@ def selftest_presentation_web(ok, tmp: Path) -> None:
                      {**other, "sha256": h2, "ancho": "ancho completo<i", "alinear": ["a-d"], "pie": 7}]
     clean_shots = [{k: v for k, v in x.items() if k not in ("ancho", "alinear")} for x in hostile_shots]
     mine = {"id": "F-2", **base, "status": "confirmed", "corroboration": "sig"}
+    # REQ-LED-012: this hand-written row is re-saved as `confirmed` from the form, so it names an artifact and its quote
+    (ws / "prueba.txt").write_text("$ id\nuid=0(root)\n")
+    mine_evidence = lambda shots_: {"command": "c", "artifact": "prueba.txt", "quote": "uid=0(root)", "screenshots": shots_}
     ledger_text = ledger.read_text()
 
     def pages_with(shots_):
-        ledger.write_text(ledger_text + json.dumps({**mine, "evidence": {"command": "c", "screenshots": shots_}}) + "\n")
+        ledger.write_text(ledger_text + json.dumps({**mine, "evidence": mine_evidence(shots_)}) + "\n")
         out = {"detail": request("/w/P/f/2")[2], "preview": request("/w/P/reporte", "tipo=tecnico&idioma=es")[2]}
         digest = read_ledger(root, "P").digest
         for ext in ("md", "html", "imprimir"):
@@ -9384,9 +9392,12 @@ def cmd_selftest() -> None:
             (root1 / "engagements" / "afile").write_text("x")
             root_state = tmp / "state"
             state_dir = make_workspace(root_state, "ws", [{"id": "F-1", "title": "state", "severity": "low",
-                                                            "status": "confirmed", "target": "fixture"},
+                                                            "status": "confirmed", "target": "fixture",
+                                                            "evidence": {"artifact": "prueba.txt", "quote": "uid=0(root)"}},
                                                            {"id": "F-2", "title": "second", "severity": "low",
                                                             "status": "hypothesis", "target": "fixture"}])
+            # REQ-LED-012: a row the web confirms carries an artifact inside the workspace and the quote checked on it
+            (state_dir / "prueba.txt").write_text("$ id\nuid=0(root) gid=0(root)\n")
             ctx_state = Ctx(root_state, 4998, True)
             original_state = dict(read_ledger(root_state, "ws").rows)[1]
             form_state = state_body(ctx_state, "ws", 1, original_state, estado="confirmed",
@@ -9656,11 +9667,16 @@ def cmd_selftest() -> None:
                "a 409 page keeps the theme cookie and shows the ledger line")
 
             matrix_dir = make_workspace(root_state, "matrix", [{"id": "F-1", "status": "hypothesis"}])
+            # REQ-LED-012: a row the web or the CLI confirms carries an artifact and the quote checked on it; the CLI
+            # ledgers of this fixture sit directly in root_state, so the artifact lives there too.
+            (matrix_dir / "prueba-matrix.txt").write_text("uid=0(root)\n")
+            (root_state / "prueba-matrix.txt").write_text("uid=0(root)\n")
+            matrix_evidence = {"artifact": "prueba-matrix.txt", "quote": "uid=0(root)"}
             matrix_ctx = Ctx(root_state, 4998, True)
             matrix_codes = []
             for state in STATUSES:
-                matrix_row = ({"id": "F-1", "status": "confirmed", "corroboration": "signal"} if state == "remediated"
-                              else {"id": "F-1", "status": "hypothesis"})  # remediated is only reachable from confirmed
+                matrix_row = ({"id": "F-1", "status": "confirmed", "corroboration": "signal", "evidence": matrix_evidence}
+                              if state == "remediated" else {"id": "F-1", "status": "hypothesis", "evidence": matrix_evidence})
                 (matrix_dir / "findings.jsonl").write_text(json.dumps(matrix_row) + "\n")
                 cli_ledger = root_state / f"cli-{state}.jsonl"
                 cli_ledger.write_text(json.dumps(matrix_row) + "\n")
@@ -9699,7 +9715,8 @@ def cmd_selftest() -> None:
                                       and before_cli == cli_ledger.read_bytes())
             ok("REQ-RPT-018", all(rejected_pairs),
                "web and CLI both refuse missing/blank confirmation data and invalid or empty status without writing")
-            existing = {"id": "F-1", "status": "hypothesis", "corroboration": "existing signal", "blocker": "existing blocker"}
+            existing = {"id": "F-1", "status": "hypothesis", "corroboration": "existing signal", "blocker": "existing blocker",
+                        "evidence": matrix_evidence}
             (matrix_dir / "findings.jsonl").write_text(json.dumps(existing) + "\n")
             cli_existing = root_state / "cli-existing.jsonl"
             cli_existing.write_text(json.dumps(existing) + "\n")
@@ -9714,6 +9731,18 @@ def cmd_selftest() -> None:
                and {k: v for k, v in existing_web_row.items() if k != "updated"}
                == {k: v for k, v in existing_cli_row.items() if k != "updated"},
                "web and CLI preserve existing corroboration and blocker when submitted fields are blank")
+            quote_codes = []
+            for evidence, expected in (({"artifact": "prueba-matrix.txt"}, "Falta la cita textual"),
+                                       ({"artifact": "prueba-matrix.txt", "quote": "uid=1000(user)"}, "La cita no aparece"),
+                                       ({"artifact": "../prueba-matrix.txt", "quote": "uid=0(root)"}, "No se pudo leer el artefacto")):
+                unquoted = {"id": "F-1", "status": "hypothesis", "evidence": evidence}
+                (matrix_dir / "findings.jsonl").write_text(json.dumps(unquoted) + "\n")
+                before_quote = (matrix_dir / "findings.jsonl").read_bytes()
+                code, _, quote_body = view(matrix_ctx, "/w/matrix/f/1/estado", method="POST",
+                                           body=state_body(matrix_ctx, "matrix", 1, unquoted, estado="confirmed", corroboracion="signal"))
+                quote_codes.append((code, expected in quote_body, (matrix_dir / "findings.jsonl").read_bytes() == before_quote))
+            ok("REQ-LED-012", quote_codes == [(422, True, True)] * 3,
+               f"the web refuses Confirmado without a quote, with a quote the artifact lacks or with an artifact outside the workspace: 422 in Spanish, nothing written ({quote_codes})")
             ctx1 = Ctx(root1, 4999, True)
             status, _, body = view(ctx1, "/")
             listed = re.findall(r'href="/w/([^"/]+)/"', body)

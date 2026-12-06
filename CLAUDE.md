@@ -89,7 +89,8 @@ foreground (`run_in_background: false`; the parent waits, one shared GPU).
   `confirmed`/`refuted` → `report-writer` `render`s only the confirmed (plus, apart,
   the `remediated`: after the fix, `set --status remediated --retest "…"`, only from `confirmed`).
 - Nothing enters a deliverable as `confirmed` on a single signal — corroboration
-  is the bar (`.claude/rules/style.md`). `--artifact` holds a **path**, never a
+  is the bar (`.claude/rules/style.md`), and `confirmed` also needs a `--quote` found
+  verbatim in the `--artifact` file (workspace-relative; REQ-LED-012). `--artifact` holds a **path**, never a
   secret; `--command`/`--output` must use placeholders/env vars and redacted
   excerpts — the ledger is an evidence index, not a secret store. It lives under
   `engagements/` → gitignored, never published.

@@ -26,7 +26,7 @@ context; only the distilled findings go back to the main session.
    finding as a `hypothesis` (never `confirmed` — that is the verifier's call):
    `.claude/tools/findings.py add --ledger <path> --title "..." --severity <sev>
    --target <host> --command "<the command that produced it>" --status hypothesis`.
-   Point `--artifact` at the evidence file; never inline secrets.
+   Point `--artifact` at the evidence file (path relative to the workspace) and pass `--quote` with the exact excerpt of it that proves the claim (needed later to confirm); never inline secrets.
    Add the narrative when the evidence supports it: `--summary` (what is wrong, one or
    two sentences), `--impact`, `--remediation`. Leave `--cvss-vector` (CVSS:3.1 base; the score is computed from it, and a band that differs from `--severity` needs `--cvss-justification`), `--cwe` and `--cve` empty
    unless you can justify them from the evidence (a CVE you actually matched, the CWE
