@@ -5,6 +5,10 @@ It turns a general coding assistant into an **auditable, reproducible** security
 operator: every finding is traceable to a command, payload or artifact, and
 the report is generated from that record instead of being retyped.
 
+> **Disclaimer.** Gekko-Lite is a reduced edition. For security reasons it does
+> **not** include the offensive techniques, payloads and skills of the full
+> (private) version; it ships the framework, the guardrails and the reporting.
+
 This repository is the framework, not an engagement. Live target data
 (`engagements/`), deliverables (`reports/`) and local labs (`labs/`) are
 gitignored and never published.
