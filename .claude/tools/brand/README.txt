@@ -1,1 +1,1 @@
-Fuente: Gekko-Brand-Kit v1.0 (01_Logos/isotipo y horizontal), reducidos con ImageMagick (PNG8, <8 KB). Se incrustan como data: en el CSS (spec 018 D8). Uso: color/blanco sobre oscuro, negro sobre claro.
+Fuente: Neutral placeholder marks (a plain hexagon outline) generated with ImageMagick (PNG8, <8 KB). They are embedded as data: in the CSS. Light mark on dark, dark on light. Upload your own brand in the report editor.

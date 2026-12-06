@@ -5,12 +5,12 @@
               "resumen", "alcance", "metodologia", "limitaciones", "recomendaciones"],
  "textos": {
   "es": {"antetitulo": "Informe técnico", "subtitulo": "Informe técnico de pentesting",
-         "titulo": "Evaluación de seguridad", "cliente": "Cliente no definido", "autor": "GEKKO Offensive Security",
+         "titulo": "Evaluación de seguridad", "cliente": "Cliente no definido", "autor": "Equipo de seguridad",
          "periodo": "Pendiente de definir", "version": "0.1 · Borrador", "clasificacion": "CONFIDENCIAL · BORRADOR",
          "rotulos": {"cliente": "Preparado para", "autor": "Preparado por", "periodo": "Período de evaluación", "version": "Versión"},
          "conteo": {"critical": "Críticas", "high": "Altas", "medium": "Medias", "low": "Bajas"}},
   "en": {"antetitulo": "Technical report", "subtitulo": "Technical penetration testing report",
-         "titulo": "Security assessment", "cliente": "Client not defined", "autor": "GEKKO Offensive Security",
+         "titulo": "Security assessment", "cliente": "Client not defined", "autor": "Security team",
          "periodo": "To be defined", "version": "0.1 · Draft", "clasificacion": "CONFIDENTIAL · DRAFT",
          "rotulos": {"cliente": "Prepared for", "autor": "Prepared by", "periodo": "Assessment period", "version": "Version"},
          "conteo": {"critical": "Critical", "high": "High", "medium": "Medium", "low": "Low"}}

@@ -354,12 +354,12 @@ CONTRAST_PAIRS = (
 )
 
 
-# Gekko brand kit PNGs (.claude/tools/brand/, origin in its README.txt), embedded as data: in the hashed CSS (spec 018 D8)
+# Default placeholder PNGs (.claude/tools/brand/, origin in its README.txt), embedded as data: in the hashed CSS (spec 018 D8)
 BRAND_PNG = {
-    "isotipo-oscuro": "iVBORw0KGgoAAAANSUhEUgAAAKAAAACUCAMAAAAj+tKkAAAAIVBMVEX////3+Pj39/nN+B3O+R329vnM+Bz29/rQ+yDO+B73+PmdGF7fAAAAAXRSTlMAQObYZgAABS5JREFUeNrtnGu3oyoMhtG8Kj3//wef3aqtxHAPyqxlPszM6uytTwOEkAvGPPLII4880k6G8fMXETrFm6YVcJ5ndIl3AOwNccVzAHtC3PEYYC+IwzJNHsAeEI94AuDdiC7eDmhne0SkbvCm1Q4yFd6G6MPrBJHjLYP7/7gXMYZ3M+I4xfE+iHQLYireTYgcbxzCP38xYi4eQ7SNEUvwLtTi6Dd7PSDW4AmIVhmxFq+tFgcNvIaIWnhveZHr6CggDhE8IPMQx7VY6y9GNg0qmPCqiGN4T6OykSI9jzbVYcnVAtOiwgwcwq9B3YqmWsAxpgeqNDqvSsDYQNmiif6bIRaagL+HwVZOIlICXPgzwV5QbClqH3AGZA+sDhRpAxIf05rxaQF4sitVVqwlIP0+CJgYfLZqoEfAPzLHFOPiObg/UgYEd6u8jK1W8ZdLADz5pSFEdUC+vZ0AMYeE2gOuOwm2x4Kt4jCegJINiF38gCeShMH1KjEXcN9drY0ASr5WCO+4plED+PUvooA/HoqOLrzOWUtA1ygiPu8kJZYCukM8RQD/7AclzLqXsFZ0NDglHcPjy+IY+8DxI6sHiO37puP9ACGck3SGeMmwc2lzkA2xngaZ6aAMHUJMkWUbancIOCBO+2qVSvW3OuEgjCo+bUCcT2EQvRYEFjpd4bAaeVaeXvaKJcW0Abe9GulZubfvaq3XIVR3t96jRn4+8nj/b0GhR739uofwIwnBi9IQTQIg2fLgRX0oMgWwPLqC+ph4PuA24psgQ4FkLgEkK/gcKQqkVpEFNgczajY0YuHJqxj5gBoKLLCD6YCkEQdvCaiSMmoICJVszGWApj9Amg8RLPJsoD6JAcJvinMAAz9HNuSx2iig/7s777VIXCMC4M/JEuRyQHMT4FwFOFcD/j3DUuX68wPOFYDm9Sf4/GEaAYbPdVouf9eAkA1X6ipWB3RCv2whicuZLgbcD4dlgJRnqIsA+ZscQOEJ4b04bxXbIsCYxc7zZtAWUALILIugiwB/6yg2BzIAZzVAfFwslLjU9av4o+sw4K60Ep+62g5y91Aawd1FJencWQKICodcsoNfH7rg4EnqgMJWxzVKGYQiICkXYxILolNGdEYcYvWa22M9dEq+2mOoLfsw15nZ/IaXpxghlJlDWvkqG5FX2fKQ7TsimTqkpPW8Mfm8uCRyKj19iNJXIfdFdDHgmin5CAUzJaWlZUmAx6xYZqKJZz+z1zCSIzN2/Skq4jPl9aXHRTKci0TfQ+dWpVAJH8oDT875ZGFVttgPB7ulNlmEp0Rn9ZGTZZvgbMc4/iOvaIaqa5SNW0v9n7TycDa6iXlYzGpn9tHJas8+wM2ZTaw5gmZHhFNMPZ8cLl/u2IbM96w2wLzcmxynmvjAkaxGHicl3ebZ8VgvvwbWnIoFOiWI3doLRKqq9JpKht2TdQeKexX4Orty+SqpDvBRhYvnVFDaUALTlrBME2164CeJsGgqVbVQJEzDpdKYNeLz9L64NudWvmN70+B0J9mMODya9neOYu9asBA+cGo15ipC0w2f08Q2GFNRIoILOozHikY1XNKivQyF6mvbRD4UtaHShX34zhULQ36BEq69xyBhnHHzTQtjtKP4hssq3Js0xtT4yJW3SY1JTdt3Xo3jKlGcinTzhS6s930INznfcrPQ6G1/B/VwZc/52pmxLzzhEgEpVXz3TXBj19daccQOLwZzEbu8Wu2IeAC0vV3x517vZzu8gdD0fUHiitj1FZOPPPLII/+C/A/2ZYVR7GdkOgAAAABJRU5ErkJggg==",
-    "isotipo-claro": "iVBORw0KGgoAAAANSUhEUgAAAKAAAACUCAMAAAAj+tKkAAAABlBMVEX///8JDQzmC9qXAAAAAXRSTlMAQObYZgAAAxtJREFUeNrtnN1yAyEIhTnv/9K9aNPMJosCHpBM5KbTTStfXEeRP5EjR44cOZInwN8PNMV7AjZEBK6AzRCBd8BGiMA9YBNEQAdsgAiMATcjAnPAjYhQUNADcYTRAHGGsBnRon4jolX1JkSP2g2IXpXFiBF1hYhRVUWIK1oKEFc15CJSRs9DpI2chEgdlY84G9GthY04GS2iJPGV6B8T7FzShUP7lPtiIuMEPi4gtNtTi6uHciEnA87WTxwQ2o19+cpPAbw8yF5DAcCXJ8v7BBvw7Ruz9jE6IF69gp8JaL9W1QM6r6Z8QIwAcS8FgHLnyrLRjc0N9j74//R9Gx9LPuDvSfJ4PsC3IboB732RxnMUJlkChBXwzlKAVWoAZeb5xc1ynR2dVMDrHxum7G4SiwCNrxT6sshdgxFAJAE+fgf8gCiYQcSkPSDUKzZ5ozaElZw7Ifmomy18/06dBmiyrAxnXZY9ONxtIhGpNECY/HOF5taMz3v5NQAaTrNEV98qYLqjLxeQ6Pu3A3p0Epx8qYAMJ+RXA1K8uP7/jgLKAfQC4rMA5dMAFw3WuPVxAJMA5QCyY22rtzpuJDQBUMi5DDsAfel3+YCz+9oB/D5Ap7XQHlCqANWoQw/AQUJ3C8BhxnknwMgUcjzAE7MGC1OYDKhHi0N+kixbYey5d/gh0owZOOPVk11zNXkuEv9yOeqWk/tCU+nIrk0EtCNaYmPVgO7oYgbgRj73GpRgIIwDOEqdEVM+AJ1PKdVU8YPhd1oN6HDhuMOyQudTbSx5yYyK8pUB+k4ZakXEzGY1bj3U7Fp9sLv5tOyOdN/QjFA9Sz1JeSw7S00ZNBR2puR3W0PSQUUZlVczQ2U3n0K4WmOX5K5cA0RW8R8pLQd5xYkDwsoKEveX78O3/nqQXsJLyZBJLTFmlceKVBCiH15YEwrr8AOBdqC2lcGK83xHp4WaIs6swkzs6vdhU4xG7Uia4RkQge09cTwNcUR6NO2RZk2PJsGUHq2tere1mkd3RFo1L2vZWk00f0izFn+92/tdrk9N8Z79A9riHTly5MgHyA89kRhAFU9uygAAAABJRU5ErkJggg==",
-    "horizontal-oscuro": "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",
-    "horizontal-claro": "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",
+    "isotipo-oscuro": "iVBORw0KGgoAAAANSUhEUgAAAKAAAACUCAMAAAAj+tKkAAAABlBMVEX////3+Pn9TZcmAAAAAXRSTlMAQObYZgAAAXhJREFUeNrt3EGOwzAMQ9Ho/pfuYlYDtJETSSYNfB5AfEVSryJfFyGEkNaEGpD5wloYf1EzEp4rMf5Hzcl8bsL4FjUq4fkQ4y5qXObTCyOPOU9KXPSphL8oJsQ7hgExI6iJeb9UuFYuI64XS4iPjhHBmfO0cbPwTd1G4tuqTcTC+7TlVax1jAvrBaPEnuFzxK7JQ8LOsQPE7pHN8yYeivkT6Zxq/q+b4zVNH/V1jB/ldRQM8+oV47xqyQ5fqWUHr9QDECBAgAABAgQIECBAgAABAgQIECBAgAABAgQIECBAgAABAgQI8HCg/XczB3x55P/t1gCxWhAxSqyPj1Fhy/Q5YtvkGWLn1Alh88xu4sBPdn8i/tsQB+yT+G/k1AvGeQdshfnv1b2t2sh7U7eZd8B2rP9+8XqxjLdWLuUdcEuA/z0LdwwT3k+iD++A21L875tZIKp5B9x55H9r1OV1tCwT1aBMqOYkRDUlIaoZCVFNyIRqACGEPMsHwGwPEQ35nzsAAAAASUVORK5CYII=",
+    "isotipo-claro": "iVBORw0KGgoAAAANSUhEUgAAAKAAAACUCAMAAAAj+tKkAAAABlBMVEX///8JDQzmC9qXAAAAAXRSTlMAQObYZgAAAXxJREFUeNrt3EGOxCAQQ9Fw/0v3YlYjdadIKGMjfR+g/KIkrIDrIoQQ0prhBlS+ES0cf3EzCl4qcfyPm1P50oTjW9yogpdDHHdx4yqfXzjqhPOsxEmfS/iLEkK8YwQQK4KbWPdbhXPlNuJ8sYX4aBkxrDlPGzcL39RtJL6t2kRc+J62fIprHXLheoGU2DNcR+yaLBJ2jhUQu0c2z1O8lPA30jk1/K/T8ZqmS30d46W8jgIxb71Czlst2eFbatnBW+oBCBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIECBAgQIAAAQIEeDgwft/MATuP8vduCYirBWNIievjh1TYMl1HbJusIXZOVQibZ3YTBY+c/kbUpyFafruewbpVIf9EznqBnHfAqbD8c3Vvqzby3tRt5h1wOjb/fPF8sY03V27lHXBLQP49C3eMEN5PYg7vgNtS8u+bmSC6eQfceZR/a9SVtbRME92gSujmFEQ3pSC6GQXRTaiEbgAhhDzLB9XvDxLrjUN2AAAAAElFTkSuQmCC",
+    "horizontal-oscuro": "iVBORw0KGgoAAAANSUhEUgAAAeAAAACYCAMAAAALDMq/AAAABlBMVEX////3+Pn9TZcmAAAAAXRSTlMAQObYZgAAAilJREFUeNrt10GO3DAMRcHh/S+dxSyCAN1tty1Z4k/V3hbBtxD08wMAAAAA/6VaPQBTVSkcrH6tHoM56q/VozBe/Wv1OAxWpXCwemX1UIxS76wejBHqk9XDcVuVwsHq2OoRue5EXokbO9lX4Z7epZQ4wqeMErd3lFDi3o77KdzYuXgSN3U+nMQNffUM8mZq59tiCrdyJZfEbVxNJXELN+5TV3ED9xopvLn7gSTe2Jg4Eu9qVBmFtzQyi8TbGZ1E4q3MyCHxPua0UHgT80JIvIG5ESRebnIBgVebvn+B13pg+wKv9MjuBV7nmdULvMxTixd4EYHDCRxO4HAChxM4nMDhBA4ncDiBwwkcTuBwAocTOJzA4QQOJ3A4gcMJHE7gcAKHEzicwOEEDidwOIHDCRxO4HAChxM4nMDhBA4ncDiBwwkcTuBwAocTOJzA4QQOJ3A4gcMJHE7gcAKHEzicwOEEDidwOIHDCRxO4HAChxM4nMDhqp5Y/TOn8EI9sftHDuGlqunbf+AI3qqavP/pB/BR1dQCk3/PoZqaYO7fOWVeBHk3MSeEvPuY0ULfrYzOIe92RiaRd0ujssi7qzFl9N3Y/Tjybu5eIHn3V9cj3fiUB13NJG8bV1LJ28q3ueTt5qv71OXb0flo8jZ1Lpy8jR3Hk7e3o376tvcpobwR3mWUN0adtXpQLtI3nrzx5E2nbzx548kbT950+saTN5688eRNpy8AAAAAU/wBuBUPEaqjm5EAAAAASUVORK5CYII=",
+    "horizontal-claro": "iVBORw0KGgoAAAANSUhEUgAAAeAAAACYCAMAAAALDMq/AAAABlBMVEX///8JDQzmC9qXAAAAAXRSTlMAQObYZgAAAihJREFUeNrt10GO4zAMRcHm/S89i14MBkhix5Ys8U/VASyCb0H45wcAAAAA/ku1egCmqlI4WP1aPQZz1F+rR2G8+tfqcRisSuFg9crqoRil3lk9GCPUJ6uH47YqhYPVsdUjct2JvBI3drKvwj29SylxhE8ZJW7vKKHEvR33U7ixc/Ekbup8OIkb+uo3yD9TO98WU7iVK7kkbuNqKolbuHFPneIG7jVSeHP3A0m8sTFxJN7VqDIKb2lkFom3MzqJxFuZkUPifcxpofAm5oWQeANzI0i83OQCAq82ff8Cr/XA9gVe6ZHdC7zOM6sXeJmnFi/wIgKHEzicwOEEDidwOIHDCRxO4HAChxM4nMDhBA4ncDiBwwkcTuBwAocTOJzA4QQOJ3A4gcMJHE7gcAKHEzicwOEEDidwOIHDCRxO4HAChxM4nMDhBA4ncDiBwwkcTuBwAocTOJzA4QQOJ3A4gcMJHE7gcAKHEzicwOEEDidwOIHDVT2x+mde4YV6YvePPMJLVdO3/8ATvFU1ef/TH+CjqqkFJn+eQzU1wdyvc8q8CPJuYk4Iefcxo4W+WxmdQ97tjEwi75ZGZSl9NzUmjLwbux9H3s3dCyTv/m5cUMe3h6uZ5G3jSip5W/k2l7zdfHVPHd+OzkeTt6lz4eRt7DievL0d9dO3vU8J5Y3wLqO8Meqs1YNykb7x5I0nbzp948kbT9548qbTN5688eSNJ286fQEAAACY4g/9Gg8SIwyZTQAAAABJRU5ErkJggg==",
 }
 
 BRAND_VARIANT = {"dark": "oscuro", "light": "claro"}  # white mark on the dark theme, black on the light one
@@ -2734,7 +2734,7 @@ DRAFT_LOCK_SECONDS = 3.0  # a lock held by someone else must not park a request 
 DRAFT_LABELS = {"titulo": "Título", "cliente": "Cliente", "periodo": "Período", "version": "Versión", "autor": "Autor",
                 "clasificacion": "Clasificación", "resumen": "Resumen", "alcance": "Alcance", "metodologia": "Metodología",
                 "limitaciones": "Limitaciones", "recomendaciones": "Recomendaciones"}
-BRAND_LINE = "GEKKO · Offensive Security"
+BRAND_LINE = "Logo por defecto"
 
 
 STATE_PATH = re.compile(r"/w/([^/]+)/f/([1-9][0-9]{0,9})/estado")
@@ -3444,17 +3444,17 @@ def post_draft(ctx: Ctx, name: str, body: bytes) -> Response:
     if bad_view:
         return answer(422, "La vista no es válida: Documento o Markdown. No se guardó nada.")
     if bad_brand:
-        return answer(422, "La marca del emisor no es válida: elige Gekko o una marca de la lista, una sola. No se guardó nada.")
+        return answer(422, "La marca del emisor no es válida: elige el logo por defecto o una marca de la lista, una sola. No se guardó nada.")
     if gone_brand:
         return answer(409, "La marca elegida ya no existe (otra pestaña la borró). Elige una de la lista vigente. No se guardó nada.")
     kept_sizes = {sha: size for sha, size in values["tamanos"].items() if size != SIZE_DEFAULT}
     data = json.dumps({**{k: v for k, v in values.items() if k not in ("tamanos", "marca", "orden", "papel") and not _blank(v)}, **({"tamanos": kept_sizes} if kept_sizes else {}),
                        **({"orden": values["orden"]} if values["orden"] != template_keys else {}), **({"papel": "carta"} if values["papel"] == "carta" else {})}, ensure_ascii=False).encode()
-    # the choice is written when it differs from the file; «Gekko» with no file is the default, not a choice to store
+    # the choice is written when it differs from the file; «Logo por defecto» with no file is the default, not a choice to store
     write_choice = action == "guardar" and values["marca"] != picked and not (picked is None and not choice_note and values["marca"] == "")
     if action == "guardar" and current_seen != seen_brand:
         now = load_brands()[0].get(current_choice or "")
-        return answer(409, "La marca elegida cambió desde que se mostró; no se guardó nada. Marca guardada vigente: " + (now.nombre if now else "Gekko") + ".")
+        return answer(409, "La marca elegida cambió desde que se mostró; no se guardó nada. Marca guardada vigente: " + (now.nombre if now else "Logo por defecto") + ".")
     try:
         validate_draft(tipo, data, plantillas)
         if action == "guardar":
@@ -3628,7 +3628,7 @@ def identity_panel(ctx: Ctx, name: str, tipo: str, lang: str, choice: str | None
         f'<input type="hidden" name="tipo" value="{esc(tipo)}"><input type="hidden" name="idioma" value="{esc(lang)}">')
     shown_mark = brands.get(choice or "")
     gone = choice is None or (bool(choice) and shown_mark is None)
-    notes = ('<p class="notice" role="alert">La marca elegida ya no existe o no es válida: la página muestra la marca de Gekko y las descargas darán 409 hasta que elijas otra y guardes el borrador.</p>' if gone else "")
+    notes = ('<p class="notice" role="alert">La marca elegida ya no existe o no es válida: la página muestra el logo por defecto y las descargas darán 409 hasta que elijas otra y guardes el borrador.</p>' if gone else "")
     notes += f'<p class="notice" role="alert">{esc(choice_note)}</p>' if choice_note else ""
     notes += f'<p class="notice" role="alert">{esc(ctx.state_message)}</p>' if ctx.state_message and block == "emisor" else ""
     library = "".join(f'<p class="notice" role="alert">{esc(note)}</p>' for note in brand_notices)  # spec 029 D9: not a block, so inside «Cambiar»: it opens nothing
@@ -3677,7 +3677,7 @@ def identity_panel(ctx: Ctx, name: str, tipo: str, lang: str, choice: str | None
               + (f'<div class="id-box">{cbox}</div><div class="id-actions">{fold}{cremove}</div>' if has_client else cupload) + '</div>'
               f'<p class="id-hint">{ID_HINT}</p><p class="id-hint">Exclusivo de {esc(name)}.</p>{cnotes}</div>')
     # spec 029 D9: fixed words (Gekko's own logo is a logo too); «Revisar» and the panel open only on what blocks or refused
-    words = "Revisar" if notes or cnotes else ("Marca propia" if shown_mark else "Gekko") + (" + cliente" if client_logo else "")
+    words = "Revisar" if notes or cnotes else ("Marca propia" if shown_mark else "Logo por defecto") + (" + cliente" if client_logo else "")
     return bloque("identidad-p", "image", "Identidad del reporte", words, f'<div class="identidad" id="identidad"><div class="id-grid">{issuer}{client}</div></div>',
                   bool(notes or cnotes or pending))
 
@@ -5266,8 +5266,8 @@ def spec029_baseline(tmp: Path) -> dict[str, str]:
 
 SPEC029_BASELINE = {"indice": "c331c8a0b34be00af42af4340ec50fd91190e6231cebd05b044d9558c84b9547", "lista": "b10ddf876dc732083170e31d103fc7a07135de2999da70a4c5af21d8bef13681",
                     "detalle": "07aedcc23d94feda429dd3a9eeeae68a0530e8742b858bc6ddc9f1300ad56ee6", "adjuntos": "e2653dec07d5028baa0f88eff4a3c3d788f3f13efef0d1f42485a0fe6ef66705",
-                    "md": "011164a48c46aeece9d7c08652722b03670b20a81d0fedeb6a7f03c1f9de8bce", "html": "48b41f38237a175525c5260d3e57d2b0cc82824d1e3006bd5953512434994121",
-                    "imprimir": "48b41f38237a175525c5260d3e57d2b0cc82824d1e3006bd5953512434994121"}  # spec 029 T0: measured on 083590c (the 028), before any change of the 029
+                    "md": "fed6f49a88f45c4fc6647046f2f10f91cccea3f458dbe58ac1d3e2f666c5b98e", "html": "2caf5031399b9c7e1d25b23b9e244a069587f85dce659ff98cad729a19d4eb1f",
+                    "imprimir": "2caf5031399b9c7e1d25b23b9e244a069587f85dce659ff98cad729a19d4eb1f"}  # spec 029 T0: measured on 083590c (the 028), before any change of the 029; md/html/imprimir re-measured with the placeholder logo and the neutral author
 
 
 def selftest_spec029(ok, tmp: Path) -> None:
@@ -5501,25 +5501,25 @@ def selftest_spec029_editor(ok, tmp: Path) -> None:
 
         # AC10: four panels, Configuración open, fixed chips; no provenance in the editor
         panels = re.findall(panel_re, left(shown["get"]))
-        ok("REQ-RPT-021", panels == [("config", " open", "file", "Configuración del reporte", "Técnico · ES"), ("identidad-p", "", "image", "Identidad del reporte", "Gekko"),
+        ok("REQ-RPT-021", panels == [("config", " open", "file", "Configuración del reporte", "Técnico · ES"), ("identidad-p", "", "image", "Identidad del reporte", "Logo por defecto"),
                                      ("contenido", "", "pencil", "Contenido editorial", "0/5"), ("incluidos", "", "shield", "Hallazgos incluidos", "3 de 9")]
            and 'id="procedencia"' not in left(shown["get"]) and 'id="procedencia"' in shown["get"].split('id="vista-previa"', 1)[1]
            and re.findall(panel_re, left(page(lang="en")[1]))[0][4] == "Técnico · EN" and re.findall(panel_re, left(page(tipo="ejecutivo")[1]))[0][4] == "Ejecutivo · ES",
-           f"spec 029 AC10: four panels in order (Configuración open only), chips «Técnico · ES|EN» / «Ejecutivo · ES», «Gekko», «0/5», «3 de 9»; provenance sits outside the editor: {panels}")
+           f"spec 029 AC10: four panels in order (Configuración open only), chips «Técnico · ES|EN» / «Ejecutivo · ES», «Logo por defecto», «0/5», «3 de 9»; provenance sits outside the editor: {panels}")
         found = left(shown["get"]).split('id="incluidos"', 1)[1]
         ok("REQ-RPT-021", '<p class="fila-ayuda">3 incluidos · 2 fuera del reporte · 4 en otros estados</p>' in found and "Estados del ledger: confirmed: 4 · hypothesis: 4 · remediated: 1" in found
            and found.count("<li>") == 3,
            "spec 029 AC10: Hallazgos says «3 de 9» and inside «3 incluidos · 2 fuera del reporte · 4 en otros estados» (f = rows left out, k + f + o = n) and «Estados del ledger»")
         chip = lambda body: next(((o, c) for i, o, _, _, c in re.findall(panel_re, left(body)) if i == "identidad-p"), None)
         chips = {ws: chip(page(ws)[1]) for ws in ("wa", "wb", "wc", "wd", "we", "wf")}
-        ok("REQ-RPT-021", chips == {"wa": ("", "Gekko"), "wb": ("", "Marca propia"), "wc": ("", "Gekko + cliente"), "wd": ("", "Marca propia + cliente"),
+        ok("REQ-RPT-021", chips == {"wa": ("", "Logo por defecto"), "wb": ("", "Marca propia"), "wc": ("", "Logo por defecto + cliente"), "wd": ("", "Marca propia + cliente"),
                                     "we": (" open", "Revisar"), "wf": (" open", "Revisar")}
            and "Marca &lt;A&gt;" in page("wb")[1] and "Marca <A>" not in page("wb")[1],
-           f"spec 029 AC10: the Identidad chip has fixed words (never «0 logos» with Gekko's logo shown) and «Revisar» opens it only on a real block (a chosen brand gone, an invalid client logo): {chips}")
+           f"spec 029 AC10: the Identidad chip has fixed words (never «0 logos» with the default logo shown) and «Revisar» opens it only on a real block (a chosen brand gone, an invalid client logo): {chips}")
         (brand_root() / "gekko" / "marcas" / "00000000000000aa.json").write_text("{roto")
         broken = page("wa")[1]
         issuer = broken.split('id="id-emisor"', 1)[1].split('id="id-cliente"', 1)[0]
-        ok("REQ-RPT-021", chip(broken) == ("", "Gekko") and re.search(r'<details class="id-change"><summary>.*?</summary>.*La marca 00000000000000aa no es válida.*?</details>', issuer, re.S)
+        ok("REQ-RPT-021", chip(broken) == ("", "Logo por defecto") and re.search(r'<details class="id-change"><summary>.*?</summary>.*La marca 00000000000000aa no es válida.*?</details>', issuer, re.S)
            and "no es válida" not in issuer.rsplit("</details>", 1)[1] and chip(page("we")[1]) == (" open", "Revisar"),
            "spec 029 AC10: an invalid library file that is not the chosen one leaves Identidad closed and its notice inside «Cambiar»; a chosen brand that is gone still opens it with «Revisar»")
 
@@ -5758,22 +5758,22 @@ def selftest_reports(ok, tmp: Path) -> None:
     ac1_ids = {r.get("id", r["title"]) for r in included(ac1_rows)}
     ok("REQ-RPT-046", ac1_ids == {"F-BASE-A", "F-BASE-B", "Missing id", "F-BASE-MIN", "F-BASE-HOSTILE"}, "021-AC1 rich fixture includes exactly its intended rows")
     ac1_hashes = {
-        "tecnico/es/ricas/sin-borrador": ("bef488e85871b1b01383f9b67a36ba4c8fc9583f505d855432b2a08c83b1c1e0", "4981a18d2e2c8d5c18cb032c28240fee02b383e507a2f623711e836f84f482a5"),
-        "tecnico/es/ricas/borrador": ("9f42ffb5ed27435119a1034070417cc9e13bfca68d8051b2dde4d89523111395", "43bfacb4223830766b86c27df8047a689c4b7babad276a1c8b940aab4c39c25a"),
-        "tecnico/es/vacias/sin-borrador": ("24179e3251cf2b213b880af214077dd1c92795aa7b8ea3ecea2666c1edfb3a78", "4890c23549259a62c6c708ec2b7ff6a86ef836452216419150ea9eba0244c500"),
-        "tecnico/es/vacias/borrador": ("4ceb597c47eafc95dd18bbcb5c750e0424142725deea46b9dc976ebef27117a7", "6fd81c1b5a859cddae08290a233f94c933bc5e3263e51ade4ac669b2979c8caf"),
-        "tecnico/en/ricas/sin-borrador": ("832c64a6ea893fed9e7c4476e73a05cccbde31d0356440cf6ede3413204b37b7", "6518ff033e6348e4399b1f858156de8dd5e4869507e97f50767a51cfcd0aeaac"),
-        "tecnico/en/ricas/borrador": ("d7d7aab4328c613543aa16ae2cf324b74e185ed94f1a3c9f7bc25e2d526c0cfb", "96ba512d41e8c64a93507e55ca1fe5a97256fde2165c1f4946f472690497f193"),
-        "tecnico/en/vacias/sin-borrador": ("ee4d62757223df03889fc399ff6d3da0bdd48b26c0ad6ff03d60f4f9ecfc8dd9", "c69033c4d44ce363984dde7591994c712d34636af21786589c792e03bf3a1293"),
-        "tecnico/en/vacias/borrador": ("2f0852655fde5d17ab37400c1b9a097909265d92d02716a90b05d12f22faee88", "153bdbca68aea4cad41b3ab5f39a25d1d4c803862fb50e92a5ea42f719eae637"),
-        "ejecutivo/es/ricas/sin-borrador": ("5a47d37aaa41c6d640bbe4b9d8e764f7a8cdb4b3926b802043d7c96710739481", "52da2b69ff7923a4f7913836cfb6e344f434104813659563babc8de53e534dae"),
-        "ejecutivo/es/ricas/borrador": ("3e51ac6a12c01f2a001a5aebeaea23675a5b7f9a22de4352efd8cf6a0a9edf81", "4e3bbc6b18f4a544b8d1b6c9e8823cfae1be4612c81fffb7f5b307f3666ce793"),
-        "ejecutivo/es/vacias/sin-borrador": ("6fc0c52ea911e3d0038ef06dd683af190482922e93b56c6a63fd7805851a6f72", "457d3cf546ea224fabb0d2e652a63b88cc38501f27cc55c3421d402d85a94208"),
-        "ejecutivo/es/vacias/borrador": ("1f9d08387c10dde77c67e42d7bff18bb1d51adcfb152df387bbca6cd02037f2d", "25a2d65618117f534fe29e9cebc76fd2f685eb051931abce48ce60dc1b98757a"),
-        "ejecutivo/en/ricas/sin-borrador": ("c9b603bdc35cc704c512ebf291d1c03de2c7a5602e8a7faaf8eb346ad12f4c46", "15a336afea01e6e47374cedf739740ae3b98d81802047aff74112929522558a4"),
-        "ejecutivo/en/ricas/borrador": ("60da01d33334411d18d3f76599ee79e340826ef3516c2d8f4208b968c40456ca", "403436cfbcd9d13909f4ce6700e56d667caed4d524dc936a67409ab84717d8f6"),
-        "ejecutivo/en/vacias/sin-borrador": ("b5ef11eec56c3bc52d6b00c4ad17ef8e724e0ce4c2764ee66a08e5899fb79c31", "3adbee576f1142733536699de0ad5da84f20cba6c51bf12f5146eb9c2542127d"),
-        "ejecutivo/en/vacias/borrador": ("69c8c21439cbb3d4a2752fe6a44d236d2694729ec1182278839f7e134da30f3f", "ee31e364c5501c934b2627e7b71af6b4b22754ee06330dd69f5e6902edc9b6eb"),
+        "tecnico/es/ricas/sin-borrador": ("91664e77d74d94623937d7d7afc2cade17b693ffca5ec79f58bf2e4e10da96a9", "c7aeac16427d345b9bfb1ca3641144a0e1ca6edd24de34f1acff4fd1cb545a76"),
+        "tecnico/es/ricas/borrador": ("9f42ffb5ed27435119a1034070417cc9e13bfca68d8051b2dde4d89523111395", "5c4583f0e1670aa08635b1e282caa3d87ed89caef891e259f562af7b165e5f24"),
+        "tecnico/es/vacias/sin-borrador": ("56e181996fa1af93f87042d2415b01c0b00848c336a7587ded02097ac327248c", "c94732dc6556eed0d7a234ee350804504961c8e570cbaa5ffd2a87ad50690ab6"),
+        "tecnico/es/vacias/borrador": ("4ceb597c47eafc95dd18bbcb5c750e0424142725deea46b9dc976ebef27117a7", "ac8642914aca9cad8ef724b2c1220cc8dcd0da7c4d3afbf0454e4d534260fdbd"),
+        "tecnico/en/ricas/sin-borrador": ("b23c43b1890c9f2886c544b57abd23000a339860ee1a3464a8e72336a97cc71f", "f809577c8ea472a0d596981125dc1a71685729c8500e479f4c1a1f6c25c1f824"),
+        "tecnico/en/ricas/borrador": ("d7d7aab4328c613543aa16ae2cf324b74e185ed94f1a3c9f7bc25e2d526c0cfb", "198334938ba65f3e9b9ab0d969e41177de071892feab13811404876ea3af50b9"),
+        "tecnico/en/vacias/sin-borrador": ("092d8bf54422eeabcec60d1af0a0f5e54c9bcb13ba4f2dbcaeddb9d9b42ff7e9", "bf350e357665c0f88e325fd5d0fc58f7fb44771c9d521e2608587d36d0a637c4"),
+        "tecnico/en/vacias/borrador": ("2f0852655fde5d17ab37400c1b9a097909265d92d02716a90b05d12f22faee88", "e5fd3f67518a840ed070cbfeef3f94494030f1765f839a980d068afee1001290"),
+        "ejecutivo/es/ricas/sin-borrador": ("cba16000ba6ddc4519a3c8daae88ac206ca01989317ff79f2241bd2f38c3646e", "34a2aab8ec6bcaa81ab6591b331ef06dd9496a29dfddde71ea45aa19f060f7dd"),
+        "ejecutivo/es/ricas/borrador": ("3e51ac6a12c01f2a001a5aebeaea23675a5b7f9a22de4352efd8cf6a0a9edf81", "4ac130152dc57414a79bee3ef7b35d1beb366e12b43204c6391edc7954381044"),
+        "ejecutivo/es/vacias/sin-borrador": ("55cf4c4222e839a97ac780d32cd287860a3ece1a4227a0a0401cff7ddc801b9a", "f7bcd619083a61cf39fc7943e8114a35d2d5095c670b3a08ddbe095f26863897"),
+        "ejecutivo/es/vacias/borrador": ("1f9d08387c10dde77c67e42d7bff18bb1d51adcfb152df387bbca6cd02037f2d", "3b77bb214b02a2591fd4380b2fb6efd411da833469e7392fbeb36018780b5525"),
+        "ejecutivo/en/ricas/sin-borrador": ("bb27f6314fce91581bc5e5384f4d956e4464f90b255b8f85090a527db58dd6bb", "098f7e90747addab8b8f533898c8ce25a99bd52733feca21f2ee2088f0f0aa3c"),
+        "ejecutivo/en/ricas/borrador": ("60da01d33334411d18d3f76599ee79e340826ef3516c2d8f4208b968c40456ca", "8cd3ed2d168243772cbf482063bb5288f3d6dcb4424419a40c5d9db3e2e44640"),
+        "ejecutivo/en/vacias/sin-borrador": ("e9ac29ab809a1715a5965a9de130ca76ab575f3a25431182cb7242fe54a40902", "850a73fce13f21165a5a0c6e4188f766274cb4fac01fec5a659a9ff545c8c34f"),
+        "ejecutivo/en/vacias/borrador": ("69c8c21439cbb3d4a2752fe6a44d236d2694729ec1182278839f7e134da30f3f", "ca4b7db75d554aa134d0df47130dff741ed5114abb3aa5f776934def37a72168"),
     }
     for tipo in ("tecnico", "ejecutivo"):
         for lang in ("es", "en"):
@@ -5812,8 +5812,8 @@ def selftest_reports(ok, tmp: Path) -> None:
     ok("REQ-RPT-054", len(CSS.encode()) <= CSS_MAX_BYTES, f"page CSS with fixed accent palette is {len(CSS.encode())} bytes (limit {CSS_MAX_BYTES})")
     ok("REQ-RPT-052", ACCENT_CLASS["grafito"] == "" and DOWNLOAD_CSS_BY_ACCENT["grafito"] == DOWNLOAD_CSS
        and DOWNLOAD_CSS_HASHES["grafito"] == DOWNLOAD_CSS_HASH
-       and len(DOWNLOAD_CSS_BY_ACCENT["grafito"].encode()) == 5702
-       and all(len(DOWNLOAD_CSS_BY_ACCENT[n].encode()) == 5702 + len(ACCENT_CSS.encode()) for n in ACCENTS if n != "grafito"),
+       and len(DOWNLOAD_CSS_BY_ACCENT["grafito"].encode()) == 4478
+       and all(len(DOWNLOAD_CSS_BY_ACCENT[n].encode()) == 4478 + len(ACCENT_CSS.encode()) for n in ACCENTS if n != "grafito"),
        f"download CSS variants are {len(DOWNLOAD_CSS_BY_ACCENT['grafito'].encode())} and {len(DOWNLOAD_CSS_BY_ACCENT['azul'].encode())} bytes")
     root = tmp / "rep"
     ctx = Ctx(root, 4996, True)
@@ -6054,7 +6054,7 @@ def selftest_reports(ok, tmp: Path) -> None:
     left28, right28 = fresh.split('class="report-col report-right"', 1)
     panels = re.findall(r'<details class="bloque" id="([a-z-]+)"( open)?><summary><svg class="ico" aria-hidden="true"><use href="#i-([a-z-]+)"/></svg><span>([^<]+)</span><span class="chip">([^<]+)</span></summary>', left28)
     label28 = templates28["tecnico"].datos["etiqueta"]
-    ok("REQ-RPT-021", panels == [("config", " open", "file", "Configuración del reporte", f"{label28} · EN"), ("identidad-p", "", "image", "Identidad del reporte", "Gekko"),
+    ok("REQ-RPT-021", panels == [("config", " open", "file", "Configuración del reporte", f"{label28} · EN"), ("identidad-p", "", "image", "Identidad del reporte", "Logo por defecto"),
                                  ("contenido", "", "pencil", "Contenido editorial", "0/5"), ("incluidos", "", "shield", "Hallazgos incluidos", "2 de 3")],
        f"the editor column has four foldable panels in order (spec 029 D9: the provenance left it), each with its icon, title and state chip; only Configuración is open on a plain GET: {panels}")
     ok("REQ-RPT-021", "<h2" not in left28 and 'id="identidad"' in left28 and 'class="panel identidad"' not in fresh
@@ -6152,7 +6152,7 @@ def selftest_reports(ok, tmp: Path) -> None:
     panel_re = r'<details class="bloque" id="([a-z-]+)"( open)?><summary><svg class="ico" aria-hidden="true"><use href="#i-([a-z-]+)"/></svg><span>([^<]+)</span><span class="chip">([^<]+)</span></summary>'
     ex_prose = len(dict.fromkeys(sec["prosa"] for sec in templates28["ejecutivo"].datos["secciones"] if sec.get("prosa")))
     ex_panels = re.findall(panel_re, page28("ejecutivo").split('class="report-col report-right"', 1)[0])
-    ok("REQ-RPT-021", ex_panels == [("config", " open", "file", "Configuración del reporte", f'{templates28["ejecutivo"].datos["etiqueta"]} · EN'), ("identidad-p", "", "image", "Identidad del reporte", "Gekko"),
+    ok("REQ-RPT-021", ex_panels == [("config", " open", "file", "Configuración del reporte", f'{templates28["ejecutivo"].datos["etiqueta"]} · EN'), ("identidad-p", "", "image", "Identidad del reporte", "Logo por defecto"),
                                     ("contenido", "", "pencil", "Contenido editorial", f"0/{ex_prose}"), ("incluidos", "", "shield", "Hallazgos incluidos", "2 de 3")] and ex_prose > 0,
        f"the Executive page has the same four panels in order (spec 029 D9) with its own format label and its prose count: {ex_panels}")
     multi_dir = tmp / "web-028-multi"
@@ -6469,7 +6469,7 @@ def selftest_reports(ok, tmp: Path) -> None:
             ok("REQ-RPT-052", len(data_urls) == 1 and data_urls[0] == f'"data:image/png;base64,{BRAND_PNG["horizontal-claro"]}"'.replace('"', "")
                and "img-src data:" in html_doc and "script-src" not in html_doc and "connect-src" not in html_doc
                and not re.search(r"<(?:script|img|a|link|iframe)\b|@import|https?://", html_doc) and "print-color-adjust:exact" in html_doc
-               and 'role="img" aria-label="GEKKO · Offensive Security"' in html_doc and html_doc == report_html(rows_now, lang, tipo, draft)
+               and 'role="img" aria-label="Logo por defecto"' in html_doc and html_doc == report_html(rows_now, lang, tipo, draft)
                and "wsname19b" not in html_doc and not re.search(r"20\d\d-\d\d-\d\d", html_doc),
                f"{tipo}/{lang} HTML: the black horizontal logo as the only data: URL, img-src data: the only addition to the inner CSP, no link, script or image tag, deterministic, no workspace name or date")
         exec_html = report_html(rows_now, lang, "ejecutivo", draft_e)
@@ -6758,7 +6758,7 @@ def selftest_reports(ok, tmp: Path) -> None:
     mark_e = re.search(r'<tfoot class="print-foot"><tr><td>(.*?)</td></tr></tfoot>', brand_e, re.S)
     no_pie = re.search(r'<tfoot class="print-foot"><tr><td>(.*?)</td></tr></tfoot>', no_footer, re.S)
     ok("REQ-RPT-058", not marca_errors and mark_a is not None
-       and f'aria-label="{esc(mark_a.nombre)}"' in brand_body_css and "GEKKO · Offensive Security" not in brand_body_css
+       and f'aria-label="{esc(mark_a.nombre)}"' in brand_body_css and "Logo por defecto" not in brand_body_css
        and f'alt="{esc(mark_a.nombre)}"' in brand_body_img and clean_a in brand_body_img
        and mark_d and mark_d.group(1) == "INTERNO"
        and mark_e and mark_e.group(1) == "INTERNAL"
@@ -8398,8 +8398,8 @@ def selftest_client_logo_web(ok, tmp: Path) -> None:
        and 'value="quitar"' in after[2] and len(box_imgs) == 1 and base64.b64decode(box_imgs[0]) == clean and f"Logo del cliente SHA-256: <code>{hashlib.sha256(stored).hexdigest()}</code>" in after[2],
        "uploading a PNG with a tEXt canary stores only its clean copy (0600 in a 0700 folder) under that workspace; the preview cover shows one fixed <img class=dcliente> with the clean bytes, Procedencia gives its sha256")
     one_logo = re.search(r'id="identidad-p"( open)?><summary>.*?<span class="chip">([^<]+)</span>', after[2])
-    ok("REQ-RPT-021", one_logo and one_logo.groups() == (None, "Gekko + cliente"),
-       f"with the client's logo stored the Identidad chip says «Gekko + cliente» (spec 029 D9: fixed words) and the panel stays closed: {one_logo and one_logo.groups()}")
+    ok("REQ-RPT-021", one_logo and one_logo.groups() == (None, "Logo por defecto + cliente"),
+       f"with the client's logo stored the Identidad chip says «Logo por defecto + cliente» (spec 029 D9: fixed words) and the panel stays closed: {one_logo and one_logo.groups()}")
     other = page("ws2")
     after_downloads = downloads()
     sha_logo = hashlib.sha256(stored).hexdigest()
@@ -8850,8 +8850,8 @@ def selftest_brand_choice_web(ok, tmp: Path) -> None:
     ws_logos = make_workspace(root, "ws-logos", [row])
     save_brand_choice(ws_logos, id_a, "ninguno")
     save_client_logo(ws_logos, selftest_png(40, 20), "ninguno")
-    ok("REQ-RPT-021", id_chip(clicked[2]) == (" open", "Marca propia") and id_chip(first_raw[2]) == (None, "Gekko") and id_chip(page("ws-logos", raw=True)[2]) == (None, "Marca propia + cliente"),
-       "the Identidad chip names what is shown in fixed words (spec 029 D9: «Gekko», «Marca propia», «Marca propia + cliente»); «Marca sin guardar» opens the panel, a plain GET leaves it closed")
+    ok("REQ-RPT-021", id_chip(clicked[2]) == (" open", "Marca propia") and id_chip(first_raw[2]) == (None, "Logo por defecto") and id_chip(page("ws-logos", raw=True)[2]) == (None, "Marca propia + cliente"),
+       "the Identidad chip names what is shown in fixed words (spec 029 D9: «Logo por defecto», «Marca propia», «Marca propia + cliente»); «Marca sin guardar» opens the panel, a plain GET leaves it closed")
     both = request("/w/ws-a/reporte/borrador", method="POST", body=urlencode({**form_with(page("ws-a")[2], "/reporte/borrador")["fields"], "elegir": id_a, "accion": "guardar"}).encode())
     saved = save("ws-a", marca=id_a)
     ok("REQ-RPT-048", both[0] == 400 and saved[0] == 303 and saved_choice("ws-a") == id_a and (wss["ws-a"] / "findings.jsonl").read_bytes() == ledger_bytes["ws-a"]
@@ -8877,7 +8877,7 @@ def selftest_brand_choice_web(ok, tmp: Path) -> None:
     plain_expected = report_html([row], "es", "tecnico", None, "ws-c", load_templates()[0])
     ok("REQ-RPT-052", plain_html[0] == 200 and plain_html[2] == plain_expected and GEKKO_LOGO_URL in plain_html[2] and b64(id_a) not in plain_html[2]
        and "Marca del emisor" not in plain_html[2],
-       "with no election the .html is the bytes of the renderer without a brand (Gekko's logo)")
+       "with no election the .html is the bytes of the renderer without a brand (the default logo)")
     # AC7: what leaves for the client has no controls, and a brand that changes between showing and downloading is a 409
     leaving = [outputs[("ws-a", "tecnico")][ext][2] for ext in ("html", "imprimir")]
     shown_pin = brand(id_a).sha256
@@ -8886,7 +8886,7 @@ def selftest_brand_choice_web(ok, tmp: Path) -> None:
     stale_pin = request("/w/ws-a/reporte.html", urlencode({"tipo": "tecnico", "idioma": "es", "ledger": read_ledger(root, "ws-a").digest,
                                                           "borrador": read_draft(wss["ws-a"], "tecnico")[1], "logo": shown_pin}))
     new_pin = download("ws-a", "html")
-    ok("REQ-RPT-057", all(not any(t in text for t in ("<input", "<form", "<label", "Marca del emisor", "Gekko (por defecto)")) for text in leaving)
+    ok("REQ-RPT-057", all(not any(t in text for t in ("<input", "<form", "<label", "Marca del emisor", "Logo por defecto")) for text in leaving)
        and edited_id == id_a and brand(id_a).sha256 != shown_pin and stale_pin[0] == 409 and "content-disposition" not in stale_pin[1]
        and new_pin[0] == 200 and "content-disposition" in new_pin[1] and brand(id_a).sha256 in page("ws-a")[2],
        "the .html/.imprimir carry no control of the brand; the brand edited after the page was shown makes the pinned download a 409 without a file, and the new pin works")
@@ -8912,7 +8912,7 @@ def selftest_brand_choice_web(ok, tmp: Path) -> None:
     back_to_gekko = save("ws-a", marca="")
     ok("REQ-RPT-058", back_to_gekko[0] == 303 and saved_choice("ws-a") == "" and download("ws-a", "html")[0] == 200
        and GEKKO_LOGO_URL in download("ws-a", "html")[2],
-       "«Quitar» then Guardar writes an empty choice (Gekko) and the downloads work again with Gekko's logo")
+       "«Quitar» then Guardar writes an empty choice (default) and the downloads work again with the default logo")
     # AC10: author by default, the CLI renders the same Markdown from the same library, Gekko does not sign
     save("ws-b", marca=id_b)
     preview_b = page("ws-b")

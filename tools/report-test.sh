@@ -522,7 +522,7 @@ TECH_TEMPLATE="$(template_field "$W/marca-tecnico-page.html" 'Plantilla SHA-256'
 TECH_QUERY="tipo=tecnico&idioma=es&ledger=$TECH_LEDGER&borrador=$TECH_DRAFT&plantilla=$TECH_TEMPLATE"
 TECH_HTML_CODE="$(curl -s -o "$W/marca-tecnico.html" -D "$W/marca-tecnico.html.headers" -w '%{http_code}' "${TEMPLATE_URL}w/demo-ws/reporte.html?$TECH_QUERY")"
 BRAND_TYPE_CODE="$(curl -s -o "$W/marca-prueba-page.html" -w '%{http_code}' "${TEMPLATE_URL}w/demo-ws/reporte?tipo=marca-prueba&idioma=es")"
-check "T12h AC11: marca en la plantilla = clave desconocida que nombra archivo y raíz.marca; Técnico sigue con su marca de Gekko" "[ '$TECH_PAGE_CODE' = 200 ] && [ '$TECH_HTML_CODE' = 200 ] && grep -q 'marca-prueba.json' '$W/marca-tecnico-page.html' && grep -q 'marca-rota.json' '$W/marca-tecnico-page.html' && grep -q 'raíz.marca' '$W/marca-tecnico-page.html' && grep -q 'clave desconocida' '$W/marca-tecnico-page.html' && ! grep -q 'class=\"dmarca\"' '$W/marca-tecnico-page.html' && ! grep -aq 'Empresa Ficticia' '$W/marca-tecnico.html'"
+check "T12h AC11: marca en la plantilla = clave desconocida que nombra archivo y raíz.marca; Técnico sigue con su logo por defecto" "[ '$TECH_PAGE_CODE' = 200 ] && [ '$TECH_HTML_CODE' = 200 ] && grep -q 'marca-prueba.json' '$W/marca-tecnico-page.html' && grep -q 'marca-rota.json' '$W/marca-tecnico-page.html' && grep -q 'raíz.marca' '$W/marca-tecnico-page.html' && grep -q 'clave desconocida' '$W/marca-tecnico-page.html' && ! grep -q 'class=\"dmarca\"' '$W/marca-tecnico-page.html' && ! grep -aq 'Empresa Ficticia' '$W/marca-tecnico.html'"
 cat > "$W/verify-brand.py" <<'PY_VERIFY_BRAND'
 import base64,re,sys
 from pathlib import Path
@@ -532,13 +532,13 @@ _,code,tech_html,planted_png=sys.argv
 tech=Path(tech_html).read_text(encoding="utf-8")
 found=re.findall(r"<style>(.*?)</style>",tech,re.S)
 if len(found)!=1: raise SystemExit("tecnico HTML style count")
-if "url(data:image/png;base64,"+BRAND_PNG["horizontal-claro"]+")" not in found[0]: raise SystemExit("tecnico HTML missing Gekko logo")
+if "url(data:image/png;base64,"+BRAND_PNG["horizontal-claro"]+")" not in found[0]: raise SystemExit("tecnico HTML missing default logo")
 if base64.b64encode(Path(planted_png).read_bytes()).decode() in tech or b"T12H-PNG-CANARY" in tech.encode(): raise SystemExit("tecnico HTML leaked the planted marcas/ logo")
 print("planted marcas/ and marca-in-template change no output OK")
 PY_VERIFY_BRAND
 python3 -I "$W/verify-brand.py" "$TEMPLATE_CODE" "$W/marca-tecnico.html" "$TEMPLATE_CODE/report-templates/marcas/marca-prueba.png"
 BRAND_VERIFY_CODE=$?
-check "T12h AC11: un marcas/ plantado no cambia ninguna salida de Técnico (logo de Gekko, sin el plantado ni su canario)" "[ '$BRAND_VERIFY_CODE' = 0 ]"
+check "T12h AC11: un marcas/ plantado no cambia ninguna salida de Técnico (logo por defecto, sin el plantado ni su canario)" "[ '$BRAND_VERIFY_CODE' = 0 ]"
 check "T12h AC11: la plantilla con marca no se ofrece como tipo (sin su marca ni su canario en la página)" "! grep -aq 'T12H-PNG-CANARY' '$W/marca-prueba-page.html' && ! grep -aq 'class=\"dmarca\"' '$W/marca-prueba-page.html'"
 # Spec 027 T6, reescrito por D10 en T12 (AC1, AC3, AC4, AC7, AC9, AC10, AC17): la biblioteca por HTTP real. Subir dos marcas por POST /w/<ws>/reporte/marca (PNG y JPEG con canarios),
 # elegirlas por borrador, verificar las tres salidas, pin viejo = cambiar el archivo de marca en disco, borrar, /marcas = 404, y el logo del cliente subido y quitado.
@@ -571,13 +571,13 @@ if page!=printed: fail(".html and .imprimir differ")
 styles=re.findall(r"<style>(.*?)</style>",page,re.S)
 if len(styles)!=1: fail("style count")
 if "url(data:"+mime+";base64,"+brand["logo"]+")" not in styles[0]: fail("clean logo not in the signed CSS")
-if BRAND_PNG["horizontal-claro"] in page: fail("Gekko logo still in the page")
+if BRAND_PNG["horizontal-claro"] in page: fail("default logo still in the page")
 if "acento-marca" in page or "--al:#7a3e9d" in page or "--al:#2b5d8c" in page: fail("brand colour or accent reached the output (spec 027 D7)")
 foot=re.search(r'<tfoot class="print-foot"><tr><td>(.*?)</td></tr></tfoot>',page,re.S)
 if not foot or pie in page or color in page or brand["nombre"].replace("&","&amp;") in foot[1]: fail("footer is the classification only (spec 027 D7)")
 digest=base64.b64encode(hashlib.sha256(styles[0].encode()).digest()).decode()
 if "sha256-"+digest not in page.replace("&#x27;",""): fail("CSP style hash")
-for control in ("<input","<form","<label","Marca del emisor","Dato del cliente","Gekko (por defecto)"):
+for control in ("<input","<form","<label","Marca del emisor","Dato del cliente","Logo por defecto"):
     if control in page: fail("control in the deliverable: "+control)
 if base64.b64encode(Path(planted).read_bytes()).decode() in page or b"T12H-PNG-CANARY" in page.encode(): fail("planted marcas/ logo leaked")
 if "gekko" in md.casefold() or "gekko" in re.sub(r"data:image/[a-z]+;base64,[A-Za-z0-9+/=]+","",page).casefold(): fail("«gekko» in an output")
@@ -667,7 +667,7 @@ check "T6 AC8: borrar sin la casilla da 422 (dentro del bloque del emisor) y con
 BACK_CODE="$(choose_brand "" brand-page-gone.html)"
 curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/brand-page-back.html"
 BACK_DL="$(fetch_dl brand-back html brand-page-back.html)"
-check "T6 AC8: volver a «Gekko (por defecto)» deja la elección del workspace vacía y la descarga vuelve a 200" "[ '$BACK_CODE' = 303 ] && [ -f '$DEMO_WS/.gekko-web/marca-elegida' ] && [ ! -s '$DEMO_WS/.gekko-web/marca-elegida' ] && [ '$BACK_DL' = 200 ]"
+check "T6 AC8: volver a «Logo por defecto» deja la elección del workspace vacía y la descarga vuelve a 200" "[ '$BACK_CODE' = 303 ] && [ -f '$DEMO_WS/.gekko-web/marca-elegida' ] && [ ! -s '$DEMO_WS/.gekko-web/marca-elegida' ] && [ '$BACK_DL' = 200 ]"
 # AC9: el logo del cliente, subido y quitado
 curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/client-page-0.html"
 CLIENT_HTML_BEFORE="$W/client-before.html"

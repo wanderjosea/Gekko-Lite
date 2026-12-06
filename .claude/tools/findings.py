@@ -1592,7 +1592,7 @@ _SEV = {"es": {"critical": "Crítica", "high": "Alta", "medium": "Media", "low":
 DOC = {
     "es": {"eyebrow": {"tecnico": "Informe técnico", "ejecutivo": "Informe ejecutivo"},
            "subtitle": {"tecnico": "Informe técnico de pentesting", "ejecutivo": "Informe ejecutivo de pentesting"},
-           "title": "Evaluación de seguridad", "client": "Cliente no definido", "author": "GEKKO Offensive Security",
+           "title": "Evaluación de seguridad", "client": "Cliente no definido", "author": "Equipo de seguridad",
            "period": "Pendiente de definir", "version": "0.1 · Borrador", "class": "CONFIDENCIAL · BORRADOR",
            "for": "Preparado para", "by": "Preparado por", "period_l": "Período de evaluación", "version_l": "Versión",
            "summary": "Resumen ejecutivo",
@@ -1602,7 +1602,7 @@ DOC = {
                                          "needs_validation": "Por validar", "refuted": "Refutado", "remediated": "Remediado"}},
     "en": {"eyebrow": {"tecnico": "Technical report", "ejecutivo": "Executive report"},
            "subtitle": {"tecnico": "Technical penetration testing report", "ejecutivo": "Executive penetration testing report"},
-           "title": "Security assessment", "client": "Client not defined", "author": "GEKKO Offensive Security",
+           "title": "Security assessment", "client": "Client not defined", "author": "Security team",
            "period": "To be defined", "version": "0.1 · Draft", "class": "CONFIDENTIAL · DRAFT",
            "for": "Prepared for", "by": "Prepared by", "period_l": "Assessment period", "version_l": "Version",
            "summary": "Executive summary",
@@ -2739,8 +2739,8 @@ def cmd_selftest(_a) -> None:
                    for name in BUILTIN for lang in ("es", "en")),
            "a planted marcas/ folder and marca-prueba.json change no template and no rendered output")
     ok("REQ-RPT-055", {name: hashlib.sha256((TEMPLATES_DIR / f"{name}.json").read_bytes()).hexdigest() for name in BUILTIN} == {
-        "tecnico": "7ae627abbc15e8c2f75ad08b53e67490d7617a24c0c034583df14cca53c0e766",
-        "ejecutivo": "28a32b6bd51219f673498f3439e258c707176ff3b08055bef75bcca6663a12b6"},
+        "tecnico": "ab40c66d5a007be04dd5f4a9e6765d37e74a19a0b50c33caabdca25087ab25d8",
+        "ejecutivo": "565a93b26cdd9b99aeb66d19209359237cbd102c065c703d33c7573030737758"},
        "tecnico.json and ejecutivo.json keep their pinned sha256 (no marca data to migrate)")
 
     # A hand-built Marca on a template still reaches the renderers and leaves the Markdown unchanged.
@@ -3573,7 +3573,7 @@ def cmd_selftest(_a) -> None:
     technical = render_report(typed, "en", "tecnico", validate_draft("tecnico", draft_bytes), "ws-x")
     ok("REQ-LED-002", technical.splitlines()[:8] == ["`CONFIDENTIAL · DRAFT`", "", "`TECHNICAL REPORT / ws-x`", "", "# `Informe X`", "",
                                                    "Technical penetration testing report", ""]
-       and "- **Prepared for:** `acme-codename`" in technical and "- **Prepared by:** `GEKKO Offensive Security`" in technical
+       and "- **Prepared for:** `acme-codename`" in technical and "- **Prepared by:** `Security team`" in technical
        and "- **Assessment period:** `To be defined`" in technical and "- **Version:** `0.1 · Draft`" in technical
        and "Document subject to review" not in technical and "> " not in technical.split("## 01")[0],
        "Technical cover: classification, eyebrow, title, subtitle, 2x2 data with defaults and no review notice")
