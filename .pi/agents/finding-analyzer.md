@@ -27,11 +27,14 @@ context; only the distilled findings go back to the main session.
    `.claude/tools/findings.py add --ledger <path> --title "..." --severity <sev>
    --target <host> --command "<the command that produced it>" --status hypothesis`.
    Point `--artifact` at the evidence file (path relative to the workspace) and pass `--quote` with the exact excerpt of it that proves the claim (needed later to confirm); never inline secrets.
+   `--command` is the literal, reproducible command — the full `curl`/HTTP request (method, URL, relevant headers and body, secrets as `$VAR` placeholders) or the exact script invocation — never a summary ("POST /api/auth with the creds of F-0020" is not a command). Every custom script you used is saved under the workspace's `scripts/` and named in `--command` by that path (`python3 scripts/115_confirm_cred.py --url "$URL"`), and `--artifact` holds the full raw request AND response (headers and body), not an excerpt.
    Add the narrative when the evidence supports it: `--summary` (what is wrong, one or
    two sentences), `--impact`, `--remediation`. Leave `--cvss-vector` (CVSS:3.1 base; the score is computed from it, and a band that differs from `--severity` needs `--cvss-justification`), `--cwe` and `--cve` empty
    unless you can justify them from the evidence (a CVE you actually matched, the CWE
    that names this bug class) — never guess: an invented score reads as fact in the
    report.
+   When a finding was only possible because of an earlier one (the foothold behind a privesc, the leaked credential behind a lateral move), pass `--derived-from <id>` with that finding's id; leave it out otherwise — never guess a chain.
+   Pass `--technique <name>` with the `kb/techniques/` entry (file name without `.md`) that names how this finding was found or exploited — the entry you cite as `kb_match` — only when one fits; never invent a name.
 
 ## Output contract — structured JSON
 

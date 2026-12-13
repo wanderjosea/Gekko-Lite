@@ -137,6 +137,9 @@ you the next step is often not the one you expect.
 - A tool's verdict ("vulnerable", "200 OK") is a **claim** by the target/scanner —
   a single result is a lead; require independent corroboration before calling a
   finding confirmed. Separate what you KNOW / INFER / GUESS.
+- Recording a finding: `--command` is the literal, reproducible command — the full `curl`/HTTP request (method, URL, relevant headers and body, secrets as `$VAR` placeholders) or the exact script invocation — never a summary ("POST /api/auth with the creds of F-0020" is not a command). Every custom script you used is saved under the workspace's `scripts/` and named in `--command` by that path (`python3 scripts/115_confirm_cred.py --url "$URL"`), and `--artifact` holds the full raw request AND response (headers and body), not an excerpt.
+- When a finding was only possible because of an earlier one (the foothold behind a privesc, the leaked credential behind a lateral move), pass `--derived-from <id>` with that finding's id; leave it out otherwise — never guess a chain.
+- Pass `--technique <name>` with the `kb/techniques/` entry (file name without `.md`) that names how this finding was found or exploited — the entry you cite as `kb_match` — only when one fits; never invent a name.
 
 ## Scope & rules of engagement (hard limits — override everything)
 - Act **only** against the explicitly authorized target for THIS engagement. Do

@@ -53,7 +53,8 @@ need:    <if inconclusive: the one check that would settle it>
 ```
 The main session flips the ledger from your verdict — an `inconclusive` verdict
 leaves the finding as `triaged` (do not `set` it, it needs more work):
-`.claude/tools/findings.py set --ledger <path> --id <id> --status confirmed|refuted`.
+`.claude/tools/findings.py set --ledger <path> --id <id> --status confirmed|refuted`
+(`refuted` needs `--refutation "<what was tested and what came out>"`: the ledger refuses the flip without it; put your `basis`/`break` there).
 Valid status flow: `hypothesis` → `triaged` (after 7Q gate) → `confirmed` | `refuted`. After a fix, a `confirmed` finding goes to `remediated` (`findings.py set --status remediated --retest "<what was re-tested and the result>"`; only from `confirmed`, the note is mandatory); a failed re-test sends it back to `confirmed`.
 
 ## Constraints

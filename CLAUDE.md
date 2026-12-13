@@ -87,15 +87,19 @@ foreground (`run_in_background: false`; the parent waits, one shared GPU).
 - Flow: `finding-analyzer`/`exploit-developer` `add` a **hypothesis** →
   `finding-verifier` tries to refute it → main session `set`s the status to
   `confirmed`/`refuted` → `report-writer` `render`s only the confirmed (plus, apart,
-  the `remediated`: after the fix, `set --status remediated --retest "…"`, only from `confirmed`).
+  the `remediated`: after the fix, `set --status remediated --retest "…"`, only from `confirmed`;
+  `refuted` needs `--refutation "…"`, what was tested and what came out).
 - Nothing enters a deliverable as `confirmed` on a single signal — corroboration
   is the bar (`.claude/rules/style.md`), and `confirmed` also needs a `--quote` found
   verbatim in the `--artifact` file (workspace-relative; REQ-LED-012). `--artifact` holds a **path**, never a
   secret; `--command`/`--output` must use placeholders/env vars and redacted
-  excerpts — the ledger is an evidence index, not a secret store. It lives under
+  excerpts — the ledger is an evidence index, not a secret store. `--command` is the literal
+  reproducible command (full HTTP request or exact script invocation, never a summary); a custom
+  script lives under the workspace's `scripts/` and is named by that path; the `--artifact` file
+  holds the full raw request and response. It lives under
   `engagements/` → gitignored, never published.
 - Optional narrative/classification fields (`--summary --impact --remediation --cvss
-  --cwe --cve`, format-validated; `--cvss-vector` computes `cvss`, `--cvss-justification` — never guess a CVSS/CWE/CVE). `add` only mints hypotheses.
+  --cwe --cve`, format-validated; `--cvss-vector` computes `cvss`, `--cvss-justification` — never guess a CVSS/CWE/CVE). `add` only mints hypotheses. Two more optional fields: `--derived-from <id>` (the id of the finding this one derives from; must exist once in the same ledger, no cycles) and `--technique <name>` (a `kb/techniques/` entry name, format-checked only).
 - **Report module** (`.claude/tools/findings_web.py`, spec 012): web view of every
   workspace's ledger (it can change a finding's status, spec 016; it asks the Provider about a finding and applies summary/impact/remediation only on click, spec 018) at `http://127.0.0.1:4355/` (loopback, same-user only). `tools/pi-hitl.sh`
   starts or attaches to it; `docs/pi-hitl.md` §4c.

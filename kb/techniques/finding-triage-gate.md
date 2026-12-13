@@ -87,7 +87,8 @@ python3 .claude/tools/findings.py set --ledger ENG/findings.jsonl --id F-0001 --
 # Después de verificación por finding-verifier
 python3 .claude/tools/findings.py set --ledger ENG/findings.jsonl --id F-0001 --status confirmed
 # o
-python3 .claude/tools/findings.py set --ledger ENG/findings.jsonl --id F-0001 --status refuted
+python3 .claude/tools/findings.py set --ledger ENG/findings.jsonl --id F-0001 --status refuted \
+  --refutation "<qué se probó y qué salió>"   # obligatoria: sin ella el ledger rechaza el cambio
 ```
 
 ## Referencias

@@ -133,13 +133,16 @@ One append-only `findings.jsonl` per engagement is the auditable spine. Flow:
 `finding-analyzer`/`exploit-developer` `add` a **hypothesis** →
 `finding-verifier` tries to refute it → main session `set`s status to
 `confirmed`/`refuted` → `report-writer` `render`s only confirmed findings (plus, apart,
-`remediated` ones: after the fix, `set --status remediated --retest "…"`, only from `confirmed`).
+`remediated` ones: after the fix, `set --status remediated --retest "…"`, only from `confirmed`;
+`refuted` needs `--refutation "…"`, what was tested and what came out).
 Nothing ships as `confirmed` on a single signal — corroboration is the bar, and
 `confirmed` also needs a `--quote` found verbatim in the `--artifact` file (workspace-relative; REQ-LED-012).
 `--artifact` holds a **path**, never a secret; `--command`/`--output` use
-placeholders/env vars and redacted excerpts. Optional fields: `--summary --impact
+placeholders/env vars and redacted excerpts. `--command` is the literal reproducible command (full HTTP
+request or exact script invocation, never a summary); a custom script lives under the workspace's
+`scripts/` and is named by that path; the `--artifact` file holds the full raw request and response. Optional fields: `--summary --impact
 --remediation --cvss --cwe --cve` (format-validated; `--cvss-vector` computes `cvss`, `--cvss-justification` — never guess a CVSS/CWE/CVE);
-`add` only mints hypotheses. **Report module** (`.claude/tools/findings_web.py`,
+`add` only mints hypotheses. Two more optional fields: `--derived-from <id>` (the id of the finding this one derives from; must exist once in the same ledger, no cycles) and `--technique <name>` (a `kb/techniques/` entry name, format-checked only). **Report module** (`.claude/tools/findings_web.py`,
 spec 012): web view of every workspace's ledger at `http://127.0.0.1:4355/`
 (loopback, same-user only; it can change a finding's status, spec 016, and ask the Provider about a finding and apply summary/impact/remediation on click, spec 018); `tools/pi-hitl.sh` starts or attaches to it (`docs/pi-hitl.md` §4c).
 

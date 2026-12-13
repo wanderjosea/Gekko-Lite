@@ -23,6 +23,7 @@ correctness (that's the finding-verifier's job).
      hypotheses (active/confirmed/discarded), vectors pending/tried.
    - **Run log** (if available): the raw sequence of commands and outputs.
    - **Findings ledger** (if available): what was found and its status.
+     A finding's optional `technique` field is the `kb/techniques/` entry it was found with: count it as attempted on that finding's target.
    - **Recon map** (if the recon-mapper produced one): the structured surface.
 2. Build the coverage matrix: for each (service × credential × technique),
    determine if it was tested, skipped, or blocked.
