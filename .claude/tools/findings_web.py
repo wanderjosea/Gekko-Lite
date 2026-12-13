@@ -2896,7 +2896,7 @@ EVIDENCE_PAGE_MAX = 2**20  # D5: per page
 # with D1 (c) the two caps of the page can never be reached (5 x 64 KiB): an invariant, not a branch (plan 042 §3.4)
 assert EVIDENCE_INLINE_MAX <= EVIDENCE_FILE_MAX and EVIDENCE_FILES_MAX * EVIDENCE_INLINE_MAX <= EVIDENCE_PAGE_MAX
 EVIDENCE_SNIFF = 8192
-EVIDENCE_TOOLBOX_OWNER = 0  # REQ-RPT-088: the rootful toolbox writes as root; accepted only by these two reads
+EVIDENCE_TOOLBOX_OWNER = 0  # REQ-RPT-088: the rootful toolbox writes as root; accepted by these two reads (and, in findings.py, by the confirm check, spec 045)
 EVIDENCE_VIEW = re.compile(r"/w/([^/]+)/f/([1-9][0-9]{0,9})/evidencia/([0-4])")
 EVIDENCE_NOTICE = "Contenido escrito por el modelo o traído del objetivo: no confiable. Se muestra, no se ejecuta."
 EVIDENCE_UNREADABLE = "no se pudo abrir dentro del workspace"
@@ -14466,7 +14466,7 @@ def selftest_evidence_files(ok, tmp: Path) -> None:
         except (Refusal, OSError):
             return False
 
-    for path in (rws / "scripts", rws / "scripts" / "sub", rws / "scripts" / "sub" / "root.py", rws / "evidence" / "root.txt"):
+    for path in (rws / "scripts", rws / "scripts" / "sub", rws / "scripts" / "sub" / "root.py", rws / "evidence", rws / "evidence" / "root.txt"):
         mark(path, 0)
     mark(rws / "evidence" / "ajeno.txt", 4242)
     os.fstat = fake_fstat
@@ -14485,23 +14485,38 @@ def selftest_evidence_files(ok, tmp: Path) -> None:
                 refused.append(flag)
         ok("REQ-RPT-088", len(refused) == 5 and not (rws / "evidence" / "nuevo.txt").exists(),
            "read_owner with O_WRONLY, O_RDWR, O_CREAT, O_APPEND or O_TRUNC is a ValueError before anything is opened or made")
-        if os.geteuid() != 0:
-            row = finding({"command": "c", "artifact": "evidence/root.txt", "quote": "uid=0(root)"}, corroboration="second signal")
-            put(rws, [row])
-            before = (rws / "findings.jsonl").read_bytes()
-            try:
-                set_row(rws / "findings.jsonl", "F-1", status="confirmed")
-                kind = "confirmed"
-            except Refusal as error:
-                kind = error.kind
-            ok("REQ-RPT-088", kind == "artifact_unreadable" and (rws / "findings.jsonl").read_bytes() == before,
-               "confirming with a uid-0 artifact (set_row, as the CLI does) is still artifact_unreadable and the ledger is unchanged")
-            seen = fingerprint(row)
-            body = urlencode({"estado": "confirmed", "corroboracion": "second signal", "bloqueo": "", "refutacion": "", "visto": seen,
-                              "ficha": state_ticket(ctx, "R", 1, seen)}).encode()
-            status = respond("POST", "/w/R/f/1/estado", "", same, ctx, body)[0]
-            ok("REQ-RPT-088", status == 422 and (rws / "findings.jsonl").read_bytes() == before,
-               "the status form confirming with the same uid-0 artifact is 422 and writes nothing")
+        if os.geteuid() != 0:  # spec 045: confirming is the third reader that accepts uid 0; any other foreign owner is still refused
+            ledger_file = rws / "findings.jsonl"
+            root_sha = hashlib.sha256((rws / "evidence" / "root.txt").read_bytes()).hexdigest()
+            saved_row = lambda: json.loads(ledger_file.read_text().splitlines()[0])
+
+            def confirm(artifact: str, quote: str, form: bool) -> tuple[object, bool]:
+                """(set_row's answer or the form's status, whether the ledger is byte for byte the same)."""
+                row = finding({"command": "c", "artifact": artifact, "quote": quote}, corroboration="second signal")
+                put(rws, [row])
+                before, seen = ledger_file.read_bytes(), fingerprint(row)
+                if form:
+                    body = urlencode({"estado": "confirmed", "corroboracion": "second signal", "bloqueo": "", "refutacion": "", "visto": seen,
+                                      "ficha": state_ticket(ctx, "R", 1, seen)}).encode()
+                    answer = respond("POST", "/w/R/f/1/estado", "", same, ctx, body)[0]
+                else:
+                    try:
+                        set_row(ledger_file, "F-1", status="confirmed")
+                        answer = "confirmed"
+                    except Refusal as error:
+                        answer = error.kind
+                return answer, ledger_file.read_bytes() == before
+
+            answer, _ = confirm("evidence/root.txt", "uid=0(root)", form=False)
+            ok("REQ-RPT-088", answer == "confirmed" and saved_row()["status"] == "confirmed" and saved_row()["evidence"]["artifact_sha256"] == root_sha,
+               "confirming with a uid-0 artifact in a uid-0 folder (set_row, as the CLI does) confirms and records the sha256 of the bytes read")
+            answer, _ = confirm("evidence/root.txt", "uid=0(root)", form=True)
+            ok("REQ-RPT-088", answer == 303 and saved_row()["status"] == "confirmed" and saved_row()["evidence"]["artifact_sha256"] == root_sha
+               and "coincide con el confirmado" in get("/w/R/f/1")[2],
+               "the status form confirms with the same uid-0 artifact (303) and the finding page says its sha256 matches the confirmed one")
+            answers = [confirm("evidence/ajeno.txt", "CANARIO-AJENO-042", form=False), confirm("evidence/ajeno.txt", "CANARIO-AJENO-042", form=True)]
+            ok("REQ-RPT-088", answers == [("artifact_unreadable", True), (422, True)],
+               f"an artifact of another uid (4242) is still artifact_unreadable for set_row and 422 for the status form, and the ledger is unchanged ({answers})")
     finally:
         os.fstat = real_fstat
 
@@ -14759,10 +14774,13 @@ def selftest_evidence_files(ok, tmp: Path) -> None:
     ok("REQ-RPT-087", not re.search(r"read_evidence|evidence_files|EVIDENCE_VIEW", source("chat_context", "report_html", "report_route", "report_page")
                                      + inspect.getsource(ledger_module.render_md) + inspect.getsource(ledger_module.render_report) + inspect.getsource(ledger_module.report_model)),
        "the chat, the report page, the downloads and render_* never name the evidence reader")
-    ok("REQ-RPT-088", "read_owner=" not in "".join(inspect.getsource(f) for f in (ledger_module.set_row, ledger_module._quote_confirm_check, ledger_module.set_evidence))
+    count = lambda thing: inspect.getsource(thing).count("read_owner=")
+    ok("REQ-RPT-088", count(ledger_module.set_row) == 0 and count(ledger_module.set_evidence) == 0
+       and inspect.getsource(ledger_module._quote_confirm_check).count("os.O_RDONLY, read_owner=0)") == 1 == count(ledger_module._quote_confirm_check)
+       and count(ledger_module) == 1
        and inspect.getsource(read_evidence).count("read_owner=EVIDENCE_TOOLBOX_OWNER") == 2
        and inspect.getsource(sys.modules[__name__]).replace(inspect.getsource(read_evidence), "").replace(inspect.getsource(selftest_evidence_files), "").count("read_owner=") == 0,
-       "read_owner is passed only by read_evidence; set_row, the confirm check and set_evidence never pass it")
+       "read_owner is passed, read-only, by two readers: read_evidence (twice) and the confirm check; set_row and set_evidence never pass it")
 
     # ---- T1/T12 (AC9, D6): reading the evidence does not move atime (O_NOATIME on a file of the process)
     (ws / "evidence" / "a.txt").write_text("contenido normal\n")

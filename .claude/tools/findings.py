@@ -59,6 +59,10 @@ class Refusal(SystemExit):
         super().__init__(message)
 
 
+class OwnerRefusal(Refusal):
+    """web_open's refusal of an owner. Same kind as a link or a FIFO (`not_regular`); the class lets the confirm check name the cause."""
+
+
 def fingerprint(row: dict) -> str:
     encoded = json.dumps(row, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -465,7 +469,9 @@ def _quote_confirm_check(ledger: Path, fid: str, r: dict) -> None:
     """REQ-LED-012: `confirmed` also needs a quote of the row's artifact — evidence.quote must appear verbatim
     (runs of ASCII whitespace collapsed to one space) inside evidence.artifact, read inside the workspace
     (the ledger's folder) without following a link. The sha256 of the artifact that was checked is recorded.
-    `remediated` does not re-check: the quote was verified when the row became `confirmed`."""
+    `remediated` does not re-check: the quote was verified when the row became `confirmed`.
+    Spec 045: the artifact and its folders may also belong to uid 0 (the rootful toolbox writes as root; REQ-RPT-088),
+    and artifact_unreadable names its cause in fixed words, never with a byte of the file or web_open's own message."""
     evidence = r.get("evidence")
     evidence = evidence if isinstance(evidence, dict) else {}
     quote = evidence.get("quote")
@@ -482,15 +488,22 @@ def _quote_confirm_check(ledger: Path, fid: str, r: dict) -> None:
                                             f"readable path inside the workspace (blank, absolute, with a `..` part or a NUL)")
     refuse_control_artifact(ledger, artifact)
     try:
-        fd = web_open(ledger.parent, parts, os.O_RDONLY)
+        fd = web_open(ledger.parent, parts, os.O_RDONLY, read_owner=0)
         try:
             is_control_file = _control_identity(os.fstat(fd)) in _control_files(ledger)
             data = _read_all(fd, LEDGER_MAX_BYTES)
         finally:
             os.close(fd)
     except (Refusal, OSError) as error:
-        raise Refusal("artifact_unreadable", f"refusing to confirm {fid}: evidence.artifact {artifact!r} cannot be "
-                                            f"read inside the workspace (missing, not a regular file, or too large)") from error
+        cause = ("does not exist inside the workspace" if isinstance(error, FileNotFoundError)
+                 else "(or a folder on its path) has an owner that is not accepted: only this user, the workspace's owner and root are"
+                 if isinstance(error, OwnerRefusal)
+                 else "cannot be read by this user: no read permission on it or on a folder of its path (give it read permission, "
+                      "e.g. chmod a+rX)" if isinstance(error, PermissionError)
+                 else f"is larger than {LEDGER_MAX_BYTES} bytes" if isinstance(error, Refusal) and error.kind == "too_large"
+                 else "is not a regular file, or is reached through a symbolic link" if isinstance(error, Refusal)
+                 else f"cannot be read inside the workspace ({errno.errorcode.get(error.errno, 'OSError')})")
+        raise Refusal("artifact_unreadable", f"refusing to confirm {fid}: evidence.artifact {artifact!r} {cause}") from error
     if is_control_file:
         raise Refusal("artifact_control", f"refusing to confirm {fid}: " + _control_message(artifact))
     def normalize(raw: bytes) -> bytes:
@@ -649,7 +662,7 @@ def _web_parent(workspace: Path, parts: tuple[str, ...], create: bool, read_owne
             if created:
                 _hand_over(dir_fd, info.st_uid, info.st_gid)
             elif not owner_ok(uid := os.fstat(dir_fd).st_uid, os.geteuid(), info.st_uid) and uid != read_owner:
-                raise Refusal("not_regular", f"{part} belongs to neither the effective user nor the workspace's owner")
+                raise OwnerRefusal("not_regular", f"{part} belongs to neither the effective user nor the workspace's owner")
         return dir_fd, info.st_uid, info.st_gid
     except BaseException:
         os.close(dir_fd)
@@ -664,7 +677,8 @@ def web_open(workspace: Path, parts: tuple[str, ...], flags: int, read_owner: in
     only a regular file (REQ-RPT-034). With O_DIRECTORY, open the directory itself. Missing directories are made 0700
     when `flags` has O_CREAT; the file is born 0600. What is created is the workspace owner's; what exists must be
     owned by the effective user or the workspace's owner. `read_owner` (spec 042, REQ-RPT-088): one more accepted owner
-    of each folder and of the file, only for a read; the report module's evidence views pass 0 (the rootful toolbox)."""
+    of each folder and of the file, only for a read; the report module's evidence views and the confirm check
+    (spec 045) pass 0 (the rootful toolbox)."""
     if read_owner is not None and flags & _WRITE_FLAGS:
         raise ValueError("read_owner is only for a read: no write, create, append or truncate flag")
     try:
@@ -685,7 +699,7 @@ def web_open(workspace: Path, parts: tuple[str, ...], flags: int, read_owner: in
                 if created:
                     _hand_over(fd, ws_uid, ws_gid)
                 elif not owner_ok(info.st_uid, os.geteuid(), ws_uid) and info.st_uid != read_owner:
-                    raise Refusal("not_regular", f"{workspace / Path(*parts)} belongs to neither the effective user nor the workspace's owner")
+                    raise OwnerRefusal("not_regular", f"{workspace / Path(*parts)} belongs to neither the effective user nor the workspace's owner")
             except BaseException:
                 os.close(fd)
                 if created:
@@ -4854,6 +4868,7 @@ def cmd_selftest(_a) -> None:
     selftest_report_captures(tmp)
     selftest_auditoria(tmp)
     selftest_derivacion_tecnica(tmp)
+    selftest_confirmar_root(tmp)
     print("selftest OK")
 
 
@@ -6151,6 +6166,126 @@ def selftest_derivacion_tecnica(tmp: Path) -> None:
                ((("add",), ("--title", "t", "--severity", "low", "--target", "lab")), (("set",), ("--id", "F-0001")))]
     ok("REQ-LED-015", all(r.returncode != 0 and "technique" in r.stderr for r in refused) and sha() == before,
        "CLI add and set refuse a malformed technique, naming it, and write nothing")
+
+
+def selftest_confirmar_root(tmp: Path) -> None:
+    """Spec 045: `confirmed` accepts an artifact, and its folders, of uid 0 (the rootful toolbox); every other check of
+    the artifact stands, and artifact_unreadable names its cause without a byte of the file (REQ-LED-012, REQ-LED-016).
+    Without root the gate cannot make a file of uid 0: os.fstat is wrapped to report chosen inodes as owned by 0 or 4242."""
+    def ok(req: str, cond: bool, desc: str) -> None:
+        if not cond:
+            raise AssertionError(desc)
+        print(f"ok {req} {desc}")
+
+    if os.geteuid() == 0:
+        print("skip REQ-LED-012 uid 0 cannot be told apart from the process when the selftest runs as root (NOT checked)")
+        return
+    canary = "CANARIO-045-CONTENIDO"
+    proof = f"uid=0(root) {canary}\n"
+    ws = tmp / "ws045"
+    (ws / "ev" / "carpeta").mkdir(parents=True)
+    (ws / "ajena").mkdir()
+    led = ws / "findings.jsonl"
+    outside = tmp / "fuera045.txt"
+    for path in (ws / "ev" / "root.txt", ws / "ev" / "ajeno.txt", ws / "ajena" / "root.txt", ws / "ev" / "cerrado.txt", outside):
+        path.write_text(proof)
+    (ws / "ev" / "grande.txt").write_text(proof + "x" * 8192)
+    for name in ("scope.txt", "exec", "AUTHORIZATION.md"):
+        (ws / name).write_text(proof)
+    os.chmod(ws / "ev" / "cerrado.txt", 0)  # the EACCES a 0600 file of root gives the operator
+    os.mkfifo(ws / "ev" / "fifo")
+    os.symlink("root.txt", ws / "ev" / "enlace.txt")
+    os.symlink("ev", ws / "enlazada")
+    os.symlink(outside, ws / "ev" / "sale.txt")
+    os.symlink(tmp / "no-existe-045", ws / "ev" / "roto.txt")
+
+    owners: dict[tuple[int, int], int] = {}
+    real_fstat = os.fstat
+
+    def fake_fstat(fd):
+        info = real_fstat(fd)
+        uid = owners.get((info.st_dev, info.st_ino))
+        return info if uid is None else os.stat_result((*info[:4], uid, *info[5:10]))
+
+    def mark(path: Path, uid: int) -> tuple[int, int]:
+        info = os.stat(path, follow_symlinks=False)
+        owners[(info.st_dev, info.st_ino)] = uid
+        return info.st_dev, info.st_ino
+
+    for path in (ws / "ev", ws / "ev" / "root.txt", ws / "ajena" / "root.txt", ws / "ev" / "cerrado.txt", ws / "ev" / "carpeta", ws / "ev" / "fifo",
+                 ws / "ev" / "grande.txt", outside, ws / "scope.txt", ws / "exec", ws / "AUTHORIZATION.md"):
+        mark(path, 0)
+    mark(ws / "ev" / "ajeno.txt", 4242)
+    mark(ws / "ajena", 4242)
+
+    def attempt(artifact: str, quote: str = "uid=0(root)") -> tuple[str | None, str, dict | None, bool]:
+        """(the refusal's kind or None when it confirmed, its message, the saved row, whether the ledger is byte for byte the same)."""
+        _save(led, [{"id": "F-0001", "title": "t", "severity": "high", "status": "hypothesis", "target": "lab", "corroboration": "second signal",
+                     "evidence": {"command": "c", "artifact": artifact, "quote": quote}, "repro": [], "kb": []}])
+        linked = None
+        if artifact.startswith("ev/duro"):  # a hard link of uid 0, made after the save (the ledger is replaced by rename)
+            os.link(ws / ("scope.txt" if "scope" in artifact else "findings.jsonl"), ws / artifact)
+            linked = mark(ws / artifact, 0)
+        before = led.read_bytes()
+        try:
+            _, saved = set_row(led, "F-0001", status="confirmed")
+            return None, "", saved, led.read_bytes() == before
+        except Refusal as error:
+            return error.kind, str(error), None, led.read_bytes() == before
+        finally:
+            if linked:
+                (ws / artifact).unlink()
+                if "scope" not in artifact:
+                    del owners[linked]  # the ledger's old inode number may come back as some other file
+
+    global LEDGER_MAX_BYTES
+    real_cap = LEDGER_MAX_BYTES
+    os.fstat = fake_fstat
+    try:
+        try:
+            os.close(web_open(ws, ("ev", "root.txt"), os.O_RDONLY))
+            plain_open = "opened"
+        except Refusal as error:
+            plain_open = error.kind
+        kind, _, saved, _ = attempt("ev/root.txt")
+        ok("REQ-LED-012", plain_open == "not_regular" and kind is None and saved["status"] == "confirmed" and saved["evidence"]["quote"] == "uid=0(root)"
+           and saved["evidence"]["artifact_sha256"] == hashlib.sha256(proof.encode()).hexdigest(),
+           "an artifact of uid 0 inside a folder of uid 0 (refused by a plain web_open) confirms, and its quote and the sha256 of the bytes read are saved")
+        for artifact, why in (("ev/ajeno.txt", "a file of uid 4242"), ("ajena/root.txt", "a file of uid 0 inside a folder of uid 4242")):
+            kind, _, _, unchanged = attempt(artifact)
+            ok("REQ-LED-012", kind == "artifact_unreadable" and unchanged, f"confirming with {why} is still artifact_unreadable and writes nothing")
+        for artifact, why in (("ev/enlace.txt", "a symlink to the uid-0 file"), ("enlazada/root.txt", "a uid-0 file through a linked folder"),
+                              ("ev/sale.txt", "a symlink to a uid-0 file outside the workspace"), ("ev/fifo", "a FIFO of uid 0"),
+                              ("ev/carpeta", "a folder of uid 0"), ("ev/../ev/root.txt", "a path with .."), ("../fuera045.txt", "a .. path out of the workspace"),
+                              (str(ws / "ev" / "root.txt"), "an absolute path to the uid-0 file")):
+            kind, _, _, unchanged = attempt(artifact)
+            ok("REQ-LED-012", kind == "artifact_unreadable" and unchanged, f"with uid 0 accepted, {why} is still artifact_unreadable and writes nothing")
+        kind, _, _, unchanged = attempt("ev/root.txt", quote="uid=1000(user)")
+        ok("REQ-LED-012", kind == "quote_not_found" and unchanged, "a quote the uid-0 artifact does not contain is still quote_not_found and writes nothing")
+        for artifact in ("scope.txt", "exec", "AUTHORIZATION.md", "findings.jsonl", "ev/duro-scope.txt", "ev/duro.jsonl"):
+            kind, _, _, unchanged = attempt(artifact)
+            ok("REQ-LED-016", kind == "artifact_control" and unchanged, f"the control file {artifact!r} of uid 0 as artifact is still artifact_control and writes nothing")
+
+        messages = {name: attempt(artifact) for name, artifact in (
+            ("missing", "ev/falta.txt"), ("missing folder", "nada/falta.txt"), ("owner", "ev/ajeno.txt"), ("folder owner", "ajena/root.txt"),
+            ("permission", "ev/cerrado.txt"), ("fifo", "ev/fifo"), ("link", "ev/sale.txt"), ("dangling link", "ev/roto.txt"))}
+        LEDGER_MAX_BYTES = 4096  # over the one-row ledger, under ev/grande.txt: no 64 MiB file
+        messages["too large"] = attempt("ev/grande.txt")
+        LEDGER_MAX_BYTES = real_cap
+        said = {name: message for name, (_, message, _, _) in messages.items()}
+        ok("REQ-LED-012", all(kind == "artifact_unreadable" and unchanged for kind, _, _, unchanged in messages.values()),
+           f"a missing, foreign, unreadable, linked or oversized artifact is artifact_unreadable and writes nothing ({ {n: m[0] for n, m in messages.items()} })")
+        ok("REQ-LED-012", "does not exist" in said["missing"] and "does not exist" in said["missing folder"]
+           and all("does not exist" not in said[name] for name in said if not name.startswith("missing")),
+           "artifact_unreadable says `does not exist` of an absent artifact and never of one that exists")
+        ok("REQ-LED-012", "owner" in said["owner"] and "owner" in said["folder owner"] and "permission" in said["permission"]
+           and "not a regular file" in said["fifo"] and "not a regular file" in said["link"] and "larger than 4096 bytes" in said["too large"],
+           f"artifact_unreadable names the cause: owner, read permission, not a regular file or a link, too large ({said})")
+        ok("REQ-LED-012", all("missing" not in message and canary not in message and str(tmp) not in message for message in said.values())
+           and said["link"].replace("ev/sale.txt", "X") == said["dangling link"].replace("ev/roto.txt", "X"),
+           "no message says `missing`, holds a byte of the file or a path of the host, and a link reads the same whether its target exists or not")
+    finally:
+        os.fstat, LEDGER_MAX_BYTES = real_fstat, real_cap
 
 
 def main() -> None:
