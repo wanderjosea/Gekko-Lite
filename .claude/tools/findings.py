@@ -9,8 +9,10 @@ and cvss_justification live on the row; operator comments live apart, in .gekko-
   title     str    one line
   severity  info | low | medium | high | critical
   status    hypothesis | triaged | confirmed | needs_validation | refuted | remediated   (verifier flips; triage gate runs before confirm;
-            remediated = fixed and re-tested: only from confirmed, with a retest note)
+            remediated = fixed and re-tested: only from confirmed, with a retest note;
+            refuted needs a refutation note)
   retest    str    only on remediated: what was re-tested after the fix and with what result
+  refutation str   only on refuted: what was tested and what came out (never rendered in reports)
   blocker   str    only on needs_validation: the exact fact the operator must
                    observe to resolve it (sandbox/paste-back reality)
   target    str    the authorized in-scope asset this is about
@@ -25,6 +27,9 @@ and cvss_justification live on the row; operator comments live apart, in .gekko-
   cve       str    optional, CVE-<4 digits>-<4+ digits>
   repro     [str]  ordered steps
   kb        [str]  related kb slugs
+  derived_from str optional, the id of the finding this one was only possible because of (REQ-LED-014):
+                   it exists once in this ledger, is not the row itself and closes no cycle
+  technique str    optional, name of a kb/techniques/ entry without .md (REQ-LED-015); the form is checked, not the KB
   created / updated  ISO-8601 UTC
 
 The report is a *projection* of this file (`render`), not a hand-assembled doc —
@@ -200,6 +205,11 @@ def _oneline(value) -> str:
     return _LINE_BREAKS.sub(" ", _t(value))
 
 
+def _terminal(value) -> str:
+    """Ledger text as one line the operator's terminal can show: no control (ESC, OSC 52) or format (bidi, zero-width) characters."""
+    return "".join(ch for ch in _oneline(value) if unicodedata.category(ch) not in ("Cc", "Cf"))
+
+
 def _items(value) -> list[str]:
     return [_t(i) for i in value] if isinstance(value, list) else ([_t(value)] if _t(value) else [])
 
@@ -276,6 +286,55 @@ def validate_field(name: str, value: str) -> str:
     return value
 
 
+DERIVED_FROM_MAX = 64
+TECHNIQUE_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*", re.ASCII)
+TECHNIQUE_MAX = 64
+
+
+def validate_derived_from(value) -> str:
+    """The shape of a `derived_from` value (REQ-LED-014): one visible id, not the form F-<n>, since hand-written rows may use others."""
+    if (not isinstance(value, str) or _blank(value) or len(value) > DERIVED_FROM_MAX
+            or any(c.isspace() or not c.isprintable() for c in value)):
+        raise Refusal("invalid", f"valor inválido para `derived_from` {value!r}: se esperaba el id de un hallazgo de este ledger "
+                                 f"(hasta {DERIVED_FROM_MAX} caracteres, sin espacios ni controles)")
+    return value
+
+
+def derived_from_check(rows: list[dict], fid: str, parent: str) -> None:
+    """REQ-LED-014 against the loaded rows (under the lock): the parent exists once, is not `fid` and does not lead back to it.
+    Iterative, one step per row at most: an old hand-written cycle that misses `fid` ends on its first repeated id."""
+    if parent == fid:
+        raise Refusal("derived_from_self", f"refusing derived_from {parent} on {fid}: a finding cannot derive from itself")
+    counts: dict[str, int] = {}
+    for r in rows:
+        if isinstance(r.get("id"), str):
+            counts[r["id"]] = counts.get(r["id"], 0) + 1
+    if counts.get(parent, 0) == 0:
+        raise Refusal("derived_from_missing", f"refusing derived_from {parent} on {fid}: no finding {parent} in this ledger; "
+                                              f"pass the id of an existing finding")
+    if counts[parent] > 1:
+        raise Refusal("derived_from_ambiguous", f"refusing derived_from {parent} on {fid}: {parent} is on {counts[parent]} rows of this ledger")
+    unique = {r["id"]: r for r in rows if isinstance(r.get("id"), str) and counts[r["id"]] == 1}
+    seen: set[str] = set()
+    current = parent
+    while isinstance(current, str) and current not in seen:
+        if current == fid:
+            raise Refusal("derived_from_cycle", f"refusing derived_from {parent} on {fid}: {parent} already derives, through "
+                                                f"other findings, from {fid}")
+        seen.add(current)
+        if current not in unique:
+            break
+        current = unique[current].get("derived_from")
+
+
+def validate_technique(value) -> str:
+    """The shape of a `technique` value (REQ-LED-015): a kb/techniques/ entry name without .md; the KB itself is not consulted."""
+    if not isinstance(value, str) or len(value) > TECHNIQUE_MAX or not TECHNIQUE_RE.fullmatch(value):
+        raise Refusal("invalid", f"valor inválido para `technique` {value!r}: se esperaba el nombre de una entrada de "
+                                 f"kb/techniques/ sin .md (minúsculas, dígitos y guiones, hasta {TECHNIQUE_MAX} caracteres)")
+    return value
+
+
 def _optional_fields(a) -> dict:
     """The optional fields the caller passed, validated; exits naming the bad field."""
     out = {}
@@ -302,6 +361,8 @@ def _optional_fields(a) -> dict:
         out["cvss"] = derived
     if getattr(a, "cvss_justification", None) is not None:
         out["cvss_justification"] = validate_field("cvss_justification", a.cvss_justification)
+    if getattr(a, "technique", None) is not None:
+        out["technique"] = validate_technique(a.technique)
     return out
 
 
@@ -331,16 +392,23 @@ def cmd_add(a) -> None:
     ledger = Path(a.ledger)
     if a.status in ("confirmed", "needs_validation", "remediated"):
         sys.exit(f"refusing to add a finding as {a.status}: add it as a hypothesis and use "
-                 f"`set` (which demands --corroboration / --blocker / --retest)")
+                 f"`set` (which demands --corroboration / --blocker / --retest / --refutation)")
     extra = _optional_fields(a)
+    derived_from = getattr(a, "derived_from", None)
+    if derived_from is not None:
+        validate_derived_from(derived_from)
     cvss_check(extra)({"severity": a.severity})
+    refuse_control_artifact(ledger, a.artifact or "")
     evidence = {"command": a.command, "artifact": a.artifact, "output": a.output}
     if getattr(a, "quote", None) is not None:  # REQ-LED-012: only when given, so rows without it stay byte-identical
         evidence["quote"] = a.quote
     with _locked(ledger):
         rows = _load(ledger)
+        fid = _next_id(rows)
+        if derived_from is not None:
+            derived_from_check(rows, fid, derived_from)
         row = {
-            "id": _next_id(rows),
+            "id": fid,
             "title": a.title,
             "severity": a.severity,
             "status": a.status,
@@ -348,6 +416,7 @@ def cmd_add(a) -> None:
             "evidence": evidence,
             "repro": a.repro or [],
             "kb": a.kb or [],
+            **({"derived_from": derived_from} if derived_from is not None else {}),
             **extra,
             "created": _now(),
             "updated": _now(),
@@ -358,6 +427,38 @@ def cmd_add(a) -> None:
 
 
 _QUOTE_WS = re.compile(rb"[ \t\n\r\f\v]+")
+
+# REQ-LED-016: files the model can write that steer or record the engagement; a quote found in one of them proves nothing.
+# notes.md, loot/ and scripts/ stay legitimate: they hold what the model or the operator captured.
+_CONTROL_ROOT_FILES = ("scope.txt", "authorization.md", "exec")
+_CONTROL_DIRS = (".gekko-web", ".pi-sessions")
+
+
+def _control_message(artifact: str) -> str:
+    return (f"evidence.artifact {artifact!r} is a control file of the workspace (the ledger, scope.txt, AUTHORIZATION.md, exec, "
+            f".gekko-web/, .pi-sessions/ or the gallery index), not evidence: name a file the engagement produced")
+
+
+def refuse_control_artifact(ledger: Path, artifact: str) -> None:
+    """Refuse, by name, a control file of the workspace as `evidence.artifact` (REQ-LED-016); case-blind, as a case-insensitive disk would be."""
+    parts = tuple(part.lower() for part in Path(artifact).parts)
+    if (len(parts) > 1 and parts[0] in _CONTROL_DIRS or parts in {(ledger.name.lower(),), *((name,) for name in _CONTROL_ROOT_FILES)}
+            or parts == tuple(part.lower() for part in GALLERY_INDEX)):
+        raise Refusal("artifact_control", f"refusing {artifact!r}: " + _control_message(artifact))
+
+
+def _control_identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
+
+
+def _control_files(ledger: Path) -> set[tuple[int, int]]:
+    """(st_dev, st_ino) of the control files that exist: a hard link under another name is still the same file."""
+    identities = set()
+    for path in (ledger, *(ledger.parent / name for name in ("scope.txt", "AUTHORIZATION.md", "exec")),
+                 ledger.parent / Path(*COMMENTS_PARTS), ledger.parent / Path(*GALLERY_INDEX)):
+        with contextlib.suppress(OSError):
+            identities.add(_control_identity(os.stat(path, follow_symlinks=False)))
+    return identities
 
 
 def _quote_confirm_check(ledger: Path, fid: str, r: dict) -> None:
@@ -375,18 +476,23 @@ def _quote_confirm_check(ledger: Path, fid: str, r: dict) -> None:
         )
     artifact = _t(evidence.get("artifact"))
     parts = Path(artifact).parts
-    if _blank(artifact) or Path(artifact).is_absolute() or ".." in parts:
+    # NUL: os.open raises ValueError on it, which is not a Refusal (a hand-written row must not crash the confirm)
+    if _blank(artifact) or not parts or Path(artifact).is_absolute() or ".." in parts or "\0" in artifact:
         raise Refusal("artifact_unreadable", f"refusing to confirm {fid}: evidence.artifact {artifact!r} is not a "
-                                            f"readable path inside the workspace (blank, absolute, or with a `..` part)")
+                                            f"readable path inside the workspace (blank, absolute, with a `..` part or a NUL)")
+    refuse_control_artifact(ledger, artifact)
     try:
         fd = web_open(ledger.parent, parts, os.O_RDONLY)
         try:
+            is_control_file = _control_identity(os.fstat(fd)) in _control_files(ledger)
             data = _read_all(fd, LEDGER_MAX_BYTES)
         finally:
             os.close(fd)
     except (Refusal, OSError) as error:
         raise Refusal("artifact_unreadable", f"refusing to confirm {fid}: evidence.artifact {artifact!r} cannot be "
                                             f"read inside the workspace (missing, not a regular file, or too large)") from error
+    if is_control_file:
+        raise Refusal("artifact_control", f"refusing to confirm {fid}: " + _control_message(artifact))
     def normalize(raw: bytes) -> bytes:
         return _QUOTE_WS.sub(b" ", raw).strip()
     try:
@@ -401,8 +507,10 @@ def _quote_confirm_check(ledger: Path, fid: str, r: dict) -> None:
 
 def set_row(ledger: Path, fid: str, *, status=None, corroboration=None, blocker=None, extra=None,
             artifact=None, quote=None, expect=None, max_bytes=None, drop: tuple[str, ...] = (), check=None,
-            retest=None) -> tuple[str | None, dict]:
+            retest=None, refutation=None, derived_from=None) -> tuple[str | None, dict]:
     extra = extra or {}
+    if derived_from is not None:
+        validate_derived_from(derived_from)
     if drop and (expect is None or not set(drop) <= set(DROPPABLE_FIELDS)):
         # only a row the caller saw loses a key, and only a narrative one (REQ-LED-007)
         raise Refusal("invalid", f"cannot drop {', '.join(drop)}: only narrative fields, and only with an expected fingerprint")
@@ -416,6 +524,7 @@ def set_row(ledger: Path, fid: str, *, status=None, corroboration=None, blocker=
         if expect is not None and fingerprint(r) != expect:
             raise Refusal("stale", f"finding {fid} changed since it was displayed")
         if artifact is not None:  # applied before the quote check: the artifact of this call is the one verified
+            refuse_control_artifact(ledger, artifact)
             r.setdefault("evidence", {})["artifact"] = artifact
         if not _blank(quote):
             r.setdefault("evidence", {})["quote"] = quote
@@ -459,6 +568,16 @@ def set_row(ledger: Path, fid: str, *, status=None, corroboration=None, blocker=
                 raise Refusal("no_corroboration", f"refusing to mark {fid} remediated without corroboration: pass --corroboration")
             if not _blank(retest):
                 r["retest"] = retest
+        # refuted (REQ-LED-013): a verdict of "not real" must say what was tested and what came out; any previous status, no corroboration
+        if status == "refuted":
+            if previous != "refuted" and _blank(refutation):
+                raise Refusal("no_refutation", f"refusing to mark {fid} refuted without a refutation note: pass --refutation "
+                                               f"saying what was tested and what came out")
+            if not _blank(refutation):
+                r["refutation"] = refutation
+        if derived_from is not None:
+            derived_from_check(rows, fid, derived_from)
+            r["derived_from"] = derived_from
         if check:
             check(r)  # under the lock, so a rule about the row (the severity) has no window
         r.update(extra)  # mutating rows is safe: every refusal above exits before _save
@@ -912,8 +1031,7 @@ def cmd_comment_list(a) -> None:
     for fid, comments in visible.items():
         if a.id in (None, fid):
             for c in comments:  # the file may be hostile: every printed field loses its control and format characters
-                clean = lambda v: "".join(ch for ch in _oneline(v) if unicodedata.category(ch) not in ("Cc", "Cf"))
-                print(f"{clean(c['id'])}  {clean(fid)}  {clean(c['created'])}  {clean(c['via'])}  {clean(c['text'])}")
+                print(f"{_terminal(c['id'])}  {_terminal(fid)}  {_terminal(c['created'])}  {_terminal(c['via'])}  {_terminal(c['text'])}")
 
 
 # ---------------------------------------------------------------- image gallery (spec 023a): evidencia/<sha256>.(png|jpg) + an append-only index
@@ -1212,7 +1330,7 @@ def gallery_delete(ledger: Path, sha: str, ext: str, *, expect: str, confirm: bo
 
 
 def set_evidence(ledger: Path, fid: str, *, status=None, corroboration=None, blocker=None, expect=None, max_bytes=None,
-                 images=(), choose=(), remove=(), retest=None, present=None) -> tuple[str | None, dict]:
+                 images=(), choose=(), remove=(), retest=None, refutation=None, present=None) -> tuple[str | None, dict]:
     """set_row plus the row's screenshots: attach images (from the gallery by sha256, or new from prepare_images), remove some
     and set the caption (`present`: {sha256: {"pie": value}}) of those that stay, all under set_row's lock and
     after its rules, so a refusal writes nothing, not even an image."""
@@ -1266,15 +1384,16 @@ def set_evidence(ledger: Path, fid: str, *, status=None, corroboration=None, blo
         r["evidence"] = {**evidence, "screenshots": [x for x in looked if x["sha256"] not in remove] + new}
 
     return set_row(ledger, fid, status=status, corroboration=corroboration, blocker=blocker, expect=expect, max_bytes=max_bytes, check=commit,
-                   retest=retest)
+                   retest=retest, refutation=refutation)
 
 
 def cmd_set(a) -> None:
     extra = _optional_fields(a)
     _, row = set_row(Path(a.ledger), a.id, status=a.status, quote=getattr(a, "quote", None),
                      corroboration=getattr(a, "corroboration", None), blocker=getattr(a, "blocker", None),
-                     retest=getattr(a, "retest", None), extra=extra, artifact=getattr(a, "artifact", None), check=cvss_check(extra))
-    print(f"{a.id} -> {row.get('status')}")
+                     retest=getattr(a, "retest", None), refutation=getattr(a, "refutation", None), extra=extra, artifact=getattr(a, "artifact", None), check=cvss_check(extra),
+                     derived_from=getattr(a, "derived_from", None))
+    print(_terminal(f"{a.id} -> {row.get('status')}"))
 
 
 def cmd_list(a) -> None:
@@ -1282,8 +1401,8 @@ def cmd_list(a) -> None:
     if a.status:
         rows = [r for r in rows if r.get("status") == a.status]
     for r in rows:
-        print(f"{_oneline(r.get('id', '?')):<8}  [{_oneline(r.get('severity', '?')):>8}]  "
-              f"{_oneline(r.get('status', '?')):<10}  {_oneline(r.get('title', '(no title)'))}")
+        print(f"{_terminal(r.get('id', '?')):<8}  [{_terminal(r.get('severity', '?')):>8}]  "
+              f"{_terminal(r.get('status', '?')):<10}  {_terminal(r.get('title', '(no title)'))}")
 
 
 def _fence(text: str) -> str:
@@ -1407,16 +1526,32 @@ def report_figures(workspace: Path, rows: list[dict], template: Plantilla) -> tu
     return out, total
 
 
+# The characters the report module shows as U+FFFD (findings_web._CONTROL): C0/C1 controls, zero-width and bidi; but CR stays, as a target's CRLF output is normal content.
+_MD_CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\U000e0000-\U000e007f]")
+
+
+def _md_text(value: str) -> str:
+    return _MD_CONTROL.sub("\ufffd", value)
+
+
 def _code(value: str) -> str:
     """One-line `value` as one inline code span. Code over escaping: CommonMark shows span content
     literally (no HTML, image, link, autolink or emphasis) and only an equal backtick run closes it."""
+    value = _md_text(value)
     tick = "`" * (max(map(len, re.findall("`+", value)), default=0) + 1)
     pad = " " if not value or "`" in (value[0], value[-1]) else ""  # CommonMark strips this one space
     return f"{tick}{pad}{value}{pad}{tick}"
 
 
+def _table_cell(value: str) -> str:
+    """One-line `value` as a code span that cannot end its GFM table cell: every pipe gets an odd run of backslashes
+    (GFM reads `\\|` as a split in some viewers and `\\\\|` as one in others)."""
+    return re.sub(r"(\\*)\|", lambda pipe: pipe[1] * 2 + "\\|", _code(value))
+
+
 def _field(label: str, value: str) -> list[str]:
     # inline code normally; if the value carries backticks/newlines, fence it wide
+    value = _md_text(value)
     if "`" in value or _LINE_BREAKS.search(value):
         f = _fence(value)
         return [f"- **{label}:**", "", f, value, f]
@@ -1462,6 +1597,7 @@ def _md_finding(lines: list[str], row: dict, lang: str, heading: str, local: boo
         if kind == "campo":
             lines.extend(_field(label, value))
         elif kind == "bloque":
+            value = _md_text(value)
             fence = _fence(value)
             lines.extend([f"- **{label}:**", "", fence, value, fence])
         else:  # "pasos"
@@ -2474,12 +2610,13 @@ def render_report(rows: list[dict], lang: str = "en", tipo: str = "tecnico", dra
     labels = LABELS[lang]
     lines = [_code(m["classification"]), "", _code(m["eyebrow"]), "", f"# {_code(m['title'])}", "", m["subtitle"], ""]
     lines += [f"- **{label}:** {_code(value)}" for label, value in m["cover"]] + [""]
-    cell = lambda v: _code(_oneline(v)).replace("|", "\\|")  # GFM reads \| inside a code span as a literal pipe
+    cell = lambda v: _table_cell(_oneline(v))
     for number, section in enumerate(m["sections"], 1):
         lines += [f"## {number:02d} {section['title']}", ""]
         if "prose" in section:
-            fence = _fence(section["prose"])
-            lines += [fence, section["prose"], fence, ""]
+            prose = _md_text(section["prose"])
+            fence = _fence(prose)
+            lines += [fence, prose, fence, ""]
         if section.get("tiles"):
             lines += ["- " + " · ".join([f"**{label}:** {n}" for label, n, _ in m["tiles"]]
                                          + ([f"**{DOC[lang]['remediated']}:** {len(m['remediated'])}"] if m["remediated"] else [])), ""]
@@ -4709,6 +4846,8 @@ def cmd_selftest(_a) -> None:
     selftest_remediated_report(tmp)
     selftest_comment_images(tmp)
     selftest_report_captures(tmp)
+    selftest_auditoria(tmp)
+    selftest_derivacion_tecnica(tmp)
     print("selftest OK")
 
 
@@ -4779,6 +4918,43 @@ def selftest_remediated(tmp: Path) -> None:
                            "--retest", "re-run: fixed"], capture_output=True, text=True)
     ok("REQ-LED-011", cli.returncode == 0 and cli2.returncode == 0 and _load(led)[0]["retest"] == "re-run: fixed",
        f"the real CLI accepts --retest ({cli.stderr!r} {cli2.stderr!r})")
+
+    # REQ-LED-013: `refuted` carries a note of what was tested, same shape as retest but from any status and with no corroboration
+    def setr(fid, status, refutation=None):
+        return run(cmd_set, id=fid, status=status, artifact=None, corroboration=None, blocker=None, refutation=refutation)[0]
+
+    _save(led, [row("F-0001", "hypothesis"), row("F-0002", "confirmed", corroboration="second signal"), row("F-0003", "triaged")])
+    for note in (None, "  "):
+        before = sha()
+        msg = setr("F-0001", "refuted", note)
+        ok("REQ-LED-013", msg is not None and "refutation" in msg and sha() == before,
+           f"set refuted with refutation {note!r} is refused naming refutation and writes nothing")
+    ok("REQ-LED-013", setr("F-0001", "refuted", "ran the payload twice: 403 both times, no reflection") is None
+       and _load(led)[0]["status"] == "refuted" and _load(led)[0]["refutation"].startswith("ran the payload"),
+       "set refuted with a note changes the status and stores it")
+    ok("REQ-LED-013", setr("F-0002", "refuted", "second signal was a cached page") is None and _load(led)[1]["status"] == "refuted",
+       "a confirmed row can be refuted: any previous status, no corroboration asked")
+    ok("REQ-LED-013", setr("F-0001", "refuted") is None and _load(led)[0]["refutation"].startswith("ran the payload"),
+       "refuted -> refuted without a note is accepted and keeps the old one")
+    ok("REQ-LED-013", setr("F-0001", "triaged") is None and _load(led)[0]["status"] == "triaged" and _load(led)[0]["refutation"].startswith("ran the payload"),
+       "refuted -> another status keeps the note as history")
+    ok("REQ-LED-013", setr("F-0003", "hypothesis", "ignored") is None and "refutation" not in _load(led)[2],
+       "a refutation is only written when the target status is refuted")
+    cli = subprocess.run([sys.executable, os.path.abspath(__file__), "set", "--ledger", str(led), "--id", "F-0003", "--status", "refuted"],
+                         capture_output=True, text=True)
+    cli2 = subprocess.run([sys.executable, os.path.abspath(__file__), "set", "--ledger", str(led), "--id", "F-0003", "--status", "refuted",
+                           "--refutation", "re-ran the exploit: patched"], capture_output=True, text=True)
+    ok("REQ-LED-013", cli.returncode != 0 and cli2.returncode == 0 and _load(led)[2]["refutation"] == "re-ran the exploit: patched",
+       f"the real CLI refuses refuted without --refutation and accepts it with ({cli.stderr!r} {cli2.stderr!r})")
+
+    base = {"id": "F-0001", "title": "t", "severity": "high", "status": "refuted", "target": "t", "summary": "s", "evidence": {"command": "c", "output": "o"}}
+    pairs = [(r, {**r, "refutation": "REFUTATION-CANARY"}) for r in (base, {**base, "id": "F-0002", "status": "confirmed", "corroboration": "sig"})]
+    led_a, led_b = tmp / "l13-a.jsonl", tmp / "l13-b.jsonl"
+    _save(led_a, [a for a, _ in pairs])
+    _save(led_b, [b for _, b in pairs])
+    render = lambda path, *a: subprocess.run([sys.executable, os.path.abspath(__file__), "render", "--ledger", str(path), *a], capture_output=True, text=True).stdout
+    ok("REQ-LED-013", render(led_a) == render(led_b) and render(led_a, "--all") == render(led_b, "--all") and render(led_a, "--all") != ""
+       and "REFUTATION-CANARY" not in render(led_b, "--all"), "render and render --all are the same bytes with and without refutation on the rows")
 
 
 def selftest_remediated_report(tmp: Path) -> None:
@@ -5194,7 +5370,7 @@ def selftest_gallery(tmp: Path) -> None:
     gallery_upload(led3, [img_a, img_b])
     fresh = iter(range(30, 300))
     state_args = {"confirmed": {"corroboration": "segunda señal"}, "needs_validation": {"blocker": "ver X"},
-                  "remediated": {"retest": "vuelto a probar: ya no responde"}}
+                  "remediated": {"retest": "vuelto a probar: ya no responde"}, "refuted": {"refutation": "probado a mano: sin efecto"}}
     row_shots = lambda fid: [x["sha256"] for x in _load(led3)[int(fid[2:]) - 1].get("evidence", {}).get("screenshots", [])]
     done = []
     for n, st in enumerate(STATUSES):
@@ -5246,7 +5422,7 @@ def selftest_gallery(tmp: Path) -> None:
     good_index = index_bytes(ws3)
     (ws3 / "evidencia" / "galeria.jsonl").write_bytes(good_index + b"{roto\n")
     broken = kind(set_evidence, led3, "F-0015", status="triaged", choose=[img_a.sha256]), kind(set_evidence, led3, "F-0015", status="triaged", images=[img_b])
-    no_images = kind(set_evidence, led3, "F-0015", status="refuted")
+    no_images = kind(set_evidence, led3, "F-0015", status="refuted", refutation="re-tested by hand: no effect")
     (ws3 / "evidencia" / "galeria.jsonl").write_bytes(good_index)
     full = tmp / "g3-full"
     (full / "evidencia").mkdir(parents=True)
@@ -5679,6 +5855,296 @@ def _refusal(call) -> Refusal:
 def _add_optional_flags(parser: argparse.ArgumentParser) -> None:
     for name in (*TEXT_FIELDS, "cvss", "cwe", "cve", "cvss-vector", "cvss-justification"):
         parser.add_argument(f"--{name}")
+    parser.add_argument("--derived-from", help="id of the finding this one was only possible because of (same ledger); replaces any previous one")
+    parser.add_argument("--technique", help="kb/techniques/ entry name (no .md) of how this finding was found or exploited; replaces any previous one")
+
+
+def _gfm_row_cells(line: str, pipe_is_escaped) -> list[str]:
+    """Cells of one GFM table row: the pipes that no backslash escapes split it; `pipe_is_escaped(run)` says if a pipe after `run` backslashes is escaped."""
+    cells, current, run = [], "", 0
+    for ch in line.strip():
+        if ch == "|" and not pipe_is_escaped(run):
+            cells.append(current)
+            current = ""
+        else:
+            current += ch
+        run = run + 1 if ch == "\\" else 0
+    return [c.strip() for c in cells[1:]]
+
+
+def selftest_auditoria(tmp: Path) -> None:
+    """Audit 2026-12-10: table cells, control files as artifact, terminal and Markdown control characters, `.` as artifact."""
+    import io, contextlib, subprocess
+
+    def ok(req: str, cond: bool, desc: str) -> None:
+        if not cond:
+            raise AssertionError(desc)
+        print(f"ok {req} {desc}")
+
+    base = {"id": "F-0001", "title": "t", "severity": "high", "status": "confirmed", "corroboration": "second signal", "target": "lab",
+            "evidence": {"command": "c", "artifact": "evidence/id.txt", "quote": "uid=0(root)", "output": "o"}}
+    # a viewer may read `\\|` as an escaped pipe (cmark-gfm: any backslash) or as a split (marked: an even run); both must see 4 cells
+    models = {"cmark-gfm": lambda run: run >= 1, "marked": lambda run: run % 2 == 1}
+    payloads = ["a\\|b", "a\\\\|b", "a\\\\\\|b", "|start", "end|", "a|b", "`|`", "``a`|`b``", "x\\", "\\", "|",
+                "Login SQLi \\|<img src=//203.0.113.9/b.png>", "192.0.2.10 \\|<img src=x onerror=alert(1)>"]
+    for lang in ("en", "es"):
+        for payload in payloads:
+            md = render_report([{**base, "title": payload, "target": payload}], lang, "ejecutivo", None, "ws")
+            row = [ln for ln in md.splitlines() if ln.startswith("| `F-0001`")]
+            counts = {name: len(_gfm_row_cells(row[0], model)) for name, model in models.items()} if row else {}
+            ok("REQ-RPT-051", len(row) == 1 and set(counts.values()) == {4} and all(c.startswith("`") and c.endswith("`") for c in _gfm_row_cells(row[0], models["marked"])),
+               f"{lang}: the Executive table row for {payload!r} has 4 code-span cells under both GFM pipe readings ({counts})")
+
+    hostile = "a\u202eb\u200bc\x1b[2Jd\u061ce\U000e0041f"
+    control = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\U000e0000-\U000e007f]")
+    row = {**base, "title": hostile, "target": hostile, "summary": hostile, "corroboration": hostile,
+           "evidence": {**base["evidence"], "command": hostile, "output": hostile + "\r\nline two\ttab ñ"}, "repro": [hostile]}
+    outputs = [render_md([row]), render_report([row], "en", "tecnico", None, "ws"), render_report([row], "es", "ejecutivo", None, "ws")]
+    ok("REQ-RPT-051", all(not control.search(md) and "a\ufffdb\ufffdc\ufffd[2Jd\ufffde\ufffdf" in md for md in outputs)
+       and "\r\nline two\ttab ñ" in outputs[1] and "\r\nline two\ttab ñ" in outputs[0],
+       "bidi (also the Arabic letter mark), zero-width, tag and ESC characters of ledger values leave the Markdown as U+FFFD; tab, newline, CR and accents stay")
+
+    ws = tmp / "auditoria-ws"
+    (ws / "evidence").mkdir(parents=True)
+    (ws / ".gekko-web").mkdir()
+    (ws / ".pi-sessions").mkdir()
+    (ws / "evidencia").mkdir()
+    (ws / "loot").mkdir()
+    (ws / "evidence" / "id.txt").write_text("uid=0(root)\n")
+    for name in ("scope.txt", "AUTHORIZATION.md", "exec", ".gekko-web/comentarios.jsonl", ".pi-sessions/s.jsonl", "evidencia/galeria.jsonl"):
+        (ws / name).write_text("uid=0(root)\n")
+    (ws / "notes.md").write_text("uid=0(root)\n")
+    (ws / "loot" / "a.txt").write_text("uid=0(root)\n")
+    (ws / "evidence" / "scope.txt").write_text("uid=0(root)\n")
+    led = ws / "findings.jsonl"
+    row = {**base, "evidence": {**base["evidence"], "artifact": "findings.jsonl"}}
+    _save(led, [row])
+
+    def confirm(artifact, quote="uid=0(root)", status="hypothesis"):
+        _save(led, [{**base, "status": status, "evidence": {**base["evidence"], "artifact": artifact, "quote": quote}}])
+        if artifact.startswith("evidence/hard"):  # linked after the save: _save renames, so an older link points at an old inode
+            (ws / artifact).unlink(missing_ok=True)
+            os.link(ws / ("scope.txt" if "scope" in artifact else "findings.jsonl"), ws / artifact)
+        before = led.read_bytes()
+        try:
+            set_row(led, "F-0001", status="confirmed")
+            return None, False
+        except Refusal as error:
+            return error.kind, led.read_bytes() == before
+        except Exception as error:  # a crash is never an answer
+            return f"{type(error).__name__}", False
+
+    for artifact in ("findings.jsonl", "./findings.jsonl", "scope.txt", "AUTHORIZATION.md", "exec", ".gekko-web/comentarios.jsonl",
+                     ".pi-sessions/s.jsonl", ".gekko-web/anything-new", "evidencia/galeria.jsonl", "evidence/hard.jsonl", "evidence/hard-scope.txt"):
+        kind, unchanged = confirm(artifact)
+        ok("REQ-LED-016", kind == "artifact_control" and unchanged, f"confirming with the control file {artifact!r} as artifact is refused as artifact_control and writes nothing")
+    for artifact in ("notes.md", "loot/a.txt", "evidence/scope.txt", "evidence/id.txt"):
+        kind, _ = confirm(artifact)
+        ok("REQ-LED-016", kind is None, f"{artifact!r} is a legitimate artifact and confirms")
+    for artifact in (".", "", "/", "..", "evidence", "evidence/.", "./", "evidence/missing.txt", "evidence/id.txt\0", "\0"):
+        kind, unchanged = confirm(artifact)
+        ok("REQ-LED-012", kind == "artifact_unreadable" and unchanged, f"confirming with the artifact {artifact!r} is refused as artifact_unreadable, not a crash")
+
+    cli = lambda *args: subprocess.run([sys.executable, os.path.abspath(__file__), *args], capture_output=True, text=True)
+    _save(led, [{**base, "status": "hypothesis"}])
+    refused = cli("set", "--ledger", str(led), "--id", "F-0001", "--status", "confirmed", "--artifact", "scope.txt", "--quote", "uid=0(root)")
+    refused_dot = cli("set", "--ledger", str(led), "--id", "F-0001", "--status", "confirmed", "--artifact", ".", "--quote", "uid=0(root)")
+    refused_plain = cli("set", "--ledger", str(led), "--id", "F-0001", "--artifact", "exec")
+    refused_add = cli("add", "--ledger", str(led), "--title", "t", "--severity", "low", "--target", "lab", "--artifact", "findings.jsonl")
+    ok("REQ-LED-016", all(r.returncode == 1 and "Traceback" not in r.stderr for r in (refused, refused_dot, refused_plain, refused_add))
+       and "control" in refused.stderr and "control" in refused_plain.stderr and "control" in refused_add.stderr and _load(led)[0]["status"] == "hypothesis" and len(_load(led)) == 1,
+       "the CLI refuses a control file as artifact in set (confirming or not) and add, and `.` as artifact without a traceback")
+
+    terminal = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+    osc = "\x1b]52;c;QUFB\x07\x1b[2Kx\u202ey"
+    _save(led, [{**base, "title": osc, "severity": osc, "status": osc, "id": "F-0001"}])
+    listed = cli("list", "--ledger", str(led))
+    refused_set = cli("set", "--ledger", str(led), "--id", "F-0001", "--status", "remediated", "--retest", "r")
+    only_set = cli("set", "--ledger", str(led), "--id", "F-0001", "--summary", "s")
+    _save(led, [{**base, "title": "t", "status": "hypothesis", "severity": osc}])
+    refused_cvss = cli("set", "--ledger", str(led), "--id", "F-0001", "--cvss-vector", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N")
+    streams = [listed.stdout, refused_set.stderr, only_set.stdout, refused_cvss.stderr]
+    ok("REQ-LED-017", all(not terminal.search(text) for text in streams) and "52;c;QUFB" in listed.stdout and listed.returncode == 0
+       and refused_set.returncode == 1 and "it is" in refused_set.stderr and only_set.returncode == 0 and refused_cvss.returncode == 1 and refused_cvss.stderr.strip(),
+       "list, set and the refusals that quote ledger values print no control or format character (the text stays readable)")
+    listed_clean = cli("list", "--ledger", str(led))
+    _save(led, [{**base, "title": "título ñ", "severity": "high"}])
+    ok("REQ-LED-017", cli("list", "--ledger", str(led)).stdout == "F-0001    [    high]  confirmed   título ñ\n" and listed_clean.returncode == 0,
+       "list of a normal row prints the same line as before")
+
+
+def load_scaled(seconds: float) -> float:
+    """A wall-clock bound for work that is fast on an idle machine: `seconds` times how much slower a fixed reference loop runs right now (idle: 0.017 s), never less than `seconds`."""
+    samples = []
+    for _ in range(3):
+        started = time.monotonic()
+        sum(i * i for i in range(300_000))
+        samples.append(time.monotonic() - started)
+    return seconds * max(1.0, sum(samples) / len(samples) / 0.017)
+
+
+def selftest_derivacion_tecnica(tmp: Path) -> None:
+    """Specs 036 and 037: the optional `derived_from` (REQ-LED-014) and `technique` (REQ-LED-015) fields."""
+    import subprocess, types
+
+    def ok(req: str, cond: bool, desc: str) -> None:
+        if not cond:
+            raise AssertionError(desc)
+        print(f"ok {req} {desc}")
+
+    led = tmp / "derivacion.jsonl"
+    sha = lambda: hashlib.sha256(led.read_bytes()).hexdigest()
+    script = os.path.abspath(__file__)
+    cli = lambda *args: subprocess.run([sys.executable, script, *args], capture_output=True, text=True)
+    row = lambda fid, **k: {"id": fid, "title": fid, "severity": "high", "status": "hypothesis", "target": "lab",
+                            "evidence": {"command": "c", "output": "o"}, "repro": [], "kb": [], **k}
+
+    def refused_kind(**changes):
+        before = sha()
+        error = _refusal(lambda: set_row(led, "F-0003", **changes))
+        return error.kind, sha() == before
+
+    def set_extra(fid, **extra):
+        return set_row(led, fid, extra=extra)[1]
+
+    # REQ-LED-014: the shape of the value
+    _save(led, [row("F-0001"), row("F-0002"), row("F-0003")])
+    for bad in ("", "   ", "F 0001", "F-0001\n", "F-\x1b1", "F-" + "1" * 63, 7, ["F-0001"]):
+        kind, same = refused_kind(derived_from=bad)
+        ok("REQ-LED-014", kind == "invalid" and same, f"derived_from {bad!r} is refused as invalid and writes nothing")
+    # REQ-LED-014: the rule against the other rows
+    for parent, want in (("F-0099", "derived_from_missing"), ("F-0003", "derived_from_self")):
+        kind, same = refused_kind(derived_from=parent)
+        ok("REQ-LED-014", kind == want and same, f"derived_from {parent} is refused as {want} and writes nothing")
+    _save(led, [row("F-0001"), row("F-0002"), row("F-0003"), row("F-0003")])
+    kind, same = refused_kind(derived_from="F-0003")
+    ok("REQ-LED-014", kind == "not_unique" and same, "the row itself repeated is refused before anything else")
+    _save(led, [row("F-0001"), row("F-0002"), row("F-0002"), row("F-0003")])
+    kind, same = refused_kind(derived_from="F-0002")
+    ok("REQ-LED-014", kind == "derived_from_ambiguous" and same, "a parent id that is on two rows is refused as derived_from_ambiguous")
+    _save(led, [row("F-0001", derived_from="F-0002"), row("F-0002"), row("F-0003")])
+    set_extra("F-0002", derived_from="F-0003")
+    for parent, desc in (("F-0001", "three"), ("F-0002", "two")):
+        kind, same = refused_kind(derived_from=parent)
+        ok("REQ-LED-014", kind == "derived_from_cycle" and same, f"set closing a cycle of {desc} is refused as derived_from_cycle and writes nothing")
+
+    # REQ-LED-014: set adds, replaces and goes with --status; a legacy cycle that misses the row neither hangs nor refuses
+    _save(led, [row("F-0001", derived_from="F-0002"), row("F-0002", derived_from="F-0001"), row("F-0003"), row("F-0004")])
+    started = time.monotonic()
+    _, saved = set_row(led, "F-0003", derived_from="F-0004", status="triaged")
+    ok("REQ-LED-014", time.monotonic() - started < load_scaled(2) and saved["derived_from"] == "F-0004" and saved["status"] == "triaged" and _load(led)[2]["derived_from"] == "F-0004",
+       "set adds derived_from together with --status and a hand-written cycle elsewhere does not stop it")
+    _, saved = set_row(led, "F-0003", derived_from="F-0001")
+    ok("REQ-LED-014", saved["derived_from"] == "F-0001", "set replaces a previous derived_from by a parent that sits in a legacy cycle")
+    chain = 10_000
+    _save(led, [row("F-0001")] + [row(f"F-{n:04d}", derived_from=f"F-{n - 1:04d}") for n in range(2, chain + 1)] + [row("F-LAST")])
+    ok("REQ-LED-014", set_row(led, "F-LAST", derived_from=f"F-{chain:04d}")[1]["derived_from"] == f"F-{chain:04d}",
+       "a 10 000 row chain is walked without RecursionError")
+    kind = _refusal(lambda: set_row(led, "F-0001", derived_from="F-LAST")).kind
+    ok("REQ-LED-014", kind == "derived_from_cycle", "the same chain, closed from its head, is refused as derived_from_cycle")
+
+    # REQ-LED-014: the real CLI, add with and without the flag, byte identity of the row without it
+    _save(led, [row("F-0001")])
+    plain = cli("add", "--ledger", str(led), "--title", "t", "--severity", "low", "--target", "lab")
+    withf = cli("add", "--ledger", str(led), "--title", "t", "--severity", "low", "--target", "lab", "--derived-from", "F-0001")
+    rows = _load(led)
+    ok("REQ-LED-014", plain.returncode == 0 and withf.returncode == 0 and "derived_from" not in rows[1] and rows[2]["derived_from"] == "F-0001"
+       and list(rows[2]) == list(rows[1])[:8] + ["derived_from"] + list(rows[1])[8:],
+       f"CLI add stores derived_from only when given, after kb ({plain.stderr!r} {withf.stderr!r})")
+    before = sha()
+    bad_add = cli("add", "--ledger", str(led), "--title", "t", "--severity", "low", "--target", "lab", "--derived-from", "F-0099")
+    ok("REQ-LED-014", bad_add.returncode != 0 and "derived_from" in bad_add.stderr and sha() == before, "CLI add with an absent parent exits non-zero naming derived_from and writes nothing")
+    _save(led, [*_load(led), row("F x")])
+    before = sha()
+    bad_shape = cli("add", "--ledger", str(led), "--title", "t", "--severity", "low", "--target", "lab", "--derived-from", "F x")
+    ok("REQ-LED-014", bad_shape.returncode != 0 and "derived_from" in bad_shape.stderr and sha() == before,
+       "CLI add refuses a parent whose id has a space even when a hand-written row carries exactly that id")
+    _save(led, _load(led)[:-1])
+    good_set = cli("set", "--ledger", str(led), "--id", "F-0002", "--derived-from", "F-0003", "--status", "triaged")
+    bad_set = cli("set", "--ledger", str(led), "--id", "F-0001", "--derived-from", "F-0099")
+    ok("REQ-LED-014", good_set.returncode == 0 and _load(led)[1]["derived_from"] == "F-0003" and bad_set.returncode != 0
+       and "derived_from" in bad_set.stderr and "derived_from" not in _load(led)[0], f"CLI set accepts a parent and refuses an absent one ({good_set.stderr!r} {bad_set.stderr!r})")
+
+    # REQ-LED-014: under the lock. Two real processes that would close a cycle wait at the ledger's lock while the test holds it; once released, one is refused.
+    # A check made on rows read before the lock would let both through.
+    _save(led, [row("F-0001"), row("F-0002")])
+    inode = os.stat(led.parent).st_ino
+    waiters = lambda: sum(1 for line in Path("/proc/locks").read_text().splitlines() if "->" in line and f":{inode} " in line)
+    holder = os.open(led.parent, os.O_RDONLY)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    racers = [subprocess.Popen([sys.executable, script, "set", "--ledger", str(led), "--id", a, "--derived-from", b], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+              for a, b in (("F-0001", "F-0002"), ("F-0002", "F-0001"))]
+    try:
+        deadline = time.monotonic() + 60  # a bound for a loaded machine, not a wait: the loop ends as soon as both are queued
+        while waiters() < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        both_queued = waiters() == 2
+    finally:
+        os.close(holder)
+    outcomes = [(racer.wait(timeout=60), racer.stderr.read()) for racer in racers]
+    parents = [r.get("derived_from") for r in _load(led)]
+    ok("REQ-LED-014", both_queued and sorted(code == 0 for code, _ in outcomes) == [False, True] and parents.count(None) == 1 and any("derived_from" in err for code, err in outcomes if code),
+       f"two processes that would close a cycle, queued at the lock, end with one written and one refused ({[code for code, _ in outcomes]}, {parents})")
+
+    # REQ-LED-014: `add` checks its parent under the lock too. The parent appears while the process waits for the lock: a check made on rows read before it would refuse.
+    _save(led, [row("F-0001")])
+    holder = os.open(led.parent, os.O_RDONLY)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    adder = subprocess.Popen([sys.executable, script, "add", "--ledger", str(led), "--title", "t", "--severity", "low", "--target", "lab", "--derived-from", "F-0002"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 60
+        while waiters() < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        queued = waiters() == 1
+        _save(led, [row("F-0001"), row("F-0002")])
+    finally:
+        os.close(holder)
+    add_code, add_err = adder.wait(timeout=60), adder.stderr.read()
+    ok("REQ-LED-014", queued and add_code == 0 and _load(led)[-1].get("derived_from") == "F-0002",
+       f"an add queued at the lock accepts a parent that appeared while it waited: its check runs on the rows read under the lock ({add_code}, {add_err!r})")
+
+    # REQ-LED-014 / REQ-LED-015: render is the same bytes with and without the new fields
+    for req, field, canary in (("REQ-LED-014", "derived_from", "DERIVED-CANARY"), ("REQ-LED-015", "technique", "technique-canary")):
+        base = {"id": "F-0001", "title": "t", "severity": "high", "status": "refuted", "target": "t", "summary": "s", "evidence": {"command": "c", "output": "o"}}
+        pairs = [(r, {**r, field: canary}) for r in (base, {**base, "id": "F-0002", "status": "confirmed", "corroboration": "sig"},
+                                                      {**base, "id": "F-0003", "status": "remediated", "corroboration": "sig", "retest": "ok"})]
+        led_a, led_b = tmp / f"{field}-a.jsonl", tmp / f"{field}-b.jsonl"
+        _save(led_a, [a for a, _ in pairs])
+        _save(led_b, [b for _, b in pairs])
+        variants = [("render",), ("render", "--all")] + [("render", "--tipo", tipo, "--lang", lang) for tipo in ("tecnico", "ejecutivo") for lang in ("en", "es")]
+        outputs = [(cli(*v, "--ledger", str(led_a)), cli(*v, "--ledger", str(led_b))) for v in variants]
+        ok(req, all(x.returncode == 0 and x.stdout == y.stdout and x.stdout and canary not in y.stdout for x, y in outputs),
+           f"render, render --all and both templates in en/es are the same bytes with and without {field} on the rows")
+
+    # REQ-LED-015: the shape of the value, the writer, the CLI
+    _save(led, [row("F-0001"), row("F-0002")])
+    too_long = "a" * 65
+    for bad in ("", "  ", "Kerberoast", "a_b", "a b", "../x", "kb/techniques/x.md", "x.md", "-x", "x-", "a--b", "a\x01b", "a\n", too_long, 3):
+        before = sha()
+        error = _refusal(lambda: _optional_fields(types.SimpleNamespace(technique=bad)))
+        ok("REQ-LED-015", error.kind == "invalid" and "technique" in str(error.code) and sha() == before, f"technique {bad!r} is refused as invalid naming technique")
+    ok("REQ-LED-015", _optional_fields(types.SimpleNamespace(technique="a" * 64)) == {"technique": "a" * 64}
+       and _optional_fields(types.SimpleNamespace(technique="no-such-entry-9")) == {"technique": "no-such-entry-9"},
+       "a 64 character name and a well formed name that is not in the KB are accepted")
+    ok("REQ-LED-015", _optional_fields(types.SimpleNamespace()) == {}, "without the flag no key is produced")
+    ok("REQ-LED-015", not {"technique", "derived_from"} & (set(FORMAT_FIELDS) | set(NARRATIVE_FIELDS) | set(EDIT_FIELDS) | set(DROPPABLE_FIELDS)),
+       "neither field is droppable or editable from the web or the chat")
+    plain = cli("add", "--ledger", str(led), "--title", "t", "--severity", "low", "--target", "lab")
+    with_technique = cli("add", "--ledger", str(led), "--title", "t", "--severity", "low", "--target", "lab", "--technique", "kerberoasting-asrep")
+    rows = _load(led)
+    ok("REQ-LED-015", plain.returncode == 0 and with_technique.returncode == 0 and "technique" not in rows[2] and rows[3]["technique"] == "kerberoasting-asrep",
+       f"CLI add stores technique only when given ({plain.stderr!r} {with_technique.stderr!r})")
+    first = cli("set", "--ledger", str(led), "--id", "F-0001", "--technique", "adcs-esc1-esc8", "--status", "triaged")
+    second = cli("set", "--ledger", str(led), "--id", "F-0001", "--technique", "other-entry")
+    rows = _load(led)
+    ok("REQ-LED-015", first.returncode == 0 and second.returncode == 0 and rows[0]["technique"] == "other-entry" and rows[0]["status"] == "triaged",
+       f"CLI set adds technique with --status and replaces it ({first.stderr!r} {second.stderr!r})")
+    before = sha()
+    refused = [cli(*c, "--ledger", str(led), "--technique", "Kerberoast", *extra) for c, extra in
+               ((("add",), ("--title", "t", "--severity", "low", "--target", "lab")), (("set",), ("--id", "F-0001")))]
+    ok("REQ-LED-015", all(r.returncode != 0 and "technique" in r.stderr for r in refused) and sha() == before,
+       "CLI add and set refuse a malformed technique, naming it, and write nothing")
 
 
 def main() -> None:
@@ -5710,6 +6176,7 @@ def main() -> None:
     s.add_argument("--corroboration", help="the independent second signal that agrees; REQUIRED to set status=confirmed (style.md)")
     s.add_argument("--blocker", help="the exact fact the operator must observe; REQUIRED to set status=needs_validation")
     s.add_argument("--retest", help="what was re-tested after the fix and with what result; REQUIRED to set status=remediated")
+    s.add_argument("--refutation", help="what was tested and what came out; REQUIRED to set status=refuted")
     _add_optional_flags(s)
 
     l = sub.add_parser("list", help="one line per finding")
@@ -5750,7 +6217,12 @@ def main() -> None:
     args = p.parse_args()
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="backslashreplace")  # a lone surrogate in a row must not crash the printer
-    args.fn(args)
+    try:
+        args.fn(args)
+    except SystemExit as stop:  # a refusal may quote ledger text: the terminal gets it without control characters
+        if isinstance(stop.code, str):
+            raise SystemExit("\n".join(_terminal(line) for line in stop.code.split("\n"))) from None
+        raise
 
 
 if __name__ == "__main__":

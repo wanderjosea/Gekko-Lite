@@ -141,8 +141,8 @@ def dump(v) -> str:
         return UNRENDERABLE
 
 
-# C0/C1 controls plus invisible and bidirectional formatting characters (U+202E can reorder a title)
-_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+# C0/C1 controls plus invisible and bidirectional formatting characters (U+202E can reorder a title; U+061C is the Arabic letter mark, U+E0000-E007F the invisible tag characters)
+_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\U000e0000-\U000e007f]")
 
 
 def esc(v) -> str:
@@ -221,7 +221,8 @@ def status_pill(row: dict) -> str:
     v = row.get("status")
     label = "sin estado" if not present(v) else STATUS_LABEL.get(v, esc(v)) if isinstance(v, str) and v in STATUS_CLASS else f"estado desconocido: «{esc(v)}»"
     state = f'<span class="state {_class_of(v, STATUS_CLASS, "st-other")}">{label}</span>'
-    return state + (f' <span class="signal-warning">{SIN_CORROBORACION}</span>' if unsupported_confirmed(row) else "")
+    return (state + (f' <span class="signal-warning">{SIN_CORROBORACION}</span>' if unsupported_confirmed(row) else "")
+            + (' <span class="signal-warning">sin nota de refutación</span>' if row.get("status") == "refuted" and _blank(row.get("refutation")) else ""))
 
 
 def unsupported_confirmed(row: dict) -> bool:
@@ -506,7 +507,7 @@ progress::-webkit-progress-bar{background:var(--soft)}progress::-webkit-progress
 #estado input[type=radio]{accent-color:var(--accent);margin:0}
 #estado textarea{min-height:88px;width:100%;resize:vertical;background:var(--field);color:var(--text);border:1px solid var(--field-border);border-radius:9px;padding:10px 12px;font:inherit;font-size:14px}#estado textarea:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 #estado label .current{color:var(--muted);font-size:12px;overflow-wrap:anywhere}#estado label small{color:var(--faint);font-size:12px;font-weight:400}#estado textarea{min-height:0}
-@supports selector(:has(*)){#estado .need-confirmed,#estado .need-blocked,#estado .need-retest{display:none}#estado form:has(input[value=confirmed]:checked) .need-confirmed{display:grid}#estado form:has(input[value=needs_validation]:checked) .need-blocked{display:grid}#estado form:has(input[value=remediated]:checked) .need-retest{display:grid}}
+@supports selector(:has(*)){#estado .need-confirmed,#estado .need-blocked,#estado .need-retest,#estado .need-refuted{display:none}#estado form:has(input[value=confirmed]:checked) .need-confirmed{display:grid}#estado form:has(input[value=needs_validation]:checked) .need-blocked{display:grid}#estado form:has(input[value=remediated]:checked) .need-retest{display:grid}#estado form:has(input[value=refuted]:checked) .need-refuted{display:grid}}
 #estado .state-actions{display:flex;align-items:center;gap:10px}#estado .state-actions .button,#estado .state-actions button{min-height:38px}
 .report{max-width:none}.report-col>p{color:var(--muted)}.report-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:18px;align-items:start}.report-col{min-width:0}
 .top{position:relative}.top-t{flex:1;min-width:160px;display:grid}.top-t>*{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.top-t .crumbs{font-size:12px;order:0}.top-t h1{margin:0;font-size:15px;letter-spacing:-.01em}.top-end>.button,.top-end>button{display:inline-flex;align-items:center;min-height:34px;padding:0 12px;font-size:13px;gap:7px;flex:none;white-space:nowrap}.estado{display:flex;align-items:center;gap:6px;margin:0;color:var(--muted);font-size:12px;white-space:nowrap;min-width:0}.estado span{overflow:hidden;text-overflow:ellipsis}.estado .ico{flex:none}.top-end:has(>.estado){min-width:0}.retenida{position:absolute;right:28px;top:calc(100% + 6px);z-index:20;display:flex;align-items:center;gap:10px;margin:0;max-width:480px}.top-t .crumbs a:focus-visible,.report-right>.bar>.tabs>a:focus-visible{outline-offset:-2px}@media(max-width:1099px){.top:has(.top-t){height:auto;min-height:54px;flex-wrap:wrap;padding-block:8px}.top:has(.top-t) .top-end{flex-wrap:wrap;margin-left:auto}.report-left{width:auto!important}}
@@ -1480,6 +1481,8 @@ def state_form(ctx: Ctx, name: str, line: int, row: dict, ledger: Path,
             f'<textarea name="bloqueo" rows="3"{" data-requerido" if _blank(row.get("blocker")) else ""} placeholder="Ej.: falta una cuenta para reproducirlo">{esc(blocker)}</textarea></label>'
             f'<label class="need-retest">¿Qué se volvió a probar y con qué resultado?<small>Obligatorio para Remediado.</small>{state_current(row.get("retest"))}'
             f'<textarea name="retest" rows="3"{" data-requerido" if row.get("status") != "remediated" else ""} placeholder="Ej.: se repitió el payload tras el parche y devuelve 403">{esc(values.get("retest", ""))}</textarea></label>'
+            f'<label class="need-refuted">¿Qué se probó y qué salió?<small>Obligatorio para Refutado.</small>{state_current(row.get("refutation"))}'
+            f'<textarea name="refutacion" rows="3" placeholder="Ej.: se repitió la petición con otra cuenta y devuelve 403">{esc(values.get("refutacion", ""))}</textarea></label>'
             f'{evidence_block(ctx, name, row, gallery or read_gallery(ledger.parent))}'
             f'<input type="hidden" name="visto" value="{seen}">'
             f'<input type="hidden" name="ficha" value="{state_ticket(ctx, name, line, seen)}">'
@@ -1547,10 +1550,11 @@ def post_state(ctx: Ctx, name: str, line: str, body: bytes, content_type: str = 
     except UnicodeDecodeError:
         return fixed(400, ctx)
     required = ("estado", "corroboracion", "bloqueo", "visto")
-    if any(key not in form for key in required) or any(len(form.get(key, ())) > 1 for key in (*required, "ficha", "retest")):
+    if any(key not in form for key in required) or any(len(form.get(key, ())) > 1 for key in (*required, "ficha", "retest", "refutacion")):
         return fixed(400, ctx)
     values = {key: form[key][0].replace("\r\n", "\n") for key in required}
     values["retest"] = form.get("retest", [""])[0].replace("\r\n", "\n")
+    values["refutacion"] = form.get("refutacion", [""])[0].replace("\r\n", "\n")
     values["ficha"] = form.get("ficha", [""])[0]
     if values["estado"] not in STATUSES:
         return fixed(400, ctx)
@@ -1585,21 +1589,23 @@ def post_state(ctx: Ctx, name: str, line: str, body: bytes, content_type: str = 
                 raise Refusal("invalid_presentation", "")
             previous, updated = set_evidence(ledger_path, row.get("id"), status=values["estado"], corroboration=values["corroboracion"],
                                              blocker=values["bloqueo"], expect=values["visto"], max_bytes=LEDGER_MAX_BYTES,
-                                             images=prepare_images(files), choose=choose, remove=[k[7:] for k in remove], retest=values["retest"], present=present)
+                                             images=prepare_images(files), choose=choose, remove=[k[7:] for k in remove], retest=values["retest"], refutation=values["refutacion"], present=present)
         else:
             previous, updated = set_row(ledger_path, row.get("id"), status=values["estado"],
                                         corroboration=values["corroboracion"], blocker=values["bloqueo"],
-                                        expect=values["visto"], max_bytes=LEDGER_MAX_BYTES, retest=values["retest"])
+                                        expect=values["visto"], max_bytes=LEDGER_MAX_BYTES, retest=values["retest"], refutation=values["refutacion"])
     except Refusal as error:
         current = read_ledger(ctx.root, name)
         current_row = dict(current.rows).get(int(line)) or row
         messages = {"no_corroboration": "Falta corroboración independiente; no se guardó nada.",
                     "no_blocker": "Falta indicar el bloqueo concreto; no se guardó nada.",
                     "no_retest": "Falta la nota de nueva prueba: qué se volvió a probar y con qué resultado; no se guardó nada.",
+                    "no_refutation": "Falta la nota de refutación: qué se probó y qué salió; no se guardó nada.",
                     "not_confirmed": "Sólo un hallazgo Confirmado puede pasar a Remediado; no se guardó nada.",
                     "no_quote": "Falta la cita textual del artefacto (--quote); no se guardó nada.",
                     "quote_not_found": "La cita no aparece en el artefacto; no se guardó nada.",
                     "artifact_unreadable": "No se pudo leer el artefacto dentro del workspace; no se guardó nada.",
+                    "artifact_control": "El artefacto es un archivo de control del workspace (ledger, scope.txt…), no evidencia; no se guardó nada.",
                     "not_unique": "El id no aparece exactamente una vez; no se guardó nada.",
                     "corrupt": "El ledger contiene una línea inválida; no se guardó nada.",
                     "stale": "La fila cambió desde que se abrió; no se guardó nada.",
@@ -2623,7 +2629,8 @@ def detail_page(ctx: Ctx, name: str, row: dict, ledger: Path, line: int,
                    '<a href="#resumen">Resumen</a><a href="#evidencia">Evidencia y corroboración</a><a href="#registro">Registro</a>'
                    f'<a href="#comentarios">Comentarios</a></nav><div class="{panels_class}">{summary_block}'
                    f'<section id="evidencia"><h2>Evidencia</h2>{evidence}{captures_section(name, row, gallery, ledger.parent)}<h2>Corroboración</h2>{field_text(row.get("corroboration"))}'
-                   + (f'<h2>Nueva prueba</h2>{field_text(row.get("retest"))}' if present(row.get("retest")) else "") +
+                   + (f'<h2>Nueva prueba</h2>{field_text(row.get("retest"))}' if present(row.get("retest")) else "")
+                   + (f'<h2>Refutación</h2>{field_text(row.get("refutation"))}' if present(row.get("refutation")) else "") +
                    f'<h2>Pasos para reproducir</h2>{repro}</section>{registry_block}'
                    f'{comments_section(ctx, name, line, row, reason, editing)}</div>')
     if editing:
@@ -3810,6 +3817,8 @@ def respond(method: str, path: str, query: str, headers: dict[str, str], ctx: Ct
     ctx = dataclasses.replace(ctx, theme=theme_cookie(h), bar=bar_cookie(h), back=path + (f"?{query}" if query else ""))
     if method == "POST":
         if h.get("sec-fetch-site", "same-origin") != "same-origin":
+            return fixed(403, ctx)
+        if h.get("origin", f"http://127.0.0.1:{ctx.port}") != f"http://127.0.0.1:{ctx.port}":  # a browser without Sec-Fetch-* still sends Origin (`null` included)
             return fixed(403, ctx)
         if write_path and ctx.too_long:
             return too_big(ctx, body_limit(path, h.get("content-type", "")))
@@ -5758,20 +5767,20 @@ def selftest_reports(ok, tmp: Path) -> None:
     ac1_ids = {r.get("id", r["title"]) for r in included(ac1_rows)}
     ok("REQ-RPT-046", ac1_ids == {"F-BASE-A", "F-BASE-B", "Missing id", "F-BASE-MIN", "F-BASE-HOSTILE"}, "021-AC1 rich fixture includes exactly its intended rows")
     ac1_hashes = {
-        "tecnico/es/ricas/sin-borrador": ("91664e77d74d94623937d7d7afc2cade17b693ffca5ec79f58bf2e4e10da96a9", "c7aeac16427d345b9bfb1ca3641144a0e1ca6edd24de34f1acff4fd1cb545a76"),
-        "tecnico/es/ricas/borrador": ("9f42ffb5ed27435119a1034070417cc9e13bfca68d8051b2dde4d89523111395", "5c4583f0e1670aa08635b1e282caa3d87ed89caef891e259f562af7b165e5f24"),
+        "tecnico/es/ricas/sin-borrador": ("1f880ee9067664aebab83050c61a27c3282b35a3f291e2a53d4c976d4f5cd167", "c7aeac16427d345b9bfb1ca3641144a0e1ca6edd24de34f1acff4fd1cb545a76"),
+        "tecnico/es/ricas/borrador": ("cab994ebc8bb09f552117b10ff226428054e294a0bfd6a23e02f95aee1843fec", "5c4583f0e1670aa08635b1e282caa3d87ed89caef891e259f562af7b165e5f24"),
         "tecnico/es/vacias/sin-borrador": ("56e181996fa1af93f87042d2415b01c0b00848c336a7587ded02097ac327248c", "c94732dc6556eed0d7a234ee350804504961c8e570cbaa5ffd2a87ad50690ab6"),
         "tecnico/es/vacias/borrador": ("4ceb597c47eafc95dd18bbcb5c750e0424142725deea46b9dc976ebef27117a7", "ac8642914aca9cad8ef724b2c1220cc8dcd0da7c4d3afbf0454e4d534260fdbd"),
-        "tecnico/en/ricas/sin-borrador": ("b23c43b1890c9f2886c544b57abd23000a339860ee1a3464a8e72336a97cc71f", "f809577c8ea472a0d596981125dc1a71685729c8500e479f4c1a1f6c25c1f824"),
-        "tecnico/en/ricas/borrador": ("d7d7aab4328c613543aa16ae2cf324b74e185ed94f1a3c9f7bc25e2d526c0cfb", "198334938ba65f3e9b9ab0d969e41177de071892feab13811404876ea3af50b9"),
+        "tecnico/en/ricas/sin-borrador": ("2b373f3635439bf15e14386d9ef7dc9b1c6f330ce459fe0369905b4f3085311d", "f809577c8ea472a0d596981125dc1a71685729c8500e479f4c1a1f6c25c1f824"),
+        "tecnico/en/ricas/borrador": ("1dc6e87b8fe9e10d97055a709878761b15904cd20a5d13f0333158d8fc602c76", "198334938ba65f3e9b9ab0d969e41177de071892feab13811404876ea3af50b9"),
         "tecnico/en/vacias/sin-borrador": ("092d8bf54422eeabcec60d1af0a0f5e54c9bcb13ba4f2dbcaeddb9d9b42ff7e9", "bf350e357665c0f88e325fd5d0fc58f7fb44771c9d521e2608587d36d0a637c4"),
         "tecnico/en/vacias/borrador": ("2f0852655fde5d17ab37400c1b9a097909265d92d02716a90b05d12f22faee88", "e5fd3f67518a840ed070cbfeef3f94494030f1765f839a980d068afee1001290"),
-        "ejecutivo/es/ricas/sin-borrador": ("cba16000ba6ddc4519a3c8daae88ac206ca01989317ff79f2241bd2f38c3646e", "34a2aab8ec6bcaa81ab6591b331ef06dd9496a29dfddde71ea45aa19f060f7dd"),
-        "ejecutivo/es/ricas/borrador": ("3e51ac6a12c01f2a001a5aebeaea23675a5b7f9a22de4352efd8cf6a0a9edf81", "4ac130152dc57414a79bee3ef7b35d1beb366e12b43204c6391edc7954381044"),
+        "ejecutivo/es/ricas/sin-borrador": ("7c057862a802a7b0fe71612973ef8384aa576ebd4417e0af73e4cb66c8b6cc2d", "34a2aab8ec6bcaa81ab6591b331ef06dd9496a29dfddde71ea45aa19f060f7dd"),
+        "ejecutivo/es/ricas/borrador": ("eb2ebe8d2ba8757d78973df0ea8166cd7d36b40b2ad16438f8c73c96d566922f", "4ac130152dc57414a79bee3ef7b35d1beb366e12b43204c6391edc7954381044"),
         "ejecutivo/es/vacias/sin-borrador": ("55cf4c4222e839a97ac780d32cd287860a3ece1a4227a0a0401cff7ddc801b9a", "f7bcd619083a61cf39fc7943e8114a35d2d5095c670b3a08ddbe095f26863897"),
         "ejecutivo/es/vacias/borrador": ("1f9d08387c10dde77c67e42d7bff18bb1d51adcfb152df387bbca6cd02037f2d", "3b77bb214b02a2591fd4380b2fb6efd411da833469e7392fbeb36018780b5525"),
-        "ejecutivo/en/ricas/sin-borrador": ("bb27f6314fce91581bc5e5384f4d956e4464f90b255b8f85090a527db58dd6bb", "098f7e90747addab8b8f533898c8ce25a99bd52733feca21f2ee2088f0f0aa3c"),
-        "ejecutivo/en/ricas/borrador": ("60da01d33334411d18d3f76599ee79e340826ef3516c2d8f4208b968c40456ca", "8cd3ed2d168243772cbf482063bb5288f3d6dcb4424419a40c5d9db3e2e44640"),
+        "ejecutivo/en/ricas/sin-borrador": ("0f7985356b6825295e3edc23a6db24be29bc86033c5f18ffe7ec0dea50a53cce", "098f7e90747addab8b8f533898c8ce25a99bd52733feca21f2ee2088f0f0aa3c"),
+        "ejecutivo/en/ricas/borrador": ("69a3b20759c414f38128953b320d90e5f20b7bcff5810c2c77479d188292b228", "8cd3ed2d168243772cbf482063bb5288f3d6dcb4424419a40c5d9db3e2e44640"),
         "ejecutivo/en/vacias/sin-borrador": ("e9ac29ab809a1715a5965a9de130ca76ab575f3a25431182cb7242fe54a40902", "850a73fce13f21165a5a0c6e4188f766274cb4fac01fec5a659a9ff545c8c34f"),
         "ejecutivo/en/vacias/borrador": ("69c8c21439cbb3d4a2752fe6a44d236d2694729ec1182278839f7e134da30f3f", "ca4b7db75d554aa134d0df47130dff741ed5114abb3aa5f776934def37a72168"),
     }
@@ -7608,7 +7617,7 @@ def selftest_remediated_web(ok, tmp: Path) -> None:
     ok("REQ-RPT-018", re.search(r'<input type="radio" name="estado" value="remediated"[^>]*> Remediado</label>', page)
        and re.search(r'<label class="need-retest">[^<]*<small>[^<]*</small>.*?<textarea name="retest"', page, re.S)
        and "#estado form:has(input[value=remediated]:checked) .need-retest{display:grid}" in page
-       and "#estado .need-confirmed,#estado .need-blocked,#estado .need-retest{display:none}" in page,
+       and "#estado .need-confirmed,#estado .need-blocked,#estado .need-retest,#estado .need-refuted{display:none}" in page,
        "the state form has the Remediado radio and the retest textarea shown only with it chosen (:has)")
     before = ledger.read_bytes()
     r_none, r_blank = post(1, "remediated"), post(1, "remediated", retest="  ")
@@ -7662,6 +7671,60 @@ def selftest_remediated_web(ok, tmp: Path) -> None:
        "excluded rows go in the «Fuera del reporte (n)» tab and its panel with a line saying why, id, link and reason; no loose <ul>")
     make_workspace(root, "P", [{"id": "F-1", **base, "status": "confirmed", "corroboration": "sig"}])
     ok("REQ-RPT-021", "Fuera del reporte" not in request("/w/P/reporte")[2], "with nothing excluded the details does not appear")
+
+
+def selftest_refutation_coverage_web(ok, tmp: Path) -> None:
+    """Spec 031: the refutation note in the state form (AC5, AC6)."""
+    urlencode = urlencode_seq
+    root = tmp / "cov"
+    base = {"title": "t", "severity": "high", "target": "x"}
+    make_workspace(root, "R", [
+        {"id": "F-1", **base, "status": "triaged"},
+        {"id": "F-2", **base, "status": "refuted", "refutation": "OLD-NOTE-CANARY"},
+        {"id": "F-3", **base, "status": "refuted"},
+        {"id": "F-4", **base, "status": "triaged"}])
+    ctx = Ctx(root, 4991, True)
+    ledger = root / "engagements" / "R" / "findings.jsonl"
+    row_of = lambda n: dict(read_ledger(root, "R").rows)[n]
+
+    def request(path, query="", method="GET", body=b"", name_ctx=ctx, extra=None):
+        status, headers, answer = respond(method, path, query, {"Host": f"127.0.0.1:{name_ctx.port}", "Sec-Fetch-Site": "same-origin", **(extra or {})}, name_ctx, body)
+        return status, {k.lower(): v for k, v in headers}, answer.decode("utf-8", "replace")
+
+    def post(n, estado, raw_extra="", **fields):
+        seen = fingerprint(row_of(n))
+        values = {"estado": estado, "corroboracion": "", "bloqueo": "", "visto": seen, "ficha": state_ticket(ctx, "R", n, seen), **fields}
+        return request(f"/w/R/f/{n}/estado", method="POST", body=urlencode(values).encode() + raw_extra.encode())
+
+    # ---- REQ-RPT-075: the refutation note in the web
+    page_text = request("/w/R/f/1")[2]
+    ok("REQ-RPT-075", re.search(r'<label class="need-refuted">[^<]*<small>[^<]*</small>.*?<textarea name="refutacion"', page_text, re.S)
+       and "#estado form:has(input[value=refuted]:checked) .need-refuted{display:grid}" in page_text
+       and "#estado .need-confirmed,#estado .need-blocked,#estado .need-retest,#estado .need-refuted{display:none}" in page_text,
+       "the state form has the refutacion textarea shown only with Refutado chosen (:has)")
+    before = ledger.read_bytes()
+    r_none, r_blank = post(1, "refuted"), post(1, "refuted", refutacion="  ")
+    ok("REQ-RPT-075", r_none[0] == r_blank[0] == 422 and "nota de refutación" in r_none[2] and ledger.read_bytes() == before,
+       "refuted without a note, or a blank one, is 422 in Spanish and writes nothing")
+    ok("REQ-RPT-075", post(1, "refuted", refutacion="x", raw_extra="&refutacion=y")[0] == 400 and ledger.read_bytes() == before,
+       "a repeated refutacion is 400 and writes nothing")
+    ok("REQ-RPT-075", post(4, "hypothesis", refutacion="IGNORED")[0] == 303 and "refutation" not in row_of(4),
+       "a refutacion sent with another target status is not written")
+    seen_2 = fingerprint(row_of(2))
+    old_body = urlencode({"estado": "triaged", "corroboracion": "", "bloqueo": "", "visto": seen_2, "ficha": state_ticket(ctx, "R", 2, seen_2)}).encode()
+    ok("REQ-RPT-075", request("/w/R/f/2/estado", method="POST", body=old_body)[0] == 303, "a body without refutacion is still accepted for another status")
+    ok("REQ-RPT-075", post(1, "refuted", refutacion="se repitió con otra cuenta: 403")[0] == 303 and row_of(1)["status"] == "refuted"
+       and row_of(1)["refutation"] == "se repitió con otra cuenta: 403", "refuted with a note is 303 and stored")
+    detail = request("/w/R/f/1")[2]
+    ok("REQ-RPT-075", "<h2>Refutación</h2>" in detail and "se repitió con otra cuenta: 403" in detail and "<h2>Refutación</h2>" not in request("/w/R/f/4")[2],
+       "the detail shows the refutation note only on a row that has one")
+    seen_3 = fingerprint(row_of(3))
+    old_refuted = request("/w/R/f/3")[2]
+    resaved = post(3, "refuted")
+    ok("REQ-RPT-075", "sin nota de refutación" in old_refuted and "sin nota de refutación" in request("/w/R/")[2] and resaved[0] == 303
+       and "sin nota de refutación" not in request("/w/R/f/1")[2], "an old refuted row without a note is readable, marked, and can be saved again as refuted")
+    ok("REQ-RPT-075", "sin nota de refutación" not in request("/w/R/reporte")[2], "the mark is not a report gap: the report page does not list refuted rows")
+
 
 
 def selftest_no_js_fixes(ok, tmp: Path) -> None:
@@ -9348,6 +9411,55 @@ def selftest_gallery_web(ok, tmp: Path) -> None:
        f"the detail tabs keep their sections and the page CSS stays under 100000 bytes ({len(CSS.encode())})")
 
 
+def selftest_auditoria_web(ok, tmp: Path) -> None:
+    """Audit 2026-12-10: a foreign Origin on any POST, and the artifacts the status form refuses."""
+    root = tmp / "auditoria"
+    row = {"id": "F-1", "title": "t", "severity": "high", "status": "hypothesis", "target": "x", "corroboration": "second signal",
+           "evidence": {"command": "c", "artifact": "prueba.txt", "quote": "uid=0(root)"}}
+    ws_dir = make_workspace(root, "A", [row])
+    (ws_dir / "prueba.txt").write_text("uid=0(root)\n")
+    ctx = Ctx(root, 4991, True)
+    ledger = ws_dir / "findings.jsonl"
+
+    def post(path, extra=None, body=b""):
+        status, headers, answer = respond("POST", path, "", {"Host": f"127.0.0.1:{ctx.port}", **(extra or {})}, ctx, body)
+        return status, {k.lower(): v for k, v in headers}, answer.decode("utf-8", "replace")
+
+    def state(evidence, extra=None):
+        current = {**row, "evidence": evidence}
+        ledger.write_text(json.dumps(current) + "\n")
+        seen = fingerprint(current)
+        body = urlencode({"estado": "confirmed", "corroboracion": "", "bloqueo": "", "refutacion": "", "visto": seen,
+                          "ficha": state_ticket(ctx, "A", 1, seen)}).encode()
+        before = ledger.read_bytes()
+        status, _, page = post("/w/A/f/1/estado", extra, body)
+        return status, page, ledger.read_bytes() == before
+
+    own = f"http://127.0.0.1:{ctx.port}"
+    origins = [("sin Origin", {}, False), ("Origin propio", {"Origin": own}, False), ("Origin null", {"Origin": "null"}, True),
+               ("Origin ajeno", {"Origin": "http://evil.example"}, True), ("Origin localhost", {"Origin": f"http://localhost:{ctx.port}"}, True),
+               ("Origin de otro puerto", {"Origin": "http://127.0.0.1:1"}, True),
+               ("Origin ajeno con Sec-Fetch-Site same-origin", {"Origin": "null", "Sec-Fetch-Site": "same-origin"}, True)]
+    results = []
+    for label, extra, rejected in origins:
+        tokenless = [post(path, extra, b"tema=claro&volver=%2F" if path == "/tema" else b"") for path in ("/tema", "/barra", "/actualizar")]
+        tokened = state(row["evidence"], extra)
+        results.append((label, rejected, [r[0] for r in tokenless], tokened[0], tokened[2]))
+        good = (all(r[0] == 403 and "set-cookie" not in r[1] for r in tokenless) and tokened[0] == 403 and tokened[2]) if rejected else \
+               (all(r[0] != 403 for r in tokenless) and tokened[0] == 303)
+        ok("REQ-RPT-084", good, f"POST with {label}: " + ("403 on /tema, /barra, /actualizar and the status route, nothing written" if rejected else "today's answer, not a 403"))
+
+    for label, evidence, fragment in (("`.`", {"artifact": ".", "quote": "uid=0(root)"}, "No se pudo leer el artefacto"),
+                                      ("`/`", {"artifact": "/", "quote": "uid=0(root)"}, "No se pudo leer el artefacto"),
+                                      ("una carpeta", {"artifact": "evidence", "quote": "uid=0(root)"}, "No se pudo leer el artefacto"),
+                                      ("el propio ledger", {"artifact": "findings.jsonl", "quote": "F-1"}, "archivo de control"),
+                                      ("scope.txt", {"artifact": "scope.txt", "quote": (ws_dir / "scope.txt").read_text().split()[0]}, "archivo de control"),
+                                      (".gekko-web/", {"artifact": ".gekko-web/comentarios.jsonl", "quote": "x"}, "archivo de control")):
+        status, page, unchanged = state(evidence)
+        ok("REQ-LED-016", status == 422 and fragment in page and unchanged, f"the status form with {label} as artifact is 422 in Spanish ({fragment!r}), not a 500, and writes nothing")
+    ok("REQ-RPT-007", esc("a\u061cb\U000e0041c\U000e007fd") == "a\ufffdb\ufffdc\ufffdd" and esc("á b") == "á b", "U+061C and U+E0000-E007F are replaced like the other invisible formatting characters; accents stay")
+
+
 def cmd_selftest() -> None:
     global LEDGER_MAX_BYTES
     import socket, tempfile, shutil
@@ -9364,7 +9476,7 @@ def cmd_selftest() -> None:
 
     def state_body(ctx: Ctx, name: str, line: int, row: dict, **fields) -> bytes:
         seen = fingerprint(row)
-        values = {"estado": row.get("status", "hypothesis"), "corroboracion": "", "bloqueo": "",
+        values = {"estado": row.get("status", "hypothesis"), "corroboracion": "", "bloqueo": "", "refutacion": "nota de prueba",
                   "visto": seen, "ficha": state_ticket(ctx, name, line, seen), **fields}
         return urlencode(values).encode()
 
@@ -9497,7 +9609,7 @@ def cmd_selftest() -> None:
                "invalid UTF-8 and oversized state requests are refused without writing")
             stale_row = dict(read_ledger(root_state, "ws").rows)[1]
             stale_form = state_body(ctx_state, "ws", 1, stale_row, estado="refuted")
-            set_row(state_dir / "findings.jsonl", "F-1", status="refuted")
+            set_row(state_dir / "findings.jsonl", "F-1", status="refuted", refutation="nota de prueba")
             stale_response = view(ctx_state, "/w/ws/f/1/estado", method="POST",
                                   extra={"Sec-Fetch-Site": "same-origin"}, body=stale_form)
             ok("REQ-RPT-020", stale_response[0] == 409 and "cambió" in stale_response[2]
@@ -9649,7 +9761,7 @@ def cmd_selftest() -> None:
                and "#estado form:has(input[value=needs_validation]:checked) .need-blocked{display:grid}" in has_rules
                and "#estado form:has(input[value=remediated]:checked) .need-retest{display:grid}" in has_rules
                and "Obligatorio para Remediado." in simple_form
-               and "#estado .need-confirmed,#estado .need-blocked,#estado .need-retest{display:none}" in has_rules,
+               and "#estado .need-confirmed,#estado .need-blocked,#estado .need-retest,#estado .need-refuted{display:none}" in has_rules,
                "UI-r5 estado: one labelled field per requirement with a hint, no actual/nueva lines, the current value as escaped element text under the label (never in an attribute), the fields shown by :has() only inside @supports")
             invisible_ctx = Ctx(root_state, 4998, True)
             invisible_row = {"id": "F-1", "status": "hypothesis"}
@@ -9681,11 +9793,11 @@ def cmd_selftest() -> None:
                 cli_ledger = root_state / f"cli-{state}.jsonl"
                 cli_ledger.write_text(json.dumps(matrix_row) + "\n")
                 matrix_body = state_body(matrix_ctx, "matrix", 1, matrix_row, estado=state,
-                                         corroboracion="signal", bloqueo="blocked", retest="retested")
+                                         corroboracion="signal", bloqueo="blocked", retest="retested", refutacion="tested")
                 web_code = view(matrix_ctx, "/w/matrix/f/1/estado", method="POST", body=matrix_body)[0]
                 cli_result = subprocess.run([sys.executable, str(HERE / "findings.py"), "set", "--ledger",
                                              str(cli_ledger), "--id", "F-1", "--status", state,
-                                             "--corroboration", "signal", "--blocker", "blocked", "--retest", "retested"],
+                                             "--corroboration", "signal", "--blocker", "blocked", "--retest", "retested", "--refutation", "tested"],
                                             capture_output=True, text=True)
                 matrix_codes.append(web_code == 303 and cli_result.returncode == 0
                                     and {k: v for k, v in dict(read_ledger(root_state, "matrix").rows)[1].items()
@@ -10734,6 +10846,7 @@ def cmd_selftest() -> None:
             selftest_spec029(ok, tmp)
             selftest_gallery_web(ok, tmp)
             selftest_remediated_web(ok, tmp)
+            selftest_refutation_coverage_web(ok, tmp)
             selftest_page_script(ok, tmp)
             selftest_no_js_fixes(ok, tmp)
             selftest_comment_images_web(ok, tmp)
@@ -10743,6 +10856,7 @@ def cmd_selftest() -> None:
             selftest_brand_choice_web(ok, tmp)
             selftest_brand_library_web(ok, tmp)
             selftest_client_logo_web(ok, tmp)
+            selftest_auditoria_web(ok, tmp)
         finally:
             for s in servers:
                 if isinstance(s, subprocess.Popen):
