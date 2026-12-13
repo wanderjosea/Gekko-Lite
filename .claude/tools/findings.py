@@ -628,9 +628,9 @@ def _hand_over(fd: int, ws_uid: int, ws_gid: int) -> None:
             raise Refusal("not_regular", f"cannot hand a new file over to the workspace's owner: {error.strerror}") from error
 
 
-def _web_parent(workspace: Path, parts: tuple[str, ...], create: bool) -> tuple[int, int, int]:
+def _web_parent(workspace: Path, parts: tuple[str, ...], create: bool, read_owner: int | None = None) -> tuple[int, int, int]:
     """(fd of the directory holding parts[-1], workspace uid, workspace gid), walked by dir_fd with O_NOFOLLOW so no
-    component is a followed link. Directories made here are 0700 and the workspace owner's."""
+    component is a followed link. Directories made here are 0700 and the workspace owner's. `read_owner`: see web_open."""
     directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     dir_fd = os.open(workspace, directory)
     try:
@@ -648,7 +648,7 @@ def _web_parent(workspace: Path, parts: tuple[str, ...], create: bool) -> tuple[
             dir_fd = next_fd
             if created:
                 _hand_over(dir_fd, info.st_uid, info.st_gid)
-            elif not owner_ok(os.fstat(dir_fd).st_uid, os.geteuid(), info.st_uid):
+            elif not owner_ok(uid := os.fstat(dir_fd).st_uid, os.geteuid(), info.st_uid) and uid != read_owner:
                 raise Refusal("not_regular", f"{part} belongs to neither the effective user nor the workspace's owner")
         return dir_fd, info.st_uid, info.st_gid
     except BaseException:
@@ -656,15 +656,21 @@ def _web_parent(workspace: Path, parts: tuple[str, ...], create: bool) -> tuple[
         raise
 
 
-def web_open(workspace: Path, parts: tuple[str, ...], flags: int) -> int:
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+
+
+def web_open(workspace: Path, parts: tuple[str, ...], flags: int, read_owner: int | None = None) -> int:
     """Open workspace/<parts> for the report module and the CLI: never through a symlink, never blocking on a FIFO,
     only a regular file (REQ-RPT-034). With O_DIRECTORY, open the directory itself. Missing directories are made 0700
     when `flags` has O_CREAT; the file is born 0600. What is created is the workspace owner's; what exists must be
-    owned by the effective user or the workspace's owner."""
+    owned by the effective user or the workspace's owner. `read_owner` (spec 042, REQ-RPT-088): one more accepted owner
+    of each folder and of the file, only for a read; the report module's evidence views pass 0 (the rootful toolbox)."""
+    if read_owner is not None and flags & _WRITE_FLAGS:
+        raise ValueError("read_owner is only for a read: no write, create, append or truncate flag")
     try:
         if flags & os.O_DIRECTORY:
-            return _web_parent(workspace, (*parts, ""), bool(flags & os.O_CREAT))[0]
-        dir_fd, ws_uid, ws_gid = _web_parent(workspace, parts, bool(flags & os.O_CREAT))
+            return _web_parent(workspace, (*parts, ""), bool(flags & os.O_CREAT), read_owner)[0]
+        dir_fd, ws_uid, ws_gid = _web_parent(workspace, parts, bool(flags & os.O_CREAT), read_owner)
         try:
             try:  # look before opening: a planted device node, FIFO or socket is never opened (the fstat below stays for a swap after this)
                 if not stat.S_ISREG(os.stat(parts[-1], dir_fd=dir_fd, follow_symlinks=False).st_mode):
@@ -678,7 +684,7 @@ def web_open(workspace: Path, parts: tuple[str, ...], flags: int) -> int:
                     raise Refusal("not_regular", f"{workspace / Path(*parts)} is not a regular file")
                 if created:
                     _hand_over(fd, ws_uid, ws_gid)
-                elif not owner_ok(info.st_uid, os.geteuid(), ws_uid):
+                elif not owner_ok(info.st_uid, os.geteuid(), ws_uid) and info.st_uid != read_owner:
                     raise Refusal("not_regular", f"{workspace / Path(*parts)} belongs to neither the effective user nor the workspace's owner")
             except BaseException:
                 os.close(fd)

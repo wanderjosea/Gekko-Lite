@@ -202,6 +202,48 @@ A local web server to view the findings of **all** workspaces under the root: wo
   comments too. Comments remain internal notes (never in the report, the chat or the Provider). The report
   page warns before leaving with an unsaved draft (`beforeunload`, a single hash-pinned script; an aid, not a
   control) and lists under "Outside the report (N)" the confirmed or remediated findings that the report leaves out, with the reason.
+- **Cobertura (specs 031 and 032):** `/w/<name>/cobertura` puts each `scope.txt` line in one of three states: «Sin tocar»
+  (untouched), «Tocado, sin hallazgos» (touched, no findings) or «Con hallazgos» (with findings), with how many Pi commands
+  named it and when the last one was. Findings come from the ledger; commands from the `.jsonl` files in
+  `engagements/<ws>/.pi-sessions/` (the model's and your `!command` inside Pi), from which only a number and a date are taken.
+  «Touched» means «a command named it», not «the command reached it» or «it was tested in depth»; what you type outside Pi is
+  not seen, nor nmap ranges or wildcards, nor targets inside a script. **The model can write those files**: it is a view of
+  what the workspace says, not proof. The read is capped (16 MiB per file, 64 MiB in total, 1 000 files, 8 MiB per line)
+  with a 2 s wall-clock deadline per visit, goes newest to oldest and says «Conteo parcial» (partial count) past them.
+- **Mapa (specs 035 and 039):** `/w/<name>/mapa` draws the `scope.txt` assets and the IPv4 addresses that appeared in the
+  **output** of the workspace's Pi commands (same sessions and caps as «Cobertura», plus 16 MiB of output text per visit):
+  «visto desde» (seen from) which asset the command named, and each out-of-scope address as «Visto, fuera del alcance» or
+  «Intento no ejecutado» (Pi did not run a command that named it: guard block, abort or invalid arguments). «Inside» and
+  «outside» are decided the way the guard reads `scope.txt`: a line it ignores (trailing dot, `/33`, IPv6, a name) does not
+  count and is marked. Each address carries the command and output line that printed it («Línea») and a tag from a closed
+  list: `Target Network (scope)`, `KB Reference` (printed only by reads of the repo's `kb/`) or `Unclassified (out of
+  scope)`; Lite keeps no network record, so it never claims an address is your VPN, toolbox or host. **It proves
+  nothing:** an address is target content (or written by the model), may belong to a third party or to you, and nobody
+  checked it is reachable. **It does not write the scope** and has no button: to add one, write it in `scope.txt` yourself;
+  with Pi open the guard asks you to confirm each added host, and a client engagement first needs a written
+  re-authorization.
+- **Grafo (spec 036):** `/w/<name>/grafo` draws which finding each finding derives from: the `scope.txt` lines with their
+  «Cobertura» state, the «Mapa» addresses seen from them and the ledger's findings by chain level and status. Edges come
+  from the optional `derived_from` field, recorded with `findings.py add|set --derived-from <id>` (the id of a finding in
+  the same ledger, present once, no cycles) when a finding was only possible because of an earlier one. **It proves
+  nothing:** the model or the operator writes the derivation; a hand-written row with a missing, repeated or cyclic parent
+  shows as a root with a mark. Each finding node shows its severity (in its colour) and, if its `cwe` is in a short fixed
+  map, the class (RCE, SQLi, XSS…), and links to its page. The drawing is capped (30 nodes per column, 6 levels); the
+  «Cadenas de hallazgos» and «Activos» tables are the source. Read-only: its only form is a GET filter of «Cadenas» by
+  status, severity and text, which does not filter the drawing.
+- **Matriz (spec 037):** `/w/<name>/matriz` puts the `scope.txt` lines (and, apart, the hosts «fuera del alcance
+  declarado») in rows and the techniques in columns; each cell shows the strongest status of that asset's findings with
+  that technique, how many and a link to each (up to 5), and «Probado y descartado» when all are refuted. The technique is
+  the optional ledger field `technique`, the name of a `kb/techniques/` entry without `.md`, recorded with
+  `findings.py add|set --technique <name>` (only the shape is checked; a column without a KB entry says «no está en la
+  KB»). **An empty cell says nothing about the asset:** only that the ledger has no finding there. A technique confirmed on
+  one asset and empty on its neighbours is the next thing to try. Read-only, no form.
+- **Full evidence (spec 042):** in the detail's «Evidencia», one folded block per file the finding names: the artifact and
+  each `scripts/…` of its command, with path, size and sha256 (and whether it matches the one recorded when confirming).
+  Text up to 64 KiB shows there; anything larger, anything under `loot/` and a file with hard links only after a click on
+  its view (`…/f/<n>/evidencia/<k>`, up to 2 MiB); a binary, only its metadata. It is untrusted content: shown escaped,
+  never run, never sent to the Provider or the report. What the model writes from the toolbox (root) is shown too; a
+  root `0600` file says «no se pudo abrir dentro del workspace».
 - Tests: `bash tools/report-test.sh` (ledger + module) and `bash tools/ws-test.sh` (launcher).
 
 ## 5. Toolbox mode
