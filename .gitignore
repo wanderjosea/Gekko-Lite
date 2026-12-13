@@ -53,3 +53,6 @@ toolbox/node_modules
 
 # un `npm install` en la raíz tampoco se versiona: el repo no tiene paso de instalación
 /node_modules/
+
+# Spec 041: sources for @agent-knowledge-curator left from the report module; never published
+/docs/kb-inbox/

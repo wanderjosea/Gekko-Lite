@@ -9,6 +9,8 @@ entries, written from their own work, and sanitised of any target data.
 
 Entries are written for agents to consume: terse, command-first, placeholders
 instead of real hosts or credentials. Start from `_template.md`.
+From the report module, «KB» → «Agregar a la KB» leaves a source in the gitignored
+`docs/kb-inbox/` (never in `kb/`); hand that path to `@agent-knowledge-curator`, then delete it.
 
 ## Categories
 - `tools/` — one file per tool or toolset (flags, invocation, gotchas)

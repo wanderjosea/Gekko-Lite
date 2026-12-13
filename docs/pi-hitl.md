@@ -238,6 +238,13 @@ A local web server to view the findings of **all** workspaces under the root: wo
   `findings.py add|set --technique <name>` (only the shape is checked; a column without a KB entry says «no está en la
   KB»). **An empty cell says nothing about the asset:** only that the ledger has no finding there. A technique confirmed on
   one asset and empty on its neighbours is the next thing to try. Read-only, no form.
+- **KB (spec 041):** «KB» in the bar opens `/kb` (from a workspace, `/w/<name>/kb`, which keeps you in it): the entries
+  of the module repo's `kb/` by category, a search (`?q=`, also in the text) and each entry as Markdown of a fixed subset
+  (no scripts; external links can be clicked and leave the module). An entry marked `sensitive` opens only with
+  «Mostrar». «Agregar a la KB» does not write to `kb/`: it leaves the text in `docs/kb-inbox/<date>-<hex>.md` (ignored
+  by git, 0600) for you to hand to `@agent-knowledge-curator`, and refuses it if it looks like engagement data (IPs
+  outside the documentation ranges, workspace names, scope assets, hashes, credentials with a value, `engagements/`
+  paths). Once curated, delete the source.
 - **Full evidence (spec 042):** in the detail's «Evidencia», one folded block per file the finding names: the artifact and
   each `scripts/…` of its command, with path, size and sha256 (and whether it matches the one recorded when confirming).
   Text up to 64 KiB shows there; anything larger, anything under `loot/` and a file with hard links only after a click on
