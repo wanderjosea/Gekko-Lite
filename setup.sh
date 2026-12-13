@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bootstrap Pi 1.5.0 y el perfil Gekko HITL para esta cuenta de operador.
+# Bootstrap Pi 1.10.0 y el perfil Gekko HITL para esta cuenta de operador.
 # Re-ejecutable. Gekko posee el provider `provider`, el alias sub-128k y subagents.json;
 # respalda (.bak) cualquier archivo que cambie y deja otros providers intactos.
 # Perfil de pi-hitl.sh: provider `provider` + el modelo GEKKO_MODEL (obligatorio), contexto 256k
@@ -7,7 +7,7 @@
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-pi_version_required="1.5.0"
+pi_version_required="1.10.0"
 cfg_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 env_file="$repo_root/.gekko-state/env"
 model="${GEKKO_MODEL:-}"
@@ -52,7 +52,7 @@ if [ "$(node -p 'process.features.typescript' 2>/dev/null)" = false ]; then
 fi
 [ "${GEKKO_SETUP_CHECK_ONLY:-}" = 1 ] && { say "prerequisitos OK (check-only)"; exit 0; }
 
-# Pi fijado en 1.5.0 (versión fijada).
+# Pi fijado en 1.10.0 (versión fijada).
 if ! command -v pi >/dev/null 2>&1 || [ "$(pi_ver)" != "$pi_version_required" ]; then
   say "instalando @earendil-works/pi-coding-agent@$pi_version_required"
   npm install -g --ignore-scripts "@earendil-works/pi-coding-agent@$pi_version_required"
@@ -137,7 +137,7 @@ for pname, pdef in toolbox.items():
     catalog = []
     for m in pdef.get("models", []):
         if isinstance(m, dict) and m.get("id"):
-            e = dict(m); e["contextWindow"], e["maxTokens"] = limits(e["id"]); e.setdefault("input", ["text"])  # pi 1.5.0 requiere input en cada modelo
+            e = dict(m); e["contextWindow"], e["maxTokens"] = limits(e["id"]); e.setdefault("input", ["text"])  # pi 1.10.0 requiere input en cada modelo
             catalog.append(e)
     if not any(m["id"] == model for m in catalog):   # el modelo elegido existe en cada provider
         cw, mt = limits(model)

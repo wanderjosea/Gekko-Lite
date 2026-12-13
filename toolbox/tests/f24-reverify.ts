@@ -1,7 +1,7 @@
-// RUN (needs @sinclair/typebox, which shell-session.ts imports at load):
+// RUN (needs typebox, which shell-session.ts imports at load):
 //   cd toolbox && ln -sfn <your-pi-install>/node_modules node_modules \
 //     && node --experimental-strip-types tests/<this-file> ; rm -f node_modules
-// e.g. <your-pi-install> = ~/.pi/agent/install/releases/1.5.0 . Real tmux required; no model, no network.
+// e.g. <your-pi-install> = ~/.pi/agent/install/releases/1.10.0 . Real tmux required; no model, no network.
 // MODEL-INDEPENDENT tests closing the two gaps the Stop-hook flagged:
 //  (A) F24 — session_read re-verifies ours() on EVERY poll iteration: a server restart MID-POLL that
 //      recycles our pane id must fail CLOSED (staleSession) and NEVER leak the stranger's pane output.

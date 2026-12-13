@@ -15,7 +15,7 @@ a security boundary and must not be confused with the contained toolbox.
 - Git, Node.js, npm, tmux and the Pi agent.
 
 **Shortcut (new box):** from the repo root, `./setup.sh` gets everything ready — it
-detects the config dir (`PI_CODING_AGENT_DIR` or `~/.pi/agent`), pins Pi to 1.5.0,
+detects the config dir (`PI_CODING_AGENT_DIR` or `~/.pi/agent`), pins Pi to 1.10.0,
 installs the extensions (pi-subagents + modealias) and configures `models.json`,
 `modealias.json` and `subagents.json` (foreground/background slots at one, subagents
 foreground-only and nested delegation disabled). It leaves other providers intact and

@@ -1242,7 +1242,7 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
     const root = join(import.meta.dirname, "..");
     const tmp = mkdtempSync(join(tmpdir(), "gekko-cfg-"));
     const bin = join(tmp, "bin"); mkdirSync(bin);
-    for (const [n, out] of [["node", "v22.19.0"], ["npm", "x"], ["git", "x"], ["tmux", "tmux 3.4"], ["pi", "1.5.0"]]) { writeFileSync(join(bin, n), `#!/bin/sh\necho "${out}"\n`); chmodSync(join(bin, n), 0o755); }
+    for (const [n, out] of [["node", "v22.19.0"], ["npm", "x"], ["git", "x"], ["tmux", "tmux 3.4"], ["pi", "1.10.0"]]) { writeFileSync(join(bin, n), `#!/bin/sh\necho "${out}"\n`); chmodSync(join(bin, n), 0o755); }
     for (const n of ["python3", "dirname", "grep", "head", "sed", "mkdir", "cat", "chmod"]) symlinkSync(spawnSync("sh", ["-c", `command -v ${n}`]).stdout.toString().trim(), join(bin, n));
     const run = (name: string, keyLine: string, input: string, seed = "", model = "m-test") => {
       const repo = join(tmp, name, "repo"), home = join(tmp, name, "home");
