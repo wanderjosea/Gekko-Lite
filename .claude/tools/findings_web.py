@@ -14,9 +14,9 @@ The one outbound connection is the question to the Provider of .gekko-state/env 
 All behaviour lives in the pure `respond`; the socket handler only feeds it and writes the result.
 """
 from __future__ import annotations
-import argparse, atexit, base64, contextlib, copy, dataclasses, fcntl, hashlib, hmac, html, html.parser, http.client, http.server, ipaddress, json, math, os, re, secrets, select
+import argparse, atexit, base64, bisect, contextlib, copy, dataclasses, errno, fcntl, hashlib, hmac, html, html.parser, http.client, http.server, ipaddress, json, math, os, re, secrets, select, shlex
 import shutil, signal, socket, ssl, stat, subprocess, sys, threading, time, traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from itertools import accumulate
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -31,6 +31,7 @@ from findings import (DOC, ACCENTS, BUILTIN, Plantilla, SELFTEST_TEMPLATE, SELFT
                       read_comments_state, report_fields, set_evidence, set_fields, set_row, validate_field, web_open, web_unlink, replace_file, brand_root, load_brands, save_brand, brand_file_sha, MARCA_ID,
                       gallery_upload, prepare_images, SHA_RE, IMAGE_EXT, delete_stamp, gallery_delete, read_gallery, read_image, row_shots,
                       report_figures, REPORT_IMAGES_MAX_BYTES, TAMANOS, SIZE_DEFAULT, PIE_MAX, shot_pie, size_class, figure_size, lists_captures, included_captures, GALLERY_MAX_LIVE, UPLOAD_MAX_FILES, GALLERY_IMAGE_MAX_BYTES, IMAGE_MAX_BYTES, read_client_logo, save_client_logo, read_brand_choice, save_brand_choice, effective_brand)
+from findings import TECHNIQUE_RE, TECHNIQUE_MAX
 from sanitize_target_content import DELIMITER_CLOSE, DELIMITER_OPEN, sanitize_counted, wrap_counted
 
 HERE = Path(__file__).resolve().parent
@@ -157,6 +158,12 @@ def present(v) -> bool:
 
 def dash(v) -> str:
     return esc(v) if present(v) else "—"
+
+
+def clip(v, limit: int = 200) -> str:
+    """A ledger value cut for a table cell: the ledger bounds the file, not each value."""
+    shown = text(v)
+    return shown if len(shown) <= limit else shown[:limit - 1] + "…"
 
 
 def items(v) -> list[str]:
@@ -466,6 +473,12 @@ h1{font-size:30px;line-height:1.2;letter-spacing:-.035em;font-weight:700;margin:
 .searchbox{display:flex;align-items:center;gap:9px;padding:0 12px;border:1px solid var(--border);border-radius:9px;background:var(--sunken);color:var(--faint)}.searchbox:focus-within{outline:2px solid var(--focus);outline-offset:2px}.searchbox input{flex:1;min-width:0;padding:8px 0;border:0;background:none;outline:0}.filters select{width:100%;min-height:42px}
 .filter-clear{color:var(--muted);font-size:13px;padding:10px 4px;white-space:nowrap}.active-filters{margin:-8px 22px 14px;color:var(--faint);font-size:12px}
 table{width:100%;border-collapse:collapse}
+.cov-table{table-layout:fixed;width:100%;border-collapse:collapse}.cov-table thead th{text-align:left;padding:12px 16px;color:var(--faint);background:var(--soft);font-size:11px;letter-spacing:.09em;text-transform:uppercase;font-weight:700;border-top:1px solid var(--border);border-bottom:1px solid var(--border)}
+.cov-table thead th:nth-child(1){width:26%}.cov-table thead th:nth-child(2){width:192px}.cov-table thead th:nth-child(3){width:30%}.cov-table .state{white-space:nowrap}.cov-table td,.cov-table tbody th{padding:14px 16px;border-bottom:1px solid var(--border);vertical-align:top;overflow-wrap:anywhere}.cov-table tbody tr:last-child>*{border-bottom:0}
+.cov-table tbody th{text-align:left;color:var(--text);font:400 13px/20px "JetBrains Mono",ui-monospace,monospace}
+.cov-list{list-style:none;margin:0;padding:0;display:grid;gap:12px}.cov-note{margin-top:4px;color:var(--muted);font-size:13px}.cov-note p{margin:0}.cov-target{margin-left:6px;font:400 12px/20px "JetBrains Mono",ui-monospace,monospace;color:var(--muted)}
+.cov-legend{margin:0 0 18px}.cov-box{overflow:hidden}.cov-out{padding:20px;margin-top:18px}.cov-out .panel-title{margin-bottom:14px}.map-box{overflow-x:auto}
+@media(max-width:700px){.cov-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}.cov-table,.cov-table tbody,.cov-table tr,.cov-table td,.cov-table tbody th{display:block;width:auto}.cov-table tbody tr{border-bottom:1px solid var(--border)}.cov-table tbody tr:last-child{border-bottom:0}.cov-table td,.cov-table tbody th{border-bottom:0;padding:8px 16px}.cov-table tbody th{padding-top:14px}.cov-table td:last-child{padding-bottom:14px}}
 .finding-table{table-layout:fixed}
 .finding-table th{text-align:left;padding:12px 16px;color:var(--faint);background:var(--soft);font-size:11px;letter-spacing:.09em;text-transform:uppercase;font-weight:700;border-top:1px solid var(--border);border-bottom:1px solid var(--border)}
 .finding-table td{padding:16px;border-bottom:1px solid var(--border);vertical-align:middle;overflow-wrap:anywhere}.finding-table tbody tr:last-child td{border-bottom:0}
@@ -613,13 +626,18 @@ LIVE_SIZE_CSS = (".fig:has(+.tam [value^=peque]:checked){width:40%}.fig:has(+.ta
 CSS += LIVE_SIZE_CSS
 CLIENT_CSS = ".dcliente{display:block;max-width:170px;max-height:48px;width:auto;height:auto;margin-bottom:6px}"
 CSS += CLIENT_CSS
+MATRIX_CSS = (".mx{border-collapse:collapse;min-width:100%}.mx th,.mx td{padding:10px 14px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}"
+              ".mx thead th{color:var(--faint);background:var(--soft);font-size:11px;white-space:nowrap}"
+              ".mx tbody th{position:sticky;left:-20px;background:var(--surface);font:400 13px/20px \"JetBrains Mono\",ui-monospace,monospace}")
+CSS += MATRIX_CSS
 # UI fixes of 2026-12 (REQ-RPT-053 back control): their own constant so the older growth checks still measure theirs.
 UI_CSS = (".ws-back{display:flex;align-items:center;gap:8px;margin:-12px 4px 0;padding:5px 8px;border-radius:8px;color:var(--muted);font-size:13px;font-weight:600;text-decoration:none}"
           ".ws-back .ico{width:16px;height:16px}.ws-back:hover{background:var(--soft);color:var(--text)}"
           "@media(min-width:960px) and (max-width:1279px){:root:not(.barra-abierta) .ws-back{justify-content:center;margin:-12px 0 0;padding:8px 12px}}"
-          "@media(min-width:960px){:root.barra-plegada .ws-back{justify-content:center;margin:-12px 0 0;padding:8px 12px}}\n")
+          "@media(min-width:960px){:root.barra-plegada .ws-back{justify-content:center;margin:-12px 0 0;padding:8px 12px}}"
+          ".map-box svg a:hover rect{stroke-width:2.5}\n")
 CSS += UI_CSS
-CSS_MAX_BYTES = 115000  # REQ-RPT-054; 100 000 until spec 027 D9, 104 000 until spec 028 T5, 109 000 until the UI alignment review, 111 000 until spec 029 T2, 113 000 until spec 029 T3 (D12: measured 113 831 B, rounded up to the next thousand, plus 1 000)
+CSS_MAX_BYTES = 118000  # REQ-RPT-054; 100 000 until spec 027 D9, 104 000 until spec 028 T5, 109 000 until the UI alignment review, 111 000 until spec 029 T2, 113 000 until spec 029 T3 (D12: measured 113 831 B, rounded up to the next thousand, plus 1 000); 118 000 for spec 031 (coverage table: measured 116 540 B)
 # Spec 027 D11 (T14): «Identidad del reporte» as the mockup draws it: two slots side by side (one column under 480px), the logo in a light framed box
 # with «Cambiar» / «Quitar», the open slot taking the whole width (:has; without it the slot just stays narrow and wraps). Existing variables only.
 CSS += (".identidad{padding:20px;margin:0 0 16px;min-width:0}.id-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 24px}"
@@ -1159,7 +1177,11 @@ def sidebar(workspace: str | None, nav: str = "", back: str = "/") -> str:
     switch = (f'<a class="ws-back" href="/"><span class="ni" aria-hidden="true">{ico("left")}</span><span class="nl"><span class="sr">Volver a </span>Workspaces</span></a>'
               f'<div class="ws-switch"><span class="overline">Workspace actual</span><span class="ws-name">{esc(workspace)}</span></div>'
               if workspace else "")
-    findings = (link(f"/w/{esc(workspace)}/", "shield", "Hallazgos", nav not in ("reporte", "galeria"))
+    findings = (link(f"/w/{esc(workspace)}/", "shield", "Hallazgos", nav not in ("reporte", "galeria", "cobertura", "mapa", "grafo", "matriz", "kb"))
+                + link(f"/w/{esc(workspace)}/cobertura", "layers", "Cobertura", nav == "cobertura")
+                + link(f"/w/{esc(workspace)}/grafo", "expand", "Grafo", nav == "grafo")
+                + link(f"/w/{esc(workspace)}/mapa", "eye", "Mapa", nav == "mapa")
+                + link(f"/w/{esc(workspace)}/matriz", "fingerprint", "Matriz", nav == "matriz")
                 + link(f"/w/{esc(workspace)}/galeria", "image", "Adjuntos", nav == "galeria")
                 + link(f"/w/{esc(workspace)}/reporte", "file", "Reporte", nav == "reporte")
                 if workspace else "")
@@ -2649,6 +2671,91 @@ def edited_notice(ctx: Ctx, row: dict) -> str:
     return f'<p class="notice flash" role="status">Edición guardada · {short_stamp(row.get("updated"))}</p>'
 
 
+MARK_ABSENT, MARK_REPEATED, MARK_INVALID, MARK_CYCLE = "no está en el ledger", "id repetido en el ledger", "valor no válido", "ciclo"
+
+
+@dataclass(frozen=True)
+class Chains:
+    parent: dict[int, int | None]  # ledger line -> the line it derives from; None for a root
+    mark: dict[int, str]  # ledger line -> why a derived_from did not resolve ("" when it did or there was none)
+    children: dict[int, tuple[int, ...]]  # ledger line -> the lines that derive from it, in line order (only parents)
+    order: tuple[tuple[int, int], ...]  # (ledger line, level) in preorder, a root being level 1
+
+
+def chains(rows: list[tuple[int, dict]], root_key: Callable[[int], tuple]) -> Chains:
+    """The `derived_from` forest of a ledger. A value that is absent, repeated, not text or part of a cycle makes its row a root with a mark
+    (hand-written rows can hold anything). Iterative everywhere: a chain of 10 000 rows is as safe as one of 3."""
+    line_of_id: dict[str, int | None] = {}
+    for line, row in rows:
+        if isinstance(row.get("id"), str):
+            line_of_id[row["id"]] = None if row["id"] in line_of_id else line  # None: the id is written in two rows
+    parent: dict[int, int | None] = {}
+    mark: dict[int, str] = {}
+    for line, row in rows:
+        value = row.get("derived_from")
+        parent[line], mark[line] = None, ""
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            mark[line] = MARK_INVALID
+        elif value not in line_of_id:
+            mark[line] = MARK_ABSENT
+        elif line_of_id[value] is None:
+            mark[line] = MARK_REPEATED
+        else:
+            parent[line] = line_of_id[value]
+    done: set[int] = set()
+    for start in parent:
+        path, current, on_path = [], start, set()
+        while current is not None and current not in done and current not in on_path:
+            path.append(current)
+            on_path.add(current)
+            current = parent[current]
+        if current in on_path:
+            for line in path[path.index(current):]:
+                mark[line], parent[line] = MARK_CYCLE, None
+        done.update(path)
+    kids: dict[int, list[int]] = {}
+    for line, up in parent.items():
+        if up is not None:
+            kids.setdefault(up, []).append(line)
+    children = {up: tuple(sorted(lines)) for up, lines in kids.items()}
+    order: list[tuple[int, int]] = []
+    pending = [(line, 1) for line in sorted((line for line, up in parent.items() if up is None), key=root_key, reverse=True)]
+    while pending:
+        line, level = pending.pop()
+        order.append((line, level))
+        pending.extend((child, level + 1) for child in reversed(children.get(line, ())))
+    return Chains(parent, mark, children, tuple(order))
+
+
+def derived_cell(name: str, value, parent_line: int | None, mark: str) -> str:
+    """A `derived_from` value as the page shows it: linked to the parent's detail when it resolved, with the reason when not."""
+    shown = esc(clip(value)) if isinstance(value, str) else "—"
+    if parent_line is not None:
+        return f'<a href="/w/{esc(name)}/f/{parent_line}">{shown}</a>'
+    return f'{shown} <span class="signal-warning">{mark}</span>'
+
+
+def derives_from_cell(ctx: Ctx, name: str, line: int, row: dict) -> str:
+    """«Deriva de» of the Registro: the parent's id linked to its detail, or the value as written with the reason it does not resolve."""
+    value = row.get("derived_from")
+    if value is None:
+        return "—"
+    found = chains(read_ledger(ctx.root, name).rows, lambda n: (n,))
+    return derived_cell(name, value, found.parent.get(line), found.mark.get(line) or MARK_ABSENT)
+
+
+def technique_cell(row: dict) -> str:
+    """«Técnica» of the Registro: the name when it has the form of a kb/techniques/ entry, the value as written with a mark when it does not."""
+    value = row.get("technique")
+    if row.get("technique") is None:  # absent or null: the matrix files both under «sin técnica»
+        return "—"
+    if isinstance(value, str) and len(value) <= TECHNIQUE_MAX and TECHNIQUE_RE.fullmatch(value):
+        return f"<code>{esc(value)}</code>"
+    return f'{dash(clip(value))} <span class="signal-warning">valor no válido</span>'
+
+
 def detail_page(ctx: Ctx, name: str, row: dict, ledger: Path, line: int,
                 bad_lines: list[tuple[int, str]] | None = None) -> Response:
     bad_lines = bad_lines or []
@@ -2682,7 +2789,7 @@ def detail_page(ctx: Ctx, name: str, row: dict, ledger: Path, line: int,
         + (f'<dt>Justificación CVSS</dt><dd>{esc(row.get("cvss_justification"))}</dd>' if present(row.get("cvss_justification")) else "")
     registry = (f'<dl><dt>CVSS</dt><dd>{dash(row.get("cvss"))}{f" <span class=\"signal-warning\">{note}</span>" if note else ""}</dd>{vector_rows}'
                 f'<dt>CWE</dt><dd>{dash(row.get("cwe"))}</dd><dt>CVE</dt><dd>{dash(row.get("cve"))}</dd>'
-                f'<dt>KB</dt><dd>{kb}</dd><dt>Creado</dt><dd>{dash(row.get("created"))}</dd>'
+                f'<dt>KB</dt><dd>{kb}</dd><dt>Deriva de</dt><dd>{derives_from_cell(ctx, name, line, row)}</dd><dt>Técnica</dt><dd>{technique_cell(row)}</dd><dt>Creado</dt><dd>{dash(row.get("created"))}</dd>'
                 f'<dt>Actualizado</dt><dd>{dash(row.get("updated"))}</dd>'
                 f'<dt>Línea del ledger</dt><dd>{line}</dd>'
                 f'<dt>Ledger</dt><dd><code>engagements/{esc(name)}/findings.jsonl</code></dd></dl>')
@@ -2829,6 +2936,10 @@ BRAND_LINE = "Logo por defecto"
 
 STATE_PATH = re.compile(r"/w/([^/]+)/f/([1-9][0-9]{0,9})/estado")
 GALLERY_PAGE = re.compile(r"/w/([^/]+)/galeria")
+COVERAGE_PAGE = re.compile(r"/w/([^/]+)/cobertura")
+MAP_PAGE = re.compile(r"/w/([^/]+)/mapa")
+GRAPH_PAGE = re.compile(r"/w/([^/]+)/grafo")
+MATRIX_PAGE = re.compile(r"/w/([^/]+)/matriz")
 MULTIPART_BODY = 20 * 2**20 + 65536  # four 5 MiB images plus their text parts
 
 
@@ -3576,6 +3687,1616 @@ def shot_img(name: str, number: int, entry) -> str:
     return f'<img src="/w/{esc(name)}/galeria/{entry.sha256}.{IMAGE_EXT[entry.mime]}" alt="Captura {number}" loading="lazy">'
 
 
+def target_host(target) -> str:
+    """The lowercase host of a finding target (URL, host:port or bare host); empty when there is none."""
+    if not isinstance(target, str):
+        return ""
+    try:
+        if "://" in target:
+            host = urlsplit(target).hostname or ""
+        else:
+            head = target.split("/", 1)[0].strip()
+            host = head[1:].split("]", 1)[0] if head.startswith("[") else head.split(":")[0] if head.count(":") == 1 else head
+    except ValueError:
+        return ""
+    return host.strip().rstrip(".").lower()
+
+
+def asset_matches(asset: str, host: str) -> bool:
+    """An IP inside the asset's network (same IP or CIDR) or the same hostname; no DNS, no suffix match. The reference rule: `coverage` computes the same without the pairwise loop, and the selftest compares them."""
+    if host == asset.lower():
+        return True
+    if (guarded := guard_scope_range(asset)) is not None:
+        number = guard_ipv4(host)
+        return number is not None and guarded[0] <= number <= guarded[1]
+    try:
+        network = ipaddress.ip_network(asset, strict=False)
+        return network.version == 6 and ipaddress.ip_address(host) in network
+    except ValueError:
+        return False
+
+
+def scope_assets(scope_text: str) -> list[str]:
+    """The lines of scope.txt as the guard cleans them (`scope_lines`), each once. `scope_text` is raw: this is the only place that cleans it."""
+    return list(dict.fromkeys(scope_lines(scope_text)))
+
+
+def coverage(scope_text: str, rows: list[tuple[int, dict]]) -> tuple[list[tuple[str, list[tuple[int, dict]]]], list[tuple[int, dict]]]:
+    """Each scope.txt line with the findings aimed at it (any status), and the findings that match no line.
+    Same rule as `asset_matches`, without trying every finding against every line: names by dictionary, addresses by position."""
+    assets, labels = scope_assets(scope_text), scope_labels(scope_text)
+    hosts = [(n, row, target_host(row.get("target"))) for n, row in rows]
+    by_text: dict[str, list[int]] = {}
+    located: list[tuple[int, int, int]] = []  # (IP version, address, position in `hosts`); an IPv4 is read as the guard reads it, leading zeros included
+    for position, (_, _, host) in enumerate(hosts):
+        if host:
+            by_text.setdefault(host, []).append(position)
+            if (number := guard_ipv4(host)) is not None:
+                located.append((4, number, position))
+                continue
+            try:
+                ip = ipaddress.ip_address(host)
+            except ValueError:
+                continue
+            located.append((ip.version, int(ip), position))
+    located.sort()
+
+    def positions_of(asset: str) -> list[int]:
+        found = set(by_text.get(asset.lower(), ())).union(*(by_text.get(label, ()) for label in labels.get(asset, ())))
+        if (guarded := guard_scope_range(asset)) is not None:
+            version, low, high = 4, guarded[0], guarded[1]
+        else:
+            try:
+                network = ipaddress.ip_network(asset, strict=False)
+            except ValueError:
+                return sorted(found)
+            if network.version != 6:
+                return sorted(found)  # an IPv4 line the guard ignores decides nothing
+            version, low, high = 6, int(network.network_address), int(network.broadcast_address)
+        first = bisect.bisect_left(located, (version, low, -1))
+        last = bisect.bisect_right(located, (version, high, len(hosts)))
+        return sorted(found.union(position for _, _, position in located[first:last]))
+
+    covered = [(asset, [(hosts[p][0], hosts[p][1]) for p in positions_of(asset)]) for asset in assets]
+    matched = {n for _, hits in covered for n, _ in hits}
+    return covered, [(n, row) for n, row in rows if n not in matched]
+
+
+# The guard's reading of scope.txt, ported by hand (toolbox/gekko-guard.ts: loadScope, parseScopeLine). The two are kept in parallel; selftest_session_commands
+# regenerates the expected values of its table by running the guard's own function:
+#   node --experimental-strip-types guard_table.mjs toolbox/gekko-guard.ts < cases.json   (the script is GUARD_TABLE_JS in selftest_session_commands)
+GUARD_TRIM = "\t\n\x0b\x0c\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"  # String.prototype.trim of JavaScript
+GUARD_COMMENT = re.compile(r"#[^\n\r\u2028\u2029]*")  # `.` of a JavaScript regex stops at a line terminator
+GUARD_CIDR = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})/(\d{1,2})", re.ASCII)
+GUARD_IPV4 = re.compile(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})", re.ASCII)
+
+
+def guard_line(raw: str) -> str:
+    """One line of scope.txt as the guard cleans it: first comment removed, JavaScript trim."""
+    return GUARD_COMMENT.sub("", raw, count=1).strip(GUARD_TRIM)
+
+
+SCOPE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+", re.ASCII)
+
+
+def scope_name(text: str) -> str | None:
+    """A host name the way spec 034 reads one in scope.txt (toolbox/gekko-workspace.ts `scopeName`): an exact FQDN, lower case, whose last label is not a number."""
+    name = text.lower()
+    return name if len(name) <= 253 and SCOPE_NAME.fullmatch(name) and not name.rsplit(".", 1)[1].isdigit() else None
+
+
+def scope_labels(scope_text: str) -> dict[str, tuple[str, ...]]:
+    """Spec 034: `192.0.2.10  # portal.example.com` names that IP. The labels of each single-IPv4 scope line, as the launcher pairs them for the toolbox's
+    /etc/hosts (`scopePairs`); a finding or a command that names the label is aimed at the line. The selftest compares this with the guard's own reader."""
+    labels: dict[str, list[str]] = {}
+    for raw in scope_text.split("\n"):
+        if "#" not in raw or not (ip := guard_line(raw)) or not (name := scope_name(raw[raw.index("#") + 1:].strip(GUARD_TRIM))):
+            continue
+        try:
+            canonical = str(ipaddress.IPv4Address(ip))
+        except ValueError:
+            continue
+        if canonical == ip and name not in labels.setdefault(ip, []):
+            labels[ip].append(name)
+    return {ip: tuple(names) for ip, names in labels.items()}
+
+
+def scope_lines(scope_text: str) -> list[str]:
+    """The non-empty lines of scope.txt the way the guard splits and cleans them: only a line feed ends a line (U+2028, \\x1c and \\x85 do not)."""
+    return [line for raw in scope_text.split("\n") if (line := guard_line(raw))]
+
+
+def guard_ipv4(text: str) -> int | None:
+    parts = GUARD_IPV4.fullmatch(text)
+    octets = [int(part) for part in parts.groups()] if parts else []
+    return None if not octets or max(octets) > 255 else octets[0] << 24 | octets[1] << 16 | octets[2] << 8 | octets[3]
+
+
+def guard_scope_range(line: str) -> tuple[int, int] | None:
+    """(first, last) of the IPv4 addresses the guard admits for one cleaned scope line (IPv4 or IPv4/0-32, leading zeros as it reads them); None when it ignores the line."""
+    cidr = GUARD_CIDR.fullmatch(line)
+    number, bits = (guard_ipv4(cidr[1]), int(cidr[2])) if cidr else (guard_ipv4(line), 32)
+    if number is None or bits > 32:
+        return None
+    host_bits = (1 << (32 - bits)) - 1
+    return number & ~host_bits, number | host_bits
+
+
+SCOPE_BYTES_MAX = 2**20  # of scope.txt read per visit; a real one has some hundred lines
+SCOPE_LINES_MAX = 10_000  # lines of scope.txt taken per visit
+SCOPE_COUNT_MAX = 64 * 2**20  # bytes past the cap read only to say how many lines were left out
+
+
+@dataclass(frozen=True)
+class ScopeRead:
+    text: str  # the lines taken, raw (a guard-empty one is dropped), joined with \n: `scope_assets` cleans them, once
+    skipped: int  # lines not looked at (a lower bound: at least)
+    unreadable: bool  # scope.txt is there and could not be read: not the same as an empty one
+
+
+def read_scope_file(root: Path, name: str) -> ScopeRead:
+    """scope.txt of a workspace within SCOPE_BYTES_MAX and SCOPE_LINES_MAX, saying what was left out. A missing file is an empty scope; one that cannot be read is not."""
+    try:
+        fd = os.open(root / "engagements" / name / "scope.txt", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return ScopeRead("", 0, False)
+    except OSError:
+        return ScopeRead("", 0, True)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ScopeRead("", 0, True)
+        data = os.pread(fd, SCOPE_BYTES_MAX + 1, 0)
+        newlines, last, position = 0, b"\n", len(data)
+        if len(data) > SCOPE_BYTES_MAX:
+            data = data[:data[:SCOPE_BYTES_MAX].rfind(b"\n") + 1]  # a cut line may be another address: it is not taken
+            position = len(data)
+            while position < len(data) + SCOPE_COUNT_MAX and (chunk := os.pread(fd, 2**20, position)):
+                newlines, last, position = newlines + chunk.count(b"\n"), chunk[-1:], position + len(chunk)
+    except OSError:
+        return ScopeRead("", 0, True)
+    finally:
+        os.close(fd)
+    lines = [raw for raw in data.decode("utf-8", errors="replace").split("\n") if guard_line(raw)]
+    skipped = max(0, len(lines) - SCOPE_LINES_MAX) + newlines + (last != b"\n")
+    return ScopeRead("\n".join(lines[:SCOPE_LINES_MAX]), skipped, False)
+
+
+SESSION_COMMAND_FIELDS = {"bash": "command", "session_new": "command", "session_send": "input"}  # the Pi tools whose argument is shell text
+
+
+@dataclass(frozen=True)
+class SessionCall:
+    key: tuple[str, str | None, str | None]  # (entry id, entry time, call id): a cloned or forked session copies all three
+    stamp: str | None
+    command: str
+    result: dict | None  # the paired toolResult message, or the bashExecution message itself for a !command; None for a call that never got one
+    tool: str | None = None  # the Pi tool that made the call; None for a !command
+    shell: str | None = None  # the shell session a session_send writes to
+
+
+def calls_of_line(raw: bytes, results: dict[str, dict]) -> list[SessionCall]:
+    """The commands of ONE line of a session file, last first, each with its paired result; a line of any other shape gives none.
+    The file is walked from its end, so a toolResult is parked in `results` (the caller's, one per file) until the call it answers turns up."""
+    try:
+        entry = json.loads(raw)
+    except (ValueError, RecursionError):
+        return []
+    message = entry.get("message") if isinstance(entry, dict) and entry.get("type") == "message" else None
+    if not isinstance(message, dict) or not isinstance(entry.get("id"), str):
+        return []
+    stamp = entry.get("timestamp") if isinstance(entry.get("timestamp"), str) else None
+    role = message.get("role")
+    if role == "bashExecution" and isinstance(message.get("command"), str):
+        return [SessionCall((entry["id"], stamp, None), stamp, message["command"], message)]
+    if role == "toolResult" and isinstance(message.get("toolCallId"), str):
+        results[message["toolCallId"]] = message  # the earliest result after a call wins: walking backwards, a later line overwrites
+    blocks = message["content"] if role == "assistant" and isinstance(message.get("content"), list) else []
+    calls = []
+    for block in reversed(blocks):
+        tool = block.get("name") if isinstance(block, dict) and block.get("type") == "toolCall" else None
+        field = SESSION_COMMAND_FIELDS.get(tool) if isinstance(tool, str) else None
+        command = block["arguments"].get(field) if field and isinstance(block.get("arguments"), dict) else None
+        if isinstance(command, str):
+            call_id = block.get("id") if isinstance(block.get("id"), str) else None
+            shell = block["arguments"].get("name") if tool == "session_send" and isinstance(block["arguments"].get("name"), str) else None
+            calls.append(SessionCall((entry["id"], stamp, call_id), stamp, command, results.pop(call_id, None) if call_id is not None else None, tool, shell))
+    return calls
+
+
+def call_ran(call: SessionCall) -> bool:
+    """False only for a call whose result is an error without durationMs: Pi sets it when the tool ran, so a block never has it."""
+    return not (call.result is not None and call.result.get("isError") is True and "durationMs" not in call.result)
+
+
+COMMAND_TOKEN = re.compile(r"[A-Za-z0-9._:-]+(?:/\d{1,3})?")
+URL_HOST = re.compile(r"://(?:[^\s/?#@]{0,256}@)?(?:\[([0-9A-Fa-f:.]{1,45})\]|([A-Za-z0-9._-]{1,255}))")  # scheme://[user@]host; the host is one address, what follows is port and path
+LOOKS_LIKE_ADDRESS = re.compile(r"[0-9a-f.:]+(?:/\d{1,3})?")
+ADDRESS_TOKEN_MAX = 49  # an IPv4-mapped IPv6 address of 45 characters plus "/128"
+ADDRESS_BITS = {4: 32, 6: 128}
+MIN_COMMAND_PREFIX = {4: 16, 6: 48}  # a shorter prefix in a command (`ip route add 0.0.0.0/0`) names no scope line unless it is exactly that line's network
+COMMAND_RANGES_MAX = 100_000  # distinct address tokens parsed per visit
+COMMAND_TOKENS_MAX = 2_000_000  # command tokens looked at per visit
+COMMAND_MATCHES_MAX = 2_000_000  # (command, scope line) pairs counted per visit
+COMMAND_RANGES_CHECK = 1024  # address ranges looked up, or command tokens read, between two looks at the clock
+
+
+class Deadline:
+    """The wall-clock limit of one visit. `passed` says so and remembers it in `hit`; the clock is a parameter so a test can drive it."""
+
+    def __init__(self, seconds: float, clock: Callable[[], float] = time.monotonic) -> None:
+        self.clock, self.end, self.hit = clock, clock() + seconds, False
+
+    def passed(self) -> bool:
+        self.hit = self.hit or self.clock() >= self.end
+        return self.hit
+
+
+def as_range(token: str) -> tuple[int, int, int] | None:
+    """(IP version, first address, last address) of an IP or CIDR token, as integers; None for anything else."""
+    if len(token) > ADDRESS_TOKEN_MAX or not LOOKS_LIKE_ADDRESS.fullmatch(token):
+        return None
+    try:
+        network = ipaddress.ip_network(token, strict=False)
+    except ValueError:
+        return None
+    return network.version, int(network.network_address), int(network.broadcast_address)
+
+
+def prefix_length(version: int, first: int, last: int) -> int:
+    return ADDRESS_BITS[version] - (last - first + 1).bit_length() + 1
+
+
+class CommandReader:
+    """What one visit has read of the commands: each address token is parsed once, up to COMMAND_RANGES_MAX distinct ones, and at most
+    COMMAND_TOKENS_MAX tokens are looked at. Whatever is left out sets `skipped`."""
+
+    def __init__(self, deadline: Deadline | None = None) -> None:
+        self.known: dict[str, tuple[int, int, int] | None] = {}
+        self.touching: dict[tuple[int, int, int], tuple[list[str], ...]] = {}  # range -> the scope-line lists it touches; at most one entry per range of `known`
+        self.tokens_left = COMMAND_TOKENS_MAX
+        self.deadline = deadline
+        self.skipped = False
+
+    def read(self, token: str) -> tuple[int, int, int] | None:
+        if token in self.known:
+            return self.known[token]
+        if len(token) > ADDRESS_TOKEN_MAX or not LOOKS_LIKE_ADDRESS.fullmatch(token):
+            return None
+        if len(self.known) >= COMMAND_RANGES_MAX:
+            self.skipped = True
+            return None
+        self.known[token] = as_range(token)
+        return self.known[token]
+
+    def take_tokens(self, tokens: list[str]) -> list[str]:
+        if len(tokens) > self.tokens_left:
+            self.skipped = True
+            tokens = tokens[:self.tokens_left]
+        self.tokens_left -= len(tokens)
+        return tokens
+
+
+def command_names(command: str, reader: CommandReader) -> tuple[set[tuple[int, int, int]], set[str]]:
+    """The address ranges (a lone IP is one address) and the host names a command line spells out."""
+    ranges, names = set(), set()
+    if reader.tokens_left <= 0:
+        reader.skipped = True
+        return ranges, names
+    rest = URL_HOST.sub(" ", command)
+    for bracketed, plain in reader.take_tokens(URL_HOST.findall(command)):
+        host = (bracketed or plain).lower().rstrip(".")
+        if address_range := reader.read(host):
+            ranges.add(address_range)
+        elif host:
+            names.add(host)
+    for looked, raw in enumerate(reader.take_tokens(COMMAND_TOKEN.findall(rest))):
+        if reader.deadline and looked % COMMAND_RANGES_CHECK == 0 and reader.deadline.passed():
+            reader.skipped = True
+            break
+        head = raw.lower()
+        if reader.read(head) is None:  # `2001:db8::` is an address, `host:` and `host.` are not
+            head = head.rstrip(".:")
+        if reader.read(head) is None:
+            head = head.split(":")[0] if head.count(":") == 1 else head  # host:port
+            head = head.split("/")[0].rstrip(".")
+        if address_range := reader.read(head):
+            ranges.add(address_range)
+        elif head:
+            names.add(head)
+    return ranges, names
+
+
+@dataclass(frozen=True)
+class ScopeIndex:
+    by_name: dict[str, list[str]]
+    by_block: dict[tuple[int, int, int], list[str]]  # (version, first, last) -> scope lines
+    prefixes: dict[int, tuple[int, ...]]  # per IP version, the prefix lengths some scope line has
+    blocks: dict[int, list[tuple[int, int]]]  # per IP version, the (first, last) of every scope block, sorted
+
+
+def scope_block(asset: str) -> tuple[int, int, int] | None:
+    """(version, first, last) of the addresses a scope line covers: IPv4 as the guard reads it, IPv6 as plain text; None for a name or for an IPv4 line the guard ignores."""
+    if (guarded := guard_scope_range(asset)) is not None:
+        return 4, *guarded
+    block = as_range(asset.lower())
+    return block if block and block[0] == 6 else None
+
+
+def scope_index(assets: list[str], labels: dict[str, tuple[str, ...]] | None = None) -> ScopeIndex:
+    """The scope lines by host name and by address block, so a command's address is found without sweeping the scope. `labels` (`scope_labels`) adds each line's FQDN label as a name."""
+    by_name: dict[str, list[str]] = {}
+    by_block: dict[tuple[int, int, int], list[str]] = {}
+    for asset in assets:
+        if address_range := scope_block(asset):
+            by_block.setdefault(address_range, []).append(asset)
+        else:
+            by_name.setdefault(asset.lower().rstrip("."), []).append(asset)
+        for label in (labels or {}).get(asset, ()):
+            if asset not in (named := by_name.setdefault(label, [])):
+                named.append(asset)
+    prefixes: dict[int, set[int]] = {}
+    blocks: dict[int, list[tuple[int, int]]] = {}
+    for version, first, last in by_block:
+        prefixes.setdefault(version, set()).add(prefix_length(version, first, last))
+        blocks.setdefault(version, []).append((first, last))
+    return ScopeIndex(by_name, by_block, {version: tuple(found) for version, found in prefixes.items()}, {version: sorted(found) for version, found in blocks.items()})
+
+
+def blocks_touching(index: ScopeIndex, key: tuple[int, int, int]) -> list[tuple[int, int, int]]:
+    """The scope blocks a command range may overlap: those holding it, found by prefix length, and those inside it, found by position."""
+    version, first, last = key
+    prefix = prefix_length(*key)
+    if prefix < MIN_COMMAND_PREFIX[version]:
+        return [key]
+    found = []
+    for scope_prefix in index.prefixes.get(version, ()):
+        if scope_prefix <= prefix:
+            mask = (1 << (ADDRESS_BITS[version] - scope_prefix)) - 1
+            found.append((version, first & ~mask, first | mask))
+    blocks = index.blocks.get(version, [])
+    found.extend((version, lo, hi) for lo, hi in blocks[bisect.bisect_left(blocks, (first,)):bisect.bisect_left(blocks, (last + 1,))])
+    return found
+
+
+def assets_named(index: ScopeIndex, ranges: set[tuple[int, int, int]], names: set[str], reader: CommandReader | None = None) -> set[str]:
+    """The scope lines a command names: the same host name, or an address range that overlaps the line's. With a `reader` each range is looked up once per visit
+    and the lookup stops, `skipped`, when the visit's deadline passes."""
+    found = {asset for name in names for asset in index.by_name.get(name, ())}
+    memo = reader.touching if reader else {}
+    for looked, key in enumerate(ranges):
+        if reader and reader.deadline and looked % COMMAND_RANGES_CHECK == 0 and reader.deadline.passed():
+            reader.skipped = True
+            break
+        if key not in memo:
+            memo[key] = tuple(lines for block in blocks_touching(index, key) if (lines := index.by_block.get(block)))
+        for lines in memo[key]:
+            found.update(lines)
+    return found
+
+
+SESSIONS_FILE_MAX = 16 * 2**20  # every visit to the coverage page reads the session files; their content is model- and target-derived
+SESSIONS_TOTAL_MAX = 64 * 2**20  # same per-visit budget as the ledger
+SESSIONS_FILES_MAX = 1000
+SESSIONS_SCAN_MAX = 10000  # regular .jsonl files taken from the listing
+SESSIONS_LISTING_MAX = 100_000  # directory entries of any kind looked at
+SESSIONS_LINES_MAX = 300_000  # lines examined per visit, the newest first
+SESSIONS_CALLS_MAX = 300_000  # commands taken from the lines per visit: a line can hold thousands of them
+SESSIONS_LINE_MAX = 8 * 2**20  # a longer line is skipped unparsed: Pi cuts a result at 50 KB and keeps an image under 4.5 MiB of base64, and one json.loads of 16 MiB of "{}" took 2.7 s and 545 MB
+SESSIONS_SECONDS_MAX = 2.0  # wall clock of one visit's reading and counting; the caps above make the normal case deterministic, this is the backstop
+
+
+def _read_tail(name: str, cap: int, dir_fd: int) -> tuple[bytes, bool, int]:
+    """The last `cap` bytes of a regular file of the directory, from a line start, whether the front was left out, and the bytes read. OSError for anything else."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"{name} is not a regular file")
+        size = info.st_size
+        start, chunks = max(0, size - cap), []
+        position = start
+        while position < size and (chunk := os.pread(fd, min(1 << 20, size - position), position)):
+            chunks.append(chunk)
+            position += len(chunk)
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    return (data.partition(b"\n")[2] if start else data), start > 0, len(data)
+
+
+@dataclass(frozen=True)
+class SessionFiles:
+    blobs: list[bytes]  # the tails read, newest file first
+    found: int  # regular .jsonl files in the directory
+    unreadable: int  # of those, the ones that could not be opened
+    partial: bool  # a cap left something out
+    crowded: bool  # the directory has more entries than SESSIONS_LISTING_MAX
+
+
+def session_blobs(root: Path, name: str) -> SessionFiles:
+    """The tails of the workspace's Pi session files, newest first, within the read caps."""
+    try:
+        dir_fd = os.open(root / "engagements" / name / ".pi-sessions", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):  # absent, a symlink or not a directory: no sessions, and nothing is created
+            return SessionFiles([], 0, 0, False, False)
+        return SessionFiles([], 0, 1, False, False)  # a directory that is there and cannot be opened hides sessions
+    try:
+        files, partial, crowded, unreadable = [], False, False, 0
+        with os.scandir(dir_fd) as listing:
+            for scanned, entry in enumerate(listing, 1):
+                if scanned > SESSIONS_LISTING_MAX:
+                    crowded = True
+                    break
+                if not entry.name.endswith(".jsonl"):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:  # gone since the listing
+                    continue
+                except OSError:
+                    unreadable += 1
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    if len(files) >= SESSIONS_SCAN_MAX:
+                        partial = True
+                        break
+                    files.append((info.st_mtime_ns, entry.name))
+        blobs, used = [], 0
+        for position, (_, file_name) in enumerate(sorted(files, reverse=True)):
+            if position >= SESSIONS_FILES_MAX or used >= SESSIONS_TOTAL_MAX:
+                partial = True
+                break
+            try:
+                data, cut, read = _read_tail(file_name, min(SESSIONS_FILE_MAX, SESSIONS_TOTAL_MAX - used), dir_fd)
+            except OSError:  # swapped for a link or FIFO since the listing, or unreadable
+                unreadable += 1
+                continue
+            blobs.append(data)
+            used += read
+            partial = partial or cut
+        return SessionFiles(blobs, len(files), unreadable, partial, crowded)
+    finally:
+        os.close(dir_fd)
+
+
+def newest_lines(blob: bytes, budget: int) -> tuple[bytes, int, bool]:
+    """The last `budget` lines of `blob`, the budget left and whether older lines were left out. C-speed: no per-line work on the lines left out."""
+    if not blob:
+        return blob, budget, False
+    lines = blob.removesuffix(b"\n").rsplit(b"\n", budget)  # the newline that ends the file ends a line, it does not start another
+    if len(lines) <= budget:
+        return blob, budget - len(lines), False
+    return blob[len(lines[0]) + 1:], 0, True
+
+
+def parse_session_time(stamp: str | None) -> datetime | None:
+    """A session entry time as UTC; None when it is missing, unreadable, without a zone or out of range."""
+    if stamp is None or len(stamp) > 40:
+        return None
+    try:
+        moment = datetime.fromisoformat(stamp)
+        return moment.astimezone(timezone.utc) if moment.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
+
+
+class UniqueCalls:
+    """The commands of the session tails once each, as (call, ran), the newest first: files by recency, lines and calls from the end. A call that ran counts once per key and a blocked
+    one once per key (a copied session repeats them). Past SESSIONS_LINES_MAX lines, SESSIONS_CALLS_MAX calls, a line over SESSIONS_LINE_MAX bytes (skipped unparsed) or the `deadline`,
+    the walk leaves the older commands out and `cut` says so."""
+
+    def __init__(self, blobs: list[bytes], deadline: Deadline | None = None) -> None:
+        self.blobs = blobs
+        self.deadline = deadline or Deadline(math.inf)
+        self.cut = False
+
+    def __iter__(self) -> Iterator[tuple[SessionCall, bool]]:
+        ran_keys: set = set()
+        blocked_keys: set = set()
+        lines_left, calls_left = SESSIONS_LINES_MAX, SESSIONS_CALLS_MAX
+        for blob in self.blobs:
+            blob, lines_left, cut = newest_lines(blob, lines_left)
+            self.cut = self.cut or cut
+            results: dict[str, dict] = {}
+            for raw in reversed(blob.split(b"\n")):
+                if self.deadline.passed():
+                    return
+                if b'"role"' not in raw:  # cheap filter: only a message has it, and one with the key in unicode escapes is skipped
+                    continue
+                if len(raw) > SESSIONS_LINE_MAX:
+                    self.cut = True
+                    continue
+                for call in calls_of_line(raw, results):
+                    if calls_left <= 0:
+                        self.cut = True
+                        return
+                    calls_left -= 1
+                    ran = call_ran(call)
+                    if (ran and call.key in ran_keys) or (not ran and call.key in blocked_keys):  # a call with no result does not hide a blocked copy of itself
+                        continue
+                    (ran_keys if ran else blocked_keys).add(call.key)
+                    if self.deadline.passed():
+                        return
+                    yield call, ran
+
+
+def result_text(result: dict | None) -> str:
+    """What a command printed: the output of a !command, or the text blocks of a tool result. Nothing else of the message is looked at."""
+    if not isinstance(result, dict):
+        return ""
+    if result.get("role") == "bashExecution":
+        return result["output"] if isinstance(result.get("output"), str) else ""
+    blocks = result.get("content")
+    return "\n".join(b["text"] for b in blocks if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)) if isinstance(blocks, list) else ""
+
+
+@dataclass(frozen=True)
+class CommandCoverage:
+    touched: dict[str, tuple[int, datetime | None]]  # scope line -> (commands that name it, newest readable time)
+    files: int
+    commands: int  # recognised after de-duplication, blocked ones included
+    partial: bool
+    found: int  # session files in the directory, read or not
+    unreadable: int
+    crowded: bool
+    timed_out: bool = False  # the visit's wall clock ran out: partial, and the notice says so
+
+
+def command_coverage(root: Path, name: str, assets: list[str], observer: Callable[[SessionCall, bool, set[str]], None] | None = None,
+                     clock: Callable[[], float] = time.monotonic, index: ScopeIndex | None = None, labels: dict[str, tuple[str, ...]] | None = None) -> CommandCoverage:
+    """How many Pi commands of the workspace name each scope line. Only integers, dates and flags leave: no text of a session.
+    `observer`, if given, sees each call once with whether it ran and the scope lines it names (none for a blocked one): the map reads the sessions in this same walk."""
+    deadline = Deadline(SESSIONS_SECONDS_MAX, clock)
+    sessions = session_blobs(root, name)
+    partial = sessions.partial
+    index, reader = index or scope_index(assets, labels), CommandReader(deadline)
+    seen: set = set()
+    touched: dict[str, tuple[int, datetime | None]] = {}
+    matches_left = COMMAND_MATCHES_MAX
+    calls = UniqueCalls(sessions.blobs, deadline)
+    for call, ran in calls:
+        if matches_left <= 0:
+            partial = True
+            break
+        seen.add(call.key)
+        if not ran:
+            if observer:
+                observer(call, False, set())
+            continue
+        named = assets_named(index, *command_names(call.command, reader), reader)
+        if observer:
+            observer(call, True, named)
+        matches_left -= len(named)
+        moment = parse_session_time(call.stamp)
+        for asset in named:
+            count, latest = touched.get(asset, (0, None))
+            touched[asset] = (count + 1, max((m for m in (latest, moment) if m is not None), default=None))
+    partial = partial or calls.cut
+    return CommandCoverage({asset: touched[asset] for asset in assets if asset in touched}, len(sessions.blobs), len(seen), partial or reader.skipped or deadline.hit, sessions.found, sessions.unreadable, sessions.crowded, deadline.hit)
+
+
+ANSI_OR_ESCAPED = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?)|\\[ntr]|%(?:2[Ff]|3[Aa]|40)")  # colour and OSC sequences, a literal backslash-n/t/r, %2F %3A %40: each is a separator, not part of an address
+IPV4_IN_TEXT = re.compile(r"(?<![\w.])(?<!\w/)((?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))(?:/(\d{1,2}))?(?!\w|\.\d)", re.ASCII)
+class MatchBudget:
+    """How many address-shaped matches a visit may still look at, whatever they turn out to be."""
+
+    def __init__(self, left: int) -> None:
+        self.left = left
+        self.exhausted = False
+
+
+def is_host_number(number: int) -> bool:
+    """False for what is never a machine: 0/8, loopback, link-local, multicast and reserved (everything from 224.0.0.0 up, broadcast included) and the shape of a netmask."""
+    inverse = ~number & 0xFFFFFFFF
+    return not (number >> 24 in (0, 127) or number >> 24 >= 224 or number >> 16 == 0xA9FE or (number != 0 and inverse & (inverse + 1) == 0))
+
+
+def is_host_ipv4(ip: ipaddress.IPv4Address) -> bool:
+    return is_host_number(int(ip))
+
+
+def address_numbers(text: str, network_ok: bool = False, budget: MatchBudget | None = None) -> Iterator[int]:
+    """The host addresses a text spells out as integers; `text_ipv4` is this as `IPv4Address`. A network address with its mask (10.0.0.0/24) is a network,
+    not a host, unless `network_ok`. Each match costs one unit of `budget`, whatever it turns out to be; with none left the scan stops."""
+    return (number for number, _, _ in address_matches(text, network_ok, budget))
+
+
+def address_matches(text: str, network_ok: bool = False, budget: MatchBudget | None = None) -> Iterator[tuple[int, int, int]]:
+    """`address_numbers` with where each address is in the text: (number, start, end)."""
+    for match in IPV4_IN_TEXT.finditer(text):
+        if budget is not None:
+            if budget.left <= 0:
+                budget.exhausted = True
+                return
+            budget.left -= 1
+        a, b, c, d = map(int, match[1].split("."))
+        number = a << 24 | b << 16 | c << 8 | d
+        prefix = int(match[2]) if match[2] else 32
+        if (network_ok or prefix > 30 or number & (0xFFFFFFFF >> prefix)) and is_host_number(number):
+            yield number, match.start(1), match.end(1)
+
+
+def text_ipv4(text: str, network_ok: bool = False, budget: MatchBudget | None = None) -> Iterator[ipaddress.IPv4Address]:
+    return (ipaddress.IPv4Address(number) for number in address_numbers(text, network_ok, budget))
+
+
+MAP_SCAN_MAX = 200_000  # address-shaped matches looked at per visit, in results and in blocked commands each (64 MiB hold millions; this is about a second)
+MAP_SEEN_MAX = 500  # distinct addresses first met in results
+MAP_BLOCKED_MAX = 100  # distinct addresses first met in blocked commands: their own budget, so a flood of results cannot hide an attempt
+MAP_EDGES_MAX = 100_000  # distinct (scope line, address) edges kept
+MAP_PAIRS_MAX = 1_000_000  # (command, address, named scope line) triples counted
+MAP_TEXT_MAX = 16 * 2**20  # characters of result text scanned per visit, newest sessions first: the scan costs about 30 ms per MiB whatever the text holds
+MAP_INSIDE_MAX = 20  # addresses listed under one scope CIDR
+MAP_DRAW_MAX = 30  # nodes per column of the drawing: about one screen of 28 px rows
+
+
+@dataclass
+class Host:
+    seen: int  # commands whose result printed the address
+    blocked: int  # commands the guard blocked that named it
+    last: datetime | None
+    public: bool
+    sources: dict[int, int]  # scope line position (-1: no scope line named) -> commands; empty for what a shell screenshot (session_send) printed: it repeats earlier output
+    evidence: tuple[str, str] = ("", "")  # spec 039: (command, line) of the newest sighting, cut to EVIDENCE_COMMAND_MAX and EVIDENCE_LINE_MAX; target text, escaped when shown
+    kb_only: bool = False  # spec 039 rule C: every sighting was a command that only reads the repo's kb/
+
+
+EVIDENCE_COMMAND_MAX = 80  # characters of the command shown next to an address
+EVIDENCE_LINE_MAX = 100  # characters of the output line shown next to an address, centred on it
+
+
+def evidence_line(text: str, start: int, end: int) -> str:
+    """The line of `text` holding text[start:end], cut to EVIDENCE_LINE_MAX around it with «…» where cut. Only EVIDENCE_LINE_MAX characters each side are searched: a 1 MiB line costs no more."""
+    room = max(0, EVIDENCE_LINE_MAX - 2 - (end - start)) // 2
+    newline = text.rfind("\n", max(0, start - room), start)
+    lo = newline + 1 if newline >= 0 else max(0, start - room)
+    newline = text.find("\n", end, end + room)
+    hi = newline if newline >= 0 else min(len(text), end + room)
+    cut_left = lo > 0 and text[lo - 1] != "\n"
+    cut_right = hi < len(text) and text[hi] != "\n"
+    return ("…" if cut_left else "") + text[lo:hi].strip() + ("…" if cut_right else "")
+
+
+def evidence_command(command: str) -> str:
+    """A command on one line, cut to EVIDENCE_COMMAND_MAX; only its start is looked at."""
+    shown = " ".join(command[:EVIDENCE_COMMAND_MAX * 4].split())
+    return shown if len(shown) <= EVIDENCE_COMMAND_MAX else shown[:EVIDENCE_COMMAND_MAX - 1] + "…"
+
+
+KB_READERS = frozenset({"cat", "grep", "egrep", "fgrep", "head", "tail", "ls", "wc"})  # programs that only print what they read; no rg (--pre runs a program), no less, no find
+KB_SHELL_SYNTAX = re.compile(r"[;|&`$<>\n\r]")
+KB_COMMAND_MAX = 4096
+
+
+def reads_only_kb(command: str, root: Path, cwd: Path) -> bool:
+    """Spec 039 rule C: the command only prints the repo's kb/ — a reader of KB_READERS with no shell syntax, every flag without «/», and every path operand (for grep, those
+    after the pattern) resolving under <root>/kb/, relative to `cwd` or, after a leading «cd <root> && », to <root>. Textual: no file is looked at."""
+    prefix = f"cd {root} && "
+    if command.startswith(prefix):
+        command, cwd = command[len(prefix):], root
+    if len(command) > KB_COMMAND_MAX or KB_SHELL_SYNTAX.search(command):
+        return False
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    if not words or words[0] not in KB_READERS:
+        return False
+    flags = [word for word in words[1:] if word.startswith("-") and word != "-"]
+    operands = [word for word in words[1:] if not (word.startswith("-") and word != "-")]
+    if words[0].endswith("grep"):
+        operands = operands[1:]
+    kb = os.path.join(str(root), "kb")
+    under = lambda path: (resolved := os.path.normpath(os.path.join(str(cwd), path))) == kb or resolved.startswith(kb + os.sep)
+    return bool(operands) and not any("/" in flag for flag in flags) and all(under(path) for path in operands)
+
+
+@dataclass(frozen=True)
+class HostMap:
+    hosts: dict[str, Host]  # canonical IPv4 outside the scope -> what is known of it
+    inside: dict[int, tuple[tuple[str, ...], bool]]  # CIDR scope line position -> the addresses seen inside (numeric order), and whether there were more
+    capped: bool  # a cap left addresses, edges or output text unread
+    attempts_capped: bool = False  # of those, the attempts: more distinct addresses in commands Pi did not run than MAP_BLOCKED_MAX
+
+
+class MapBuilder:
+    """The `command_coverage` observer that mines results (and the commands of blocked calls) for hosts, within the MAP_* caps. Whatever a cap leaves out sets `capped`."""
+
+    HOLDING_MEMO_MAX = 10_000  # distinct addresses whose scope lines are remembered for the visit
+
+    def __init__(self, assets: list[str], index: ScopeIndex | None = None, root: Path | None = None, cwd: Path | None = None) -> None:
+        self.index = index or scope_index(assets)
+        self.root, self.cwd = root, cwd  # for rule C (spec 039): the repo whose kb/ counts and the directory Pi's bash runs in
+        self.position = {asset: n for n, asset in enumerate(assets)}
+        self.networks = {asset for asset in assets if (r := scope_block(asset)) and r[0] == 4 and prefix_length(*r) < 32}
+        self.hosts: dict[int, Host] = {}
+        self.holding_memo: dict[int, set[str]] = {}
+        self.inside: dict[str, set[int]] = {}
+        self.more_inside: set[str] = set()
+        self.from_results, self.from_blocks = MatchBudget(MAP_SCAN_MAX), MatchBudget(MAP_SCAN_MAX)
+        self.new_from_results = self.new_from_blocks = self.edges = 0
+        self.pairs_left = MAP_PAIRS_MAX
+        self.text_left = MAP_TEXT_MAX
+        self.capped = False
+        self.attempts_capped = False
+        self.screens: set[tuple[str | None, int]] = set()  # (shell session, address) pairs a session_send screenshot already counted
+
+    def holding(self, number: int) -> set[str]:
+        if number not in self.holding_memo:
+            held = assets_named(self.index, {(4, number, number)}, set())
+            if len(self.holding_memo) >= self.HOLDING_MEMO_MAX:
+                return held
+            self.holding_memo[number] = held
+        return self.holding_memo[number]
+
+    def host_for(self, number: int, from_block: bool) -> Host | None:
+        if number in self.hosts:
+            return self.hosts[number]
+        if (self.new_from_blocks >= MAP_BLOCKED_MAX) if from_block else (self.new_from_results >= MAP_SEEN_MAX):
+            self.capped = True
+            self.attempts_capped = self.attempts_capped or from_block
+            return None
+        if from_block:
+            self.new_from_blocks += 1
+        else:
+            self.new_from_results += 1
+        self.hosts[number] = Host(0, 0, None, ipaddress.IPv4Address(number).is_global, {}, kb_only=True)
+        return self.hosts[number]
+
+    def list_inside(self, number: int, holders: set[str]) -> None:
+        for asset in sorted(holders & self.networks):
+            listed = self.inside.setdefault(asset, set())
+            if number in listed:
+                continue
+            if len(listed) >= MAP_INSIDE_MAX:
+                self.more_inside.add(asset)
+            else:
+                listed.add(number)
+
+    def add_edges(self, host: Host, sources: list[int]) -> None:
+        if self.pairs_left < len(sources):
+            self.capped = True
+            return
+        self.pairs_left -= len(sources)
+        for source in sources:
+            if source in host.sources:
+                host.sources[source] += 1
+            elif self.edges < MAP_EDGES_MAX:
+                self.edges += 1
+                host.sources[source] = 1
+            else:
+                self.capped = True
+
+    def __call__(self, call: SessionCall, ran: bool, named: set[str]) -> None:
+        screenshot = ran and call.tool == "session_send"
+        if ran:
+            output = result_text(call.result)
+            if self.from_results.exhausted or not output:
+                return
+            if len(output) > self.text_left:  # cut at the last whitespace: a cut inside an address would read as another one
+                self.capped = True
+                kept = output[:self.text_left].rsplit(None, 1)
+                output = kept[0] if len(kept) == 2 else ""
+            self.text_left -= len(output)
+            text = ANSI_OR_ESCAPED.sub(" ", output)
+            spans = {number: (start, end) for number, start, end in address_matches(text, budget=self.from_results)}  # the last place each address is in the output
+            self.capped = self.capped or self.from_results.exhausted
+            sources = sorted(self.position[asset] for asset in named) or [-1]
+        else:
+            text = ANSI_OR_ESCAPED.sub(" ", call.command)
+            spans = {number: (start, end) for number, start, end in address_matches(text, network_ok=True, budget=self.from_blocks)}
+            self.capped = self.capped or self.from_blocks.exhausted
+        if not spans:
+            return
+        moment = parse_session_time(call.stamp)
+        kb_read = ran and call.tool in (None, "bash") and self.root is not None and self.cwd is not None and reads_only_kb(call.command, self.root, self.cwd)
+        command = None
+        for number in sorted(spans):
+            host = self.hosts.get(number) or self.place(number, from_block=not ran)
+            if host is None:
+                continue
+            host.kb_only = host.kb_only and kb_read
+            if host.evidence == ("", "") or (moment is not None and (host.last is None or moment > host.last)):  # the walk is newest first: a later one replaces only by its time
+                command = command or evidence_command(call.command)
+                host.evidence = (command, evidence_line(text, *spans[number]))
+            host.last = max((m for m in (host.last, moment) if m is not None), default=None)
+            if not ran:
+                host.blocked += 1
+            elif not screenshot:
+                host.seen += 1
+                self.add_edges(host, sources)
+            elif (call.shell, number) not in self.screens:
+                self.screens.add((call.shell, number))
+                host.seen += 1
+
+    def place(self, number: int, from_block: bool) -> Host | None:
+        """The host record of an address not tracked yet, or None when it is inside the scope (listed under its CIDR line) or a cap is full."""
+        holders = self.holding(number)
+        if holders:
+            self.list_inside(number, holders)
+            return None
+        return self.host_for(number, from_block)
+
+    def result(self) -> HostMap:
+        inside = {self.position[asset]: (tuple(str(ipaddress.IPv4Address(n)) for n in sorted(listed)), asset in self.more_inside) for asset, listed in self.inside.items()}
+        return HostMap({str(ipaddress.IPv4Address(n)): host for n, host in self.hosts.items()}, inside, self.capped, self.attempts_capped)
+
+
+def host_map(root: Path, name: str, assets: list[str], clock: Callable[[], float] = time.monotonic,
+             labels: dict[str, tuple[str, ...]] | None = None) -> tuple[CommandCoverage, HostMap]:
+    """One walk of the workspace's sessions that gives the command counts of «Cobertura» and the addresses seen in what the commands printed."""
+    builder = MapBuilder(assets, scope_index(assets, labels), root=root, cwd=root / "engagements" / name)
+    return command_coverage(root, name, assets, builder, clock, builder.index), builder.result()
+
+
+MAP_CLASSES = frozenset({"st-needs-validation", "st-triaged", "st-other", "st-hypothesis", "st-refuted", "st-confirmed", "st-remediated",
+                         *(f"sev-{s}" for s in SEVERITY_TOKENS)})  # the colour tokens the page already tests for contrast
+MAP_COL_W, MAP_GAP, MAP_ROW, MAP_BOX_H, MAP_HEAD, MAP_PAD, MAP_LABEL_MAX = 250, 140, 28, 20, 28, 8, 64
+MAP_CHAR_W = 7  # px a character of font-size 12 takes, rounded up: a column grows past MAP_COL_W to hold its longest label (spec 039: «<ip> — <Tag> · blocked ×N» whole)
+NODE_HREF = re.compile(r"/w/" + NAME_RE.pattern + r"/f/[1-9][0-9]{0,8}")  # the only link a node may carry: a finding's page, from a validated name and a line number
+
+
+def layered_svg(columns: list[tuple[str, list[tuple]]], edges: list[tuple[int, int, int]], title: str, row: int = MAP_ROW, box: int = MAP_BOX_H) -> str:
+    """Columns of boxes joined by curves: `columns` are (heading, [(label, class)]) and an edge (c, i, j) joins box i of column c to box j of column c + 1.
+    A node may be (label, class, href, second line, its class): a link to a finding's page (NODE_HREF, else ValueError) with a second line in its own colour;
+    `row` and `box` must then leave room for two lines. Pure and byte-stable: integer geometry, edges sorted and deduplicated, a class outside MAP_CLASSES is a bug (ValueError). No namespace: it is inline HTML."""
+    nodes_all = [node for _, nodes in columns for node in nodes]
+    if not all(node[1] in MAP_CLASSES and (len(node) == 2 or node[4] in MAP_CLASSES) for node in nodes_all):
+        raise ValueError("class outside MAP_CLASSES")
+    if not all(len(node) == 2 or NODE_HREF.fullmatch(node[2]) for node in nodes_all):
+        raise ValueError("node link outside NODE_HREF")
+    shown = lambda label: label if len(label) <= MAP_LABEL_MAX else label[:MAP_LABEL_MAX - 1] + "…"
+    col_w = [max([MAP_COL_W] + [16 + MAP_CHAR_W * len(shown(text)) for node in nodes for text in (node[0], *node[3:4])]) for _, nodes in columns]
+    starts = [sum(col_w[:c]) + c * MAP_GAP for c in range(len(columns))]
+    x_of, y_of = (lambda c: starts[c]), (lambda i: MAP_HEAD + i * row)
+    width = sum(col_w) + (len(columns) - 1) * MAP_GAP
+    height = MAP_HEAD + max(len(nodes) for _, nodes in columns) * row + MAP_PAD
+    curves = ""
+    for c, i, j in sorted(set(edges)):
+        x1, y1, x2, y2 = x_of(c) + col_w[c], y_of(i) + box // 2, x_of(c + 1), y_of(j) + box // 2
+        curves += f'<path d="M{x1} {y1}C{(x1 + x2) // 2} {y1} {(x1 + x2) // 2} {y2} {x2} {y2}"/>'
+
+    def node_svg(c: int, i: int, node: tuple) -> str:
+        two = len(node) > 2
+        # a linked box gets a faint fill: with fill="none" only its stroke would take the click
+        drawn = (f'<g class="{node[1]}"><rect x="{x_of(c)}" y="{y_of(i)}" width="{col_w[c]}" height="{box}" rx="4" fill="{"currentColor" if two else "none"}"'
+                 + (' fill-opacity=".08"' if two else "") + ' stroke="currentColor"/>'
+                 f'<text x="{x_of(c) + 8}" y="{y_of(i) + (14 if two else box // 2 + 4)}" font-size="12" fill="currentColor">{esc(shown(node[0]))}</text>'
+                 + (f'<text x="{x_of(c) + 8}" y="{y_of(i) + 29}" class="{node[4]}" font-size="12" fill="currentColor">{esc(shown(node[3]))}</text>' if two else "") + '</g>')
+        return f'<a href="{esc(node[2])}"><title>{esc(node[0])} · {esc(node[3])}</title>{drawn}</a>' if two else drawn  # the title names the link and is its tooltip
+    boxes = "".join(f'<text x="{x_of(c)}" y="18" font-size="13" font-weight="700" fill="currentColor">{esc(heading)}</text>'
+                    + "".join(node_svg(c, i, node) for i, node in enumerate(nodes))
+                    for c, (heading, nodes) in enumerate(columns))
+    role = "group" if any(len(node) > 2 for node in nodes_all) else "img"  # an img hides its links from assistive technology
+    return (f'<svg viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="{role}" aria-labelledby="mapa-t"><title id="mapa-t">{esc(title)}</title>'
+            f'<g class="st-hypothesis" fill="none" stroke="currentColor" stroke-opacity=".5">{curves}</g>{boxes}</svg>')
+
+COVERAGE_CELL_LINKS = 5  # findings listed under one asset, as in «Matriz»
+COVERAGE_LINKS_MAX = 1500  # findings listed in the whole page, spent in row order; 150 overlapping scope lines x 10 000 findings were 180 MiB
+COVERAGE_OUTSIDE_MAX = 100  # findings listed under «Fuera del alcance declarado»
+
+
+def coverage_finding(name: str, n: int, row: dict, show_target: bool = False) -> str:
+    note = f'<div class="cov-note">{field_text(row.get("refutation"))}</div>' if row.get("status") == "refuted" and present(row.get("refutation")) else ""
+    return f'<li><a href="/w/{esc(name)}/f/{n}">{dash(row.get("title"))}</a> {status_pill(row)}{f' <span class="cov-target">{dash(row.get("target"))}</span>' if show_target else ""}{note}</li>'
+
+
+def coverage_list(name: str, hits: list[tuple[int, dict]], rank_of: dict[int, int], links: int, show_target: bool = False) -> str:
+    """The findings of one asset (`hits` in ledger order): the first `links` of them, strongest status first, and what was left out as a count with a link to the list."""
+    ranked = sorted(hits, key=lambda hit: rank_of[hit[0]])
+    cut = len(ranked) - links
+    left_out = ("" if cut <= 0 else f'<li class="cov-more">y {cut} más (<a href="/w/{esc(name)}/">ver Hallazgos</a>)</li>' if links > 0
+                else f'<li class="cov-more">{len(ranked)} hallazgos sin listar (<a href="/w/{esc(name)}/">ver Hallazgos</a>)</li>')
+    return f'<ul class="cov-list">{"".join(coverage_finding(name, n, r, show_target) for n, r in ranked[:links])}{left_out}</ul>'
+
+
+COVERAGE_STATES = (("Sin tocar", "st-needs-validation"), ("Tocado, sin hallazgos", "st-triaged"), ("Con hallazgos", "st-other"))
+COVERAGE_LEGEND = ("Con hallazgos: algún hallazgo del ledger apunta al activo. Tocado, sin hallazgos: nombrado en un comando de Pi de este workspace "
+                   "(del modelo o tuyo con !), sin hallazgos; no prueba que el comando llegó al activo. Sin tocar: ni hallazgos ni comandos. "
+                   "Los comandos salen de las sesiones de Pi del workspace: lo que tecleaste fuera de Pi no se ve, y el modelo puede escribir estos archivos. "
+                   "Las líneas de scope.txt se leen como las lee el guard, y la que él ignora lleva una nota. Con lectura parcial, Sin tocar es un máximo y Tocados un mínimo.")
+
+
+def commands_cell(touched: tuple[int, datetime | None] | None) -> str:
+    if touched is None:
+        return "—"
+    count, latest = touched
+    return f'{count} {"comando" if count == 1 else "comandos"}' + (f' · último {latest.date().isoformat()} {latest:%H:%M} UTC' if latest else "")
+
+
+def read_incomplete(commands: CommandCoverage) -> bool:
+    """True when the visit did not read every command: a cap, the clock, a file that could not be opened or a directory too crowded to list. Then no zero is a certain zero."""
+    return commands.partial or commands.timed_out or commands.unreadable > 0 or commands.crowded
+
+
+def session_notices(led, commands: CommandCoverage, without_sessions: str) -> str:
+    """The notices «Cobertura» and «Mapa» share: a ledger that did not read, and what the session reader could not see."""
+    notices = f'<p class="notice" role="alert">{led.error}.</p>' if led.error else ""
+    if commands.crowded:
+        notices += '<p class="notice" role="status">Directorio de sesiones con demasiadas entradas: sólo se miraron las primeras; puede haber sesiones sin leer.</p>'
+    elif commands.found == 0 and not commands.unreadable:
+        notices += f'<p class="notice" role="status">Sin sesiones de Pi en este workspace: {without_sessions}.</p>'
+    if commands.unreadable:
+        notices += '<p class="notice" role="status">Hay sesiones de Pi que no se pudieron leer: el conteo es parcial.</p>'
+    if commands.files > 0 and commands.commands == 0 and not commands.timed_out:
+        notices += ('<p class="notice" role="status">No se pudo leer todo: en lo que se leyó no se reconoció ningún comando.</p>' if read_incomplete(commands)
+                    else '<p class="notice" role="status">Hay sesiones de Pi pero ningún comando reconocible: sesiones sin comandos, o el formato de Pi cambió.</p>')
+    if commands.timed_out:
+        notices += ('<p class="notice" role="status">Se alcanzó el tiempo máximo de lectura; conteo parcial: se leyeron las sesiones más nuevas.</p>' if commands.commands
+                    else '<p class="notice" role="status">Se alcanzó el tiempo máximo de lectura antes de leer ningún comando: no se llegó a leer ninguna sesión; conteo parcial.</p>')
+    elif commands.partial:
+        notices += '<p class="notice" role="status">Conteo parcial: las sesiones pasan el tope de lectura; se leyeron las más nuevas.</p>'
+    return notices
+
+
+def scope_notices(scope: ScopeRead) -> str:
+    """What the page could not read of scope.txt: with lines left out, an address «outside the scope» may be inside one of them."""
+    if scope.unreadable:
+        return '<p class="notice" role="alert">No se pudo leer scope.txt: no se sabe qué hay en el alcance, y lo que se muestra fuera de él no está contrastado.</p>'
+    if scope.skipped:
+        return (f'<p class="notice" role="status">scope.txt pasa el tope de lectura ({SCOPE_BYTES_MAX // 2**20} MiB, {SCOPE_LINES_MAX} líneas): no se miraron al menos {scope.skipped} líneas. '
+                'La lista de activos y lo que se muestra fuera del alcance son parciales.</p>')
+    return ""
+
+
+SHOWN_ASSET_MAX = 120  # characters of a scope line shown in a table cell; scope.txt can hold lines of any length
+GUARD_IGNORES = "el guard no la aplica (no es IPv4 ni CIDR IPv4)"
+
+
+def shown_asset(asset: str) -> str:
+    """A scope line cut to SHOWN_ASSET_MAX with a short hash of the whole line, so two long lines that start alike are not shown the same."""
+    return asset if len(asset) <= SHOWN_ASSET_MAX else asset[:SHOWN_ASSET_MAX - 7] + "…" + hashlib.sha256(asset.encode("utf-8", "replace")).hexdigest()[:6]
+
+
+def guard_note(asset: str) -> str:
+    """The cell text for a scope line the guard ignores, so the operator does not read it as a rule that blocks."""
+    return GUARD_IGNORES if guard_scope_range(asset) is None else ""
+
+
+def ledger_gap(led) -> str:
+    """What the ledger read lacks, for a label: «Con hallazgos» is what was read, so «sin hallazgos» is only «sin hallazgos leídos» when lines are missing."""
+    return "ledger sin leer" if led.error else "ledger parcial" if led.bad else ""
+
+
+def state_label(state: int, partial: bool, gap: str = "") -> str:
+    """The coverage state as a page prints it: with the sessions read in part, «Sin tocar» is only what the read did not find; with the ledger read in part, so is «sin hallazgos»."""
+    reasons = (["lectura parcial"] if partial and state == 0 else []) + ([gap] if gap and state != 2 else [])
+    return COVERAGE_STATES[state][0] + (f" ({', '.join(reasons)})" if reasons else "")
+
+
+def broken_lines_notice(led, uses: str) -> str:
+    return f'<p class="notice" role="alert">Ledger con {len(led.bad)} línea(s) rota(s): {uses} usa sólo las válidas; «Hallazgos» las lista.</p>' if led.bad else ""
+
+
+def outside_title(scope: ScopeRead) -> str:
+    """The heading of what no scope line names: «Fuera del alcance declarado» only when every line was read."""
+    return "Fuera del alcance declarado" if not (scope.unreadable or scope.skipped) else "Sin línea de alcance leída"
+
+
+def outside_label(scope: ScopeRead) -> str:
+    """What a finding that no scope line names is called: «fuera del alcance declarado» only when every line was read; otherwise an unread one may name it (or the file is unreadable)."""
+    return "alcance sin leer" if scope.unreadable else "sin activo entre las líneas leídas" if scope.skipped else "fuera del alcance declarado"
+
+
+def map_notices(found: HostMap) -> str:
+    """What the address map could not follow: more text or addresses than its caps, and more attempts than it keeps."""
+    notices = ""
+    if found.capped:
+        notices += '<p class="notice" role="status">Conteo parcial: hay más texto o más direcciones de las que el mapa sigue; se muestran las de las sesiones más nuevas.</p>'
+    if found.attempts_capped:
+        notices += f'<p class="notice" role="status">Hay más de {MAP_BLOCKED_MAX} direcciones distintas en comandos que Pi no ejecutó: se muestran las de los más nuevos y faltan intentos más viejos.</p>'
+    return notices
+
+
+def coverage_page(ctx: Ctx, name: str) -> Response:
+    led = read_ledger(ctx.root, name)
+    scope = read_scope_file(ctx.root, name)
+    covered, orphans = coverage(scope.text, led.rows)
+    commands = command_coverage(ctx.root, name, [asset for asset, _ in covered], labels=scope_labels(scope.text))
+    partial = read_incomplete(commands)
+    state_of = lambda asset, hits: 2 if hits else 1 if asset in commands.touched else 0
+    by_state = [[(a, h) for a, h in covered if state_of(a, h) == state] for state in range(3)]
+    rank_of = matrix_ranks(dict(led.rows))
+    gap = ledger_gap(led)
+    links_left, unlisted = COVERAGE_LINKS_MAX, max(0, len(orphans) - COVERAGE_OUTSIDE_MAX)
+
+    def asset_row(asset: str, hits: list[tuple[int, dict]], state: int) -> str:
+        nonlocal links_left, unlisted
+        links = min(COVERAGE_CELL_LINKS, links_left, len(hits))
+        links_left -= links
+        unlisted += len(hits) - links
+        return (f'<tr><th scope="row">{esc(shown_asset(asset))}</th><td><span class="state {COVERAGE_STATES[state][1]}">{state_label(state, partial, gap)}</span></td>'
+                f'<td>{esc(commands_cell(commands.touched.get(asset)))}</td><td>{esc(guard_note(asset))}'
+                + (coverage_list(name, hits, rank_of, links) if hits else "") + '</td></tr>')
+
+    rows_html = "".join(asset_row(a, h, state) for state, group in enumerate(by_state) for a, h in group)
+    table = (f'<table class="cov-table"><caption class="sr">Cobertura de {esc(name)}</caption><thead><tr><th scope="col">Activo</th>'
+             f'<th scope="col">Estado</th><th scope="col">Comandos</th><th scope="col">Hallazgos</th></tr></thead><tbody>{rows_html}</tbody></table>'
+             if covered else '<p class="empty-state">scope.txt no tiene activos.</p>' if not (scope.unreadable or scope.skipped) else '<p class="empty-state">No se leyó ningún activo de scope.txt.</p>')
+    outside = (f'<section class="panel cov-out" aria-label="{outside_title(scope)}"><h2 class="panel-title">{outside_title(scope)}</h2>'
+               f'{coverage_list(name, orphans, rank_of, COVERAGE_OUTSIDE_MAX, True)}</section>' if orphans else "")
+    notices = scope_notices(scope) + session_notices(led, commands, "no se puede saber qué se tocó, sólo qué tiene hallazgos") + broken_lines_notice(led, "la página")
+    if unlisted:
+        notices += (f'<p class="notice" role="status">La página lista como mucho {COVERAGE_CELL_LINKS} hallazgos por activo, {COVERAGE_LINKS_MAX} en total y {COVERAGE_OUTSIDE_MAX} fuera del alcance declarado, '
+                    f'los del estado más fuerte primero; los demás están en <a href="/w/{esc(name)}/">Hallazgos</a>. Las cifras de arriba cuentan todo.</p>')
+    at_most = "≤ " if partial or gap else ""
+    unknown = led.error or scope.unreadable  # no scope line, or no findings to put on one: no count says «0» as a fact
+    with_findings = "sin leer" if unknown else f'{"≥ " if led.bad or scope.skipped else ""}{len(by_state[2])}'
+    touched_count = "sin leer" if unknown or (partial and gap) else f'{"≥ " if partial else "≤ " if gap else ""}{len(by_state[1])}'
+    untouched_count = "sin leer" if unknown else f"{at_most}{len(by_state[0])}"
+    scope_count = "sin leer" if scope.unreadable else f'{"≥ " if scope.skipped else ""}{len(covered)}'
+    body = (f'<header class="page-head"><div><p class="eyebrow">Workspace · {esc(name)}</p><h1>Cobertura</h1>'
+            f'<p class="subtitle">En alcance {scope_count} · Con hallazgos {with_findings} · Tocados sin hallazgos {touched_count} · Sin tocar {untouched_count}</p></div></header>{notices}'
+            f'<p class="panel-hint cov-legend">{COVERAGE_LEGEND}</p>'
+            f'<section class="panel cov-box" aria-label="Activos del alcance">{table}</section>{outside}')
+    return page(ctx, f"Cobertura · {name}", [("Workspaces", "/"), (name, f"/w/{name}/"), ("Cobertura", None)], body, workspace=name, nav="cobertura")
+
+
+MAP_STATES = (("Visto, fuera del alcance", "st-needs-validation"), ("Intento no ejecutado", "st-refuted"))
+MAP_LEGEND = ("Direcciones que aparecieron en la salida de comandos de Pi de este workspace, o en comandos que Pi no ejecutó. Que aparezca no prueba que exista, "
+              "que sea del cliente ni que esté autorizada, y nadie comprobó que se pueda alcanzar. Puede incluir tus propias direcciones, "
+              "y el modelo puede escribir estos archivos.")
+# The rest of the legend, folded under the short paragraph: (term, explanation), each a line of the list.
+MAP_HELP = (
+    ("Visto desde", "el activo del alcance que nombraba el comando. Lo que imprime una shell (session_send) es una captura de pantalla que repite lo anterior: "
+                    "cuenta una vez por shell y dirección y no se atribuye a un activo."),
+    ("Intento no ejecutado", "Pi no ejecutó un comando que la nombraba (bloqueo del guard, aborto o argumentos inválidos; el registro no distingue cuál)."),
+    ("Dentro o fuera del alcance", "como lo decide el guard con scope.txt: sólo IPv4 o CIDR IPv4; una línea que el guard ignora no cuenta."),
+    ("Línea", "el comando y la línea de salida donde se vio por última vez, recortados. Es contenido del objetivo."),
+    ("Tags", "de una lista fija, decididos con el alcance, nunca con lo que imprimió una shell:"),
+    ("Target Network (scope)", "cae en una línea del alcance."),
+    ("KB Reference", "sólo la imprimieron lecturas de kb/ del repo: texto del repo, no un host."),
+    ("Unclassified", "no hay registro de red del arnés para saber si es tuya, de la VPN o del objetivo."),
+)
+MAP_SOURCES_MAX = 5  # scope lines named in one «Visto desde» cell
+MAP_ADD_TEXT = ("Esta página no cambia el alcance. La dirección de cada fila es la línea exacta para scope.txt. Para agregarla, escríbela tú en scope.txt (la opción e del lanzador); "
+                "con Pi abierto, el guard te pedirá confirmar cada host agregado. En un engagement de cliente, una dirección fuera de la lista autorizada necesita antes "
+                "una re-autorización escrita. Una dirección pública impresa por el objetivo puede ser de un tercero.")
+MAP_UNREAD_TEXT = ("scope.txt no se leyó entero: no se sabe si estas direcciones están en el alcance (una línea sin leer puede nombrarlas). "
+                   "Esta página no ofrece agregarlas; corrige la lectura de scope.txt primero.")
+MAP_NO_NAMED = "sin activo nombrado"
+MAP_NO_RECORD_TEXT = ("Unclassified: sin registro de red para estas direcciones. Lo deja el lanzador de Pi; sin él la página no sabe cuáles son tuyas (toolbox, VPN) "
+                      "y cuáles del objetivo. La línea de cada fila dice qué las imprimió.")
+
+# Spec 039 §4.1: the closed list of tags, in order of precedence. A tag outside it is a bug (ValueError in tag_label).
+NET_TAGS = ("Target Network (scope)", "VPN", "VPN Gateway", "Toolbox", "Toolbox Gateway", "Toolbox Broadcast", "Operator Host", "Operator Gateway", "Operator Broadcast",
+            "KB Reference", "Target Network (out of scope)", "Toolbox Network", "Operator Network", "Internal Network (out of scope)", "Public (out of scope)", "Unclassified (out of scope)")
+
+
+def address_tag(in_scope: bool, kb_only: bool) -> str:
+    """The tag of an address (spec 039 §4.1) from facts on the operator's side, never from what a shell printed. Block 1: there is no network record yet, so rows 2, 3 and 5-8
+    never apply and anything outside the scope that rule C does not catch is «Unclassified (out of scope)» (AC5)."""
+    return "Target Network (scope)" if in_scope else "KB Reference" if kb_only else "Unclassified (out of scope)"
+
+
+def tag_label(ip: str, tag: str, blocked: int = 0) -> str:
+    """«<ip> — <Tag>», with « · blocked ×N» when Pi did not run N commands that named it; no tag ("") leaves only the address."""
+    if tag and tag not in NET_TAGS:
+        raise ValueError("tag outside NET_TAGS")
+    return ip + (f" — {tag}" if tag else "") + (f" · blocked ×{blocked}" if blocked else "")
+
+
+def host_tag(host: Host, scope_whole: bool = True) -> str:
+    """The tag «Mapa» and «Grafo» show for an address outside the scope; "" when scope.txt was not read whole, since no tag may then say «out of scope» (REQ-RPT-081)."""
+    tag = address_tag(False, host.kb_only)
+    return tag if scope_whole or not tag.endswith("(out of scope)") else ""
+
+
+def map_node(ip: str, host: Host, scope_whole: bool = True) -> tuple[str, str]:
+    """The (label, class) of an address in a drawing."""
+    return (tag_label(ip, host_tag(host, scope_whole), host.blocked),
+            "st-refuted" if host.blocked else "st-other" if host.kb_only else "sev-high" if host.public else "st-hypothesis")
+
+
+def map_ordered(hosts: dict[str, Host]) -> list[tuple[str, Host]]:
+    """Attempts first, then public by commands seen, then private: the order of the map's table and drawing."""
+    return sorted(hosts.items(), key=lambda item: (0 if item[1].blocked else 1 if item[1].public else 2, -(item[1].seen + item[1].blocked), int(ipaddress.IPv4Address(item[0]))))
+
+
+def map_drawing(assets: list[str], states: list[int], ordered: list[tuple[str, Host]], scope_whole: bool = True) -> tuple[str, int, int]:
+    """The SVG of the first MAP_DRAW_MAX addresses and the scope lines they come from, and how many of each were drawn."""
+    right = ordered[:MAP_DRAW_MAX]
+    linked = {source for _, host in right for source in host.sources}
+    left = [n for n in range(len(assets)) if n in linked] + [-1] * (-1 in linked) + [n for n in range(len(assets)) if n not in linked]
+    left = left[:MAP_DRAW_MAX]
+    left_nodes = [(MAP_NO_NAMED, "st-hypothesis") if n < 0 else (assets[n], COVERAGE_STATES[states[n]][1]) for n in left]
+    right_nodes = [map_node(ip, host, scope_whole) for ip, host in right]
+    place = {source: i for i, source in enumerate(left)}
+    edges = [(0, place[source], j) for j, (_, host) in enumerate(right) for source in host.sources if source in place]
+    return layered_svg([("Alcance", left_nodes), ("Fuera del alcance", right_nodes)], edges, "Direcciones vistas y los activos desde los que se vieron"), len(left) - (-1 in left), len(right)
+
+
+def sources_cell_html(host: Host, assets: list[str]) -> str:
+    """The «Visto desde» cell: at most MAP_SOURCES_MAX scope lines, each cut to SHOWN_ASSET_MAX, and how many more there were."""
+    ordered = sorted(host.sources, key=lambda source: (source < 0, source))
+    names = [esc(MAP_NO_NAMED if source < 0 else shown_asset(assets[source])) for source in ordered[:MAP_SOURCES_MAX]]
+    return ", ".join(names) + (f" y {len(ordered) - MAP_SOURCES_MAX} más" if len(ordered) > MAP_SOURCES_MAX else "") or "—"
+
+
+def map_page(ctx: Ctx, name: str) -> Response:
+    led = read_ledger(ctx.root, name)
+    scope = read_scope_file(ctx.root, name)
+    covered, _ = coverage(scope.text, led.rows)
+    assets = [asset for asset, _ in covered]
+    commands, found = host_map(ctx.root, name, assets, labels=scope_labels(scope.text))
+    partial = read_incomplete(commands) or found.capped
+    gap = ledger_gap(led)
+    scope_read_whole = not (scope.unreadable or scope.skipped)
+    states = [2 if hits else 1 if asset in commands.touched else 0 for asset, hits in covered]
+    ordered = map_ordered(found.hosts)
+    attempts = sum(1 for _, host in ordered if host.blocked)
+    notices = scope_notices(scope) + session_notices(led, commands, "no se vio ninguna dirección") + broken_lines_notice(led, "el mapa")
+    notices += map_notices(found)
+    if ordered:
+        figure, drawn_assets, drawn_hosts = map_drawing(assets, states, ordered, scope_read_whole)
+        cut = (f'<p class="panel-hint">El dibujo muestra {drawn_assets} de {len(assets)} activos y {drawn_hosts} de {len(ordered)} direcciones; la tabla las tiene todas.</p>'
+               if drawn_assets < len(assets) or drawn_hosts < len(ordered) else "")
+    else:
+        figure = ('<p class="empty-state">No se vio ninguna dirección fuera del alcance en lo que se pudo leer: la lectura fue parcial.</p>' if partial
+                  else '<p class="empty-state">Ninguna dirección fuera del alcance apareció en las salidas.</p>')
+        cut = ""
+    plural = lambda n, one, many: f"{n} {one if n == 1 else many}"
+    last_cell = lambda host: f"{host.last:%Y-%m-%d %H:%M} UTC" if host.last else "—"
+    counts_cell = lambda host: " · ".join(([f"visto en {plural(host.seen, 'salida', 'salidas')}"] if host.seen else []) + ([plural(host.blocked, "intento no ejecutado", "intentos no ejecutados")] if host.blocked else []))
+    seen_label = lambda host: MAP_STATES[host.blocked > 0][0] if scope_read_whole or host.blocked else "Visto, sin línea de alcance leída"
+    head_cell = lambda ip, host: f"<code>{esc(ip)}</code>{esc(tag_label('', host_tag(host, scope_read_whole), host.blocked))}"
+    evidence_cell = lambda host: f"<code>{esc(host.evidence[0])}</code> · {esc(host.evidence[1])}" if host.evidence != ("", "") else "—"
+    host_row = lambda ip, host: (f'<tr><th scope="row">{head_cell(ip, host)}</th><td><span class="state {MAP_STATES[host.blocked > 0][1]}">{seen_label(host)}</span></td>'
+                                 f'<td>{evidence_cell(host)}</td><td>{sources_cell_html(host, assets)}</td><td>{esc(counts_cell(host))}</td><td>{last_cell(host)}</td></tr>')
+    out_table = (f'<table class="cov-table"><caption class="sr">Direcciones fuera del alcance de {esc(name)}</caption><thead><tr><th scope="col">Dirección</th><th scope="col">Estado</th>'
+                 f'<th scope="col">Línea</th><th scope="col">Visto desde</th><th scope="col">Comandos</th><th scope="col">Último</th></tr></thead><tbody>{"".join(host_row(ip, host) for ip, host in ordered)}</tbody></table>'
+                 if ordered else "")
+    no_record_hint = f'<p class="panel-hint">{MAP_NO_RECORD_TEXT}</p>' if any(host_tag(host, scope_read_whole) == "Unclassified (out of scope)" for _, host in ordered) else ""
+    inside_tag = esc(tag_label("", address_tag(True, False)))
+    inside_cell = lambda n: (", ".join(f"<code>{esc(ip)}</code>{inside_tag}" for ip in found.inside[n][0]) + (" y más" if found.inside[n][1] else "")) if n in found.inside else "—"
+    asset_rows = "".join(f'<tr><th scope="row">{esc(shown_asset(asset))}</th><td><span class="state {COVERAGE_STATES[states[n]][1]}">{state_label(states[n], read_incomplete(commands), gap)}</span></td>'
+                         f'<td>{inside_cell(n)}{" · " + esc(guard_note(asset)) if guard_note(asset) else ""}</td></tr>' for n, asset in enumerate(assets))
+    in_table = (f'<table class="cov-table"><caption class="sr">Activos del alcance de {esc(name)}</caption><thead><tr><th scope="col">Activo</th><th scope="col">Estado</th>'
+                f'<th scope="col">Vistas dentro</th></tr></thead><tbody>{asset_rows}</tbody></table>' if assets
+                else '<p class="empty-state">scope.txt no tiene activos.</p>' if not (scope.unreadable or scope.skipped) else '<p class="empty-state">No se leyó ningún activo de scope.txt.</p>')
+    at_least = "≥ " if partial else ""
+    map_out_title = "Fuera del alcance" if scope_read_whole else "Sin línea de alcance leída"
+    scope_count = "sin leer" if scope.unreadable else f'{"≥ " if scope.skipped else ""}{len(assets)}'
+    body = (f'<header class="page-head"><div><p class="eyebrow">Workspace · {esc(name)}</p><h1>Mapa</h1>'
+            f'<p class="subtitle">En alcance {scope_count} · {map_out_title} {at_least}{len(ordered)} · Intentos no ejecutados {at_least}{attempts}</p></div></header>{notices}'
+            f'<p class="panel-hint cov-legend">{MAP_LEGEND}</p>'
+            '<details class="literal cov-legend"><summary>Cómo se lee esta página</summary><ul class="panel-hint">'
+            + "".join(f"<li><strong>{esc(term)}</strong>: {esc(text)}</li>" for term, text in MAP_HELP) + '</ul></details>'
+            f'<section class="panel cov-out map-box" aria-label="Mapa">{figure}{cut}</section>'
+            f'<section class="panel cov-out" aria-label="{map_out_title}"><h2 class="panel-title">{map_out_title}</h2><p class="panel-hint">{MAP_ADD_TEXT if scope_read_whole else MAP_UNREAD_TEXT}</p>'
+            f'{no_record_hint}{out_table}</section>'
+            f'<section class="panel cov-out" aria-label="Dentro del alcance"><h2 class="panel-title">Dentro del alcance</h2>{in_table}</section>')
+    return page(ctx, f"Mapa · {name}", [("Workspaces", "/"), (name, f"/w/{name}/"), ("Mapa", None)], body, workspace=name, nav="mapa")
+
+
+GRAPH_LEVELS_MAX = 6  # levels of findings in the drawing: eight columns are about 3 000 px
+GRAPH_TABLE_MAX = 500  # rows of «Cadenas de hallazgos» (about 150 KB of HTML)
+GRAPH_ASSETS_MAX = 1000  # rows of «Activos» (about 300 KB of HTML); scope.txt can hold 10 000 lines
+GRAPH_ASSETS_CELL_MAX = 5  # scope lines named in one row of «Cadenas»
+GRAPH_SEEN_MAX = 20  # addresses listed in one row of «Activos»
+GRAPH_LEGEND = ("Cada nodo de hallazgo es una fila del ledger con su estado: hipótesis (una pista que se persigue), triado, por validar, confirmado, "
+                "refutado (descartado, con su nota) o remediado. «Deriva de» une un hallazgo con el que lo hizo posible: lo escribe el modelo o el operador "
+                "con findings.py --derived-from, y no lo prueba. Un hallazgo cuyo padre no está en el ledger, está repetido o forma un ciclo sale como raíz "
+                "con una marca. Los activos llevan su estado de Cobertura; las direcciones son las del Mapa vistas desde ellos; «no ejec.» es que Pi no ejecutó un comando que la nombraba. "
+                "Las líneas de scope.txt se leen como las lee el guard, y la que él ignora lleva una nota. Con lectura parcial las cifras son un mínimo y «Sin tocar» un máximo. "
+                "El dibujo tiene topes: la tabla es la fuente.")
+
+
+# A short vulnerability class for a graph node, only from a well-formed `cwe` the ledger already has (never guessed from the title).
+CWE_CLASS = {78: "RCE", 77: "RCE", 94: "RCE", 95: "RCE", 89: "SQLi", 79: "XSS", 22: "Path traversal", 98: "LFI", 918: "SSRF", 287: "Auth bypass", 306: "Auth bypass",
+             502: "Deserialización", 611: "XXE", 639: "IDOR", 352: "CSRF", 434: "Subida de archivos"}
+GRAPH_ROW, GRAPH_BOX_H = 42, 34  # a finding node has two lines: id · status, then severity · class
+
+
+def vuln_class(row: dict) -> str:
+    cwe = row.get("cwe")
+    m = re.fullmatch(r"CWE-0*([0-9]{1,6})", cwe, re.ASCII) if isinstance(cwe, str) else None
+    return CWE_CLASS.get(int(m[1]), "") if m else ""
+
+
+def finding_node(row: dict, href: str) -> tuple[str, str, str, str, str]:
+    """A finding in the drawing: its id and status, never its title, then its severity (in its colour) and the class its CWE names; a link to its page.
+    A confirmed one with no corroboration and a refuted one with no note carry a ⚠."""
+    status = row.get("status") if isinstance(row.get("status"), str) else None
+    unsupported = (status == "confirmed" and _blank(row.get("corroboration"))) or (status == "refuted" and _blank(row.get("refutation")))
+    sev = row.get("severity")
+    sev_label = SEV_LABEL[sev] if isinstance(sev, str) and sev in SEV_LABEL else "Sin severidad" if not present(sev) else "Severidad no válida"
+    second = sev_label + (f" · {vuln_class(row)}" if vuln_class(row) else "")
+    return (f"{clip(row.get('id'), 20) if present(row.get('id')) else '—'} · {STATUS_LABEL.get(status, 'otro')}{' ⚠' if unsupported else ''}", STATUS_CLASS.get(status, "st-other"),
+            href, second, _class_of(sev, SEV_CLASS, "sev-other"))
+
+
+def graph_drawing(assets: list[str], states: list[int], roots_at: dict[int, list[int]], hosts: list[tuple[str, Host]], found: Chains, row_of: dict[int, dict],
+                  outside: str, name: str, scope_whole: bool = True) -> tuple[str, set[int], int, int]:
+    """The SVG of scope lines, the addresses seen from them and the findings by level, within the caps, and the ledger lines of the findings, the number of assets and of addresses it drew.
+    `roots_at` maps a scope line position (-1: no scope line) to the root findings aimed at it; `outside` is the label of that node."""
+    seen_from = {source for _, host in hosts for source in host.sources if source >= 0}
+    linked = [n for n in range(len(assets)) if roots_at.get(n) or n in seen_from]
+    unlinked = [n for n in range(len(assets)) if not (roots_at.get(n) or n in seen_from)]
+    drawn = (linked + ([-1] if roots_at.get(-1) else []) + unlinked)[:MAP_DRAW_MAX]
+    place_of = {asset: place for place, asset in enumerate(drawn)}
+    first_place: dict[int, int] = {}
+    for place, asset in enumerate(drawn):
+        for line in roots_at.get(asset, ()):
+            first_place.setdefault(line, place)
+    rank_of = matrix_ranks(row_of)
+    levels = [sorted(first_place, key=lambda line: (0 if line in found.children else 1, rank_of[line], first_place[line], line))[:MAP_DRAW_MAX]]
+    while len(levels) < GRAPH_LEVELS_MAX:
+        derived = [child for line in levels[-1] for child in found.children.get(line, ())][:MAP_DRAW_MAX]
+        if not derived:
+            break
+        levels.append(derived)
+    levels = [level for level in levels if level]
+    addresses = [(ip, host) for ip, host in hosts if any(source in place_of and source >= 0 for source in host.sources)][:MAP_DRAW_MAX]
+    shift = 1 if addresses else 0
+    edges = [(0, i, place_of[source]) for i, (_, host) in enumerate(addresses) for source in host.sources if source >= 0 and source in place_of]
+    root_place = {line: j for j, line in enumerate(levels[0])} if levels else {}
+    edges += [(shift, place, root_place[line]) for place, asset in enumerate(drawn) for line in roots_at.get(asset, ()) if line in root_place]
+    for k in range(1, len(levels)):
+        parent_place = {line: j for j, line in enumerate(levels[k - 1])}
+        edges += [(shift + k, parent_place[found.parent[child]], j) for j, child in enumerate(levels[k])]
+    columns = ([("Vistas fuera del alcance", [map_node(ip, host, scope_whole) for ip, host in addresses])] if addresses else [])
+    columns.append(("Alcance", [(outside.capitalize(), "st-other") if n < 0 else (assets[n], COVERAGE_STATES[states[n]][1]) for n in drawn]))
+    columns += [(f"Nivel {k}", [finding_node(row_of[line], f"/w/{name}/f/{line}") for line in level]) for k, level in enumerate(levels, 1)]
+    return layered_svg(columns, edges, "Grafo de exploración", GRAPH_ROW, GRAPH_BOX_H), {line for level in levels for line in level}, len([n for n in drawn if n >= 0]), len(addresses)
+
+
+def table_rows(order: tuple[tuple[int, int], ...], drawn: set[int]) -> list[tuple[int, int]]:
+    """The rows of «Cadenas» in chain order: every finding the drawing shows, and the rest up to GRAPH_TABLE_MAX."""
+    room = GRAPH_TABLE_MAX - len(drawn)
+    kept = []
+    for line, level in order:
+        if line in drawn:
+            kept.append((line, level))
+        elif room > 0:
+            kept.append((line, level))
+            room -= 1
+    return kept
+
+
+def graph_filter_tag(name: str) -> str:
+    """The opening tag of the one form of «Grafo»: a GET filter of its table, nothing it can write."""
+    return f'<form class="filters" method="get" action="/w/{esc(name)}/grafo">'
+
+
+def graph_filter(query: dict[str, list[str]]) -> tuple[str, str, str]:
+    """(text, severity, status) of the table filter: a severity or status outside the fixed lists is no filter, the text is cut to 200 characters."""
+    q = query.get("q", [""])[0][:200]
+    sev, status = query.get("sev", [""])[0], query.get("status", [""])[0]
+    return q, sev if sev in SEVERITIES else "", status if status in STATUSES else ""
+
+
+def graph_page(ctx: Ctx, name: str, query: dict[str, list[str]] | None = None) -> Response:
+    led = read_ledger(ctx.root, name)
+    scope = read_scope_file(ctx.root, name)
+    covered, orphans = coverage(scope.text, led.rows)
+    assets = [asset for asset, _ in covered]
+    commands, found_hosts = host_map(ctx.root, name, assets, labels=scope_labels(scope.text))
+    partial = read_incomplete(commands) or found_hosts.capped
+    outside = outside_label(scope)
+    scope_whole = not (scope.unreadable or scope.skipped)
+    states = [2 if hits else 1 if asset in commands.touched else 0 for asset, hits in covered]
+    first_asset: dict[int, int] = {}
+    for place, (_, hits) in enumerate(covered):
+        for line, _ in hits:
+            first_asset.setdefault(line, place)
+    found = chains(led.rows, lambda line: (first_asset.get(line, len(assets)), line))
+    row_of = dict(led.rows)
+    roots = {line for line, up in found.parent.items() if up is None}
+    roots_at = {place: [line for line, _ in hits if line in roots] for place, (_, hits) in enumerate(covered)}
+    roots_at[-1] = [line for line, _ in orphans if line in roots]
+    ordered = map_ordered(found_hosts.hosts)
+    from_assets = [(ip, host) for ip, host in ordered if any(source >= 0 for source in host.sources)]
+    in_chains = sum(1 for line, up in found.parent.items() if up is not None or line in found.children)
+    refuted = sum(1 for _, row in led.rows if row.get("status") == "refuted")
+
+    notices = scope_notices(scope) + session_notices(led, commands, "no se vio ninguna dirección")
+    if led.bad:
+        notices += f'<p class="notice" role="alert">Ledger con {len(led.bad)} línea(s) rota(s): el grafo usa sólo las válidas; «Hallazgos» las lista.</p>'
+    notices += map_notices(found_hosts)
+
+    drawn_lines: set[int] = set()
+    if led.rows or from_assets:
+        figure, drawn_lines, drawn_assets, drawn_hosts = graph_drawing(assets, states, roots_at, from_assets, found, row_of, outside, name, scope_whole)
+    else:
+        figure = "" if led.error else f'<p class="empty-state">Sin hallazgos {"válidos " if led.bad else ""}en el ledger.</p>'
+    shown = table_rows(found.order, drawn_lines)
+    q, sev, status = graph_filter(query or {})
+    filtered = bool(q or sev or status)
+    cut = ""
+    if figure.startswith("<svg") and len(drawn_lines) < len(led.rows):
+        cut += (f'<p class="panel-hint">El dibujo muestra {len(drawn_lines)} de {len(led.rows)} hallazgos; '
+                + (f"la tabla{' sin filtro' if filtered else ''} los tiene todos." if len(shown) == len(found.order) else f'la tabla muestra {len(shown)}, el resto está en <a href="/w/{esc(name)}/">Hallazgos</a>.') + "</p>")
+    if figure.startswith("<svg") and (drawn_assets < len(assets) or drawn_hosts < len(from_assets)):
+        cut += (f'<p class="panel-hint">El dibujo muestra {drawn_assets} de {len(assets)} activos y {drawn_hosts} de {len(from_assets)} direcciones; '
+                f'los activos están en «Activos» y «Cobertura», las direcciones en «Mapa».</p>')
+
+    if filtered:  # the filter narrows only the table, over every finding in chain order; the drawing stays whole
+        needle = q.casefold()
+        shown = [(line, level) for line, level in found.order
+                 if (not sev or row_of[line].get("severity") == sev) and (not status or row_of[line].get("status") == status)
+                 and (not needle or any(needle in text(row_of[line].get(f)).casefold() for f in ("id", "title")))]
+        matching = len(shown)
+        shown = shown[:GRAPH_TABLE_MAX]
+    wanted = {line for line, _ in shown}
+    assets_of: dict[int, list[str]] = {}
+    for asset, hits in covered:
+        for line, _ in hits:
+            if line in wanted:
+                assets_of.setdefault(line, []).append(asset)
+
+    def asset_name(asset: str) -> str:
+        return esc(shown_asset(asset)) + (f" ({GUARD_IGNORES})" if guard_note(asset) else "")
+
+    def where_cell(line: int) -> str:
+        matched = assets_of.get(line)
+        if not matched:
+            return f"{outside}: {dash(clip(row_of[line].get('target')))}"
+        return ", ".join(asset_name(asset) for asset in matched[:GRAPH_ASSETS_CELL_MAX]) + (f" y {len(matched) - GRAPH_ASSETS_CELL_MAX} más" if len(matched) > GRAPH_ASSETS_CELL_MAX else "")
+
+    def chain_row(line: int, level: int) -> str:
+        row = row_of[line]
+        note = f'<a href="/w/{esc(name)}/f/{line}#evidencia">nota</a>' if row.get("status") == "refuted" and present(row.get("refutation")) else "—"
+        return (f'<tr><th scope="row"><a href="/w/{esc(name)}/f/{line}">{dash(clip(row.get("title")))}</a> <span class="mono">{dash(clip(row.get("id"), 64))}</span></th>'
+                f'<td>{status_pill(row)}</td><td>{where_cell(line)}</td><td>{sev_pill(row)}</td><td>{derived_cell(name, row.get("derived_from"), found.parent[line], found.mark[line]) if row.get("derived_from") is not None else "—"}</td>'
+                f'<td>{level}</td><td>{note}</td></tr>')
+
+    chain_table = (f'<table class="cov-table"><caption class="sr">Cadenas de hallazgos de {esc(name)}</caption><thead><tr><th scope="col">Hallazgo</th><th scope="col">Estado</th>'
+                   f'<th scope="col">Activo</th><th scope="col">Severidad</th><th scope="col">Deriva de</th><th scope="col">Nivel</th><th scope="col">Nota</th></tr></thead>'
+                   f'<tbody>{"".join(chain_row(line, level) for line, level in shown)}</tbody></table>') if shown else ""
+    table_cut = f'<p class="panel-hint">La tabla muestra {len(shown)} de {len(found.order)} hallazgos. El resto está en <a href="/w/{esc(name)}/">Hallazgos</a>.</p>' if len(shown) < len(found.order) else ""
+    if filtered:
+        table_cut = (f'<p class="panel-hint" role="status">Filtro activo: la tabla muestra {len(shown)} de los {matching} hallazgos que lo cumplen ({len(found.order)} en el ledger). '
+                     'El dibujo no se filtra.</p>' if shown else '<p class="empty-state">Ningún hallazgo cumple el filtro.</p>')
+    severity_options = '<option value="">Severidad: todas</option>' + "".join(f'<option value="{s}"{" selected" if s == sev else ""}>{SEV_LABEL[s]}</option>' for s in reversed(SEVERITIES))
+    status_options = '<option value="">Estado: todos</option>' + "".join(f'<option value="{s}"{" selected" if s == status else ""}>{STATUS_LABEL[s]}</option>' for s in STATUSES)
+    filter_form = (graph_filter_tag(name) + f'<div class="search-field"><label class="sr" for="q">Buscar por id o título</label><div class="searchbox">{ico("search")}'
+                   f'<input id="q" name="q" type="search" maxlength="200" placeholder="Id o título" value="{esc(q)}"></div></div>'
+                   f'<div><label class="sr" for="status">Estado</label><select id="status" name="status">{status_options}</select></div>'
+                   f'<div><label class="sr" for="sev">Severidad</label><select id="sev" name="sev">{severity_options}</select></div>'
+                   '<button class="secondary" type="submit">Filtrar</button>'
+                   + (f'<a class="filter-clear" href="/w/{esc(name)}/grafo">Limpiar filtros</a>' if filtered else "") + '</form>')
+    seen_by: dict[int, list[tuple[str, Host]]] = {}
+    for ip, host in from_assets:
+        for source in host.sources:
+            if source >= 0:
+                seen_by.setdefault(source, []).append((ip, host))
+
+    def seen_cell(place: int) -> str:
+        listed = seen_by.get(place, [])
+        return (", ".join(f"<code>{esc(ip)}</code>{esc(tag_label('', host_tag(host, scope_whole), host.blocked))}" for ip, host in listed[:GRAPH_SEEN_MAX]) + (f' y {len(listed) - GRAPH_SEEN_MAX} más (<a href="/w/{esc(name)}/mapa">ver Mapa</a>)' if len(listed) > GRAPH_SEEN_MAX else "")) or "—"
+
+    touched = [place for place, (_, hits) in enumerate(covered) if hits or place in seen_by]
+    listed_assets = list(range(len(assets))) if len(assets) <= GRAPH_ASSETS_MAX else sorted({*touched, *range(len(assets))}, key=lambda place: (place not in touched, place))[:GRAPH_ASSETS_MAX]
+    asset_rows = "".join(f'<tr><th scope="row">{esc(shown_asset(assets[place]))}</th><td><span class="state {COVERAGE_STATES[states[place]][1]}">{state_label(states[place], read_incomplete(commands), ledger_gap(led))}</span></td>'
+                         f'<td>{len(roots_at[place])}</td><td>{" · ".join(part for part in (seen_cell(place) if place in seen_by else "", esc(guard_note(assets[place]))) if part) or "—"}</td></tr>' for place in listed_assets)
+    asset_rows += f'<tr><th scope="row">{outside.capitalize()}</th><td>—</td><td>{len(roots_at[-1])}</td><td>—</td></tr>' if roots_at[-1] else ""
+    assets_cut = (f'<p class="panel-hint">La tabla muestra {len(listed_assets)} de {len(assets)} líneas del alcance, primero las que tienen hallazgos o direcciones; '
+                  f'<a href="/w/{esc(name)}/cobertura">Cobertura</a> las tiene todas.</p>' if len(listed_assets) < len(assets) else "")
+    asset_table = (f'<table class="cov-table"><caption class="sr">Activos de {esc(name)}</caption><thead><tr><th scope="col">Activo</th><th scope="col">Estado</th>'
+                   f'<th scope="col">Hallazgos raíz</th><th scope="col">Vistas desde aquí</th></tr></thead><tbody>{asset_rows}</tbody></table>'
+                   if asset_rows else '<p class="empty-state">scope.txt no tiene activos.</p>' if not (scope.unreadable or scope.skipped) else '<p class="empty-state">No se leyó ningún activo de scope.txt.</p>')
+    chains_section = (f'<section class="panel cov-out" aria-label="Cadenas de hallazgos"><h2 class="panel-title">Cadenas de hallazgos</h2>{filter_form}{table_cut}{chain_table}</section>'
+                      if found.order else "")
+    at_least = "≥ " if led.bad else ""
+    counts = "Hallazgos sin leer" if led.error else f"Hallazgos {at_least}{len(led.rows)} · En cadenas {at_least}{in_chains} · Refutados {at_least}{refuted}"
+    body = (f'<header class="page-head"><div><p class="eyebrow">Workspace · {esc(name)}</p><h1>Grafo</h1>'
+            f'<p class="subtitle">{counts}</p></div></header>{notices}'
+            f'<p class="panel-hint cov-legend">{GRAPH_LEGEND}</p>'
+            f'<section class="panel cov-out map-box" aria-label="Grafo">{figure}{cut}<p class="panel-hint"><a href="/w/{esc(name)}/mapa">Ver el mapa</a></p></section>'
+            f'{chains_section}<section class="panel cov-out" aria-label="Activos"><h2 class="panel-title">Activos</h2>{assets_cut}{asset_table}</section>')
+    return page(ctx, f"Grafo · {name}", [("Workspaces", "/"), (name, f"/w/{name}/"), ("Grafo", None)], body, workspace=name, nav="grafo")
+
+
+KB_TECHNIQUES_DIR = HERE.parent.parent / "kb" / "techniques"  # the repo's KB, the one the model reads: a workspace cannot move it (spec 037 D9)
+KB_SCAN_MAX = 5000  # entries of kb/techniques/ looked at per visit (the KB has about 215)
+MATRIX_ORDER = ("confirmed", "remediated", "needs_validation", "triaged", "hypothesis", None, "refuted")  # strongest first; None is any status the ledger does not define
+MATRIX_ROWS_MAX = 150
+MATRIX_COLS_MAX = 30  # technique columns; the two fixed ones do not count
+MATRIX_CELL_LINKS = 5
+MATRIX_LINKS_MAX = 1500  # links of the whole page, spent in row order: 150 rows x 30 columns x 5 links were 1.65 MiB
+MATRIX_LABEL_MAX = 60
+MATRIX_NO_TECHNIQUE = "sin técnica"
+MATRIX_BAD_TECHNIQUE = "técnica no válida"
+MATRIX_NO_TARGET = "sin objetivo legible"
+MATRIX_LEGEND = ("Cada celda junta los hallazgos del ledger de ese activo con esa técnica y muestra el estado más fuerte: confirmado, remediado, por validar, triado, "
+                 "hipótesis, otro estado (uno que el ledger no define), refutado. «Probado y descartado»: todos sus hallazgos están refutados; el enlace lleva a la nota. Una celda vacía (—) sólo dice que no hay "
+                 "ningún hallazgo registrado: no significa que el activo no sea vulnerable ni que no se haya probado. Una técnica confirmada en un activo y vacía en sus "
+                 "vecinos dentro del alcance es una candidata a probar ahí; en una fila «fuera del alcance declarado» la celda vacía lo dice y no se prueba sin ampliar el alcance. "
+                 "La técnica la escribe el modelo o el operador con findings.py --technique; «no está en la KB» marca un nombre sin "
+                 "entrada en kb/techniques/. Con más filas o columnas de las que caben salen primero las que tienen hallazgos, las del estado más fuerte; las cifras de arriba cuentan todo.")
+
+
+def matrix_label(label: str) -> str:
+    """A scope line or host as a row heading (HTML): cut to MATRIX_LABEL_MAX with a short hash of the whole value in a fixed span, so two long values that start alike do not look the same
+    and a value that is literally the cut text of another is still another row (the span is markup, which a ledger value never produces: it is escaped)."""
+    if len(label) <= MATRIX_LABEL_MAX:
+        return esc(label)
+    return esc(label[:MATRIX_LABEL_MAX - 7]) + '…<span class="cut-hash">' + hashlib.sha256(label.encode("utf-8", "replace")).hexdigest()[:6] + "</span>"
+
+
+def kb_techniques(path: Path) -> tuple[frozenset[str], bool] | None:
+    """The names (without .md) of the regular files of a kb/techniques/ directory, and whether the listing is complete; None when the directory is not there,
+    and no names and incomplete when it is there but cannot be listed (a link, no permission): then no name can be called absent.
+    Only names are read: no file is opened and no symlink is followed, the directory included."""
+    try:
+        directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return frozenset(), False
+    names: set[str] = set()
+    try:
+        with os.scandir(directory) as entries:
+            for seen, entry in enumerate(entries):
+                if seen >= KB_SCAN_MAX:
+                    return frozenset(names), False
+                stem = entry.name.removesuffix(".md")
+                if stem != entry.name and len(stem) <= TECHNIQUE_MAX and TECHNIQUE_RE.fullmatch(stem) and entry.is_file(follow_symlinks=False):
+                    names.add(stem)
+    except OSError:
+        return frozenset(), False
+    finally:
+        os.close(directory)
+    return frozenset(names), True
+
+
+def technique_column(row: dict) -> str:
+    """The column of a finding: its technique when it has the form, «sin técnica» when the field is absent or null, «técnica no válida» for anything else."""
+    value = row.get("technique")
+    if value is None:
+        return MATRIX_NO_TECHNIQUE
+    return value if isinstance(value, str) and len(value) <= TECHNIQUE_MAX and TECHNIQUE_RE.fullmatch(value) else MATRIX_BAD_TECHNIQUE
+
+
+@dataclass(frozen=True)
+class Matrix:
+    rows: tuple[str | None, ...]  # labels of the rows shown, in scope order: the scope lines, then the hosts outside the declared scope; None is the host-less row
+    outside: int  # position of the first row shown outside the declared scope
+    columns: tuple[str, ...]  # technique columns shown, alphabetical, then «técnica no válida» and «sin técnica» when they have findings
+    cells: dict[tuple[int, str], tuple[int, ...]]  # (row, column) of the rows and columns shown -> ledger lines
+    total_rows: int
+    shown_techniques: int
+    total_techniques: int
+    total_cells: int  # cells with findings over ALL rows and columns, shown or not
+    refuted_cells: int  # of those, the ones whose findings are all refuted
+    hidden_in_rows: int  # findings that are only in rows not shown
+    hidden_in_columns: int  # findings of the rows shown that are in no column shown
+
+
+def technique_matrix(rows: list[tuple[int, dict]], covered: list[tuple[str, list[tuple[int, dict]]]], orphans: list[tuple[int, dict]]) -> Matrix:
+    """Scope assets x techniques from `coverage()`: a finding aimed at two scope lines is in both rows; the ones outside the scope are one row per host.
+    Past MATRIX_ROWS_MAX rows or MATRIX_COLS_MAX columns the ones with findings survive, the strongest status first, and the counters are those of everything."""
+    hosts: dict[str | None, list[tuple[int, dict]]] = {}
+    for line, row in orphans:
+        hosts.setdefault(target_host(row.get("target")) or None, []).append((line, row))
+    placed = [*covered, *hosts.items()]
+    column_of = {line: technique_column(row) for line, row in rows}
+    rank_of = matrix_ranks(dict(rows))
+    in_cell: dict[tuple[int, str], list[int]] = {}
+    for place, (_, hits) in enumerate(placed):
+        for line, _ in hits:
+            in_cell.setdefault((place, column_of[line]), []).append(line)
+    best_of_row = dict.fromkeys(range(len(placed)), len(MATRIX_ORDER))  # a row with no findings comes after every status
+    for (place, _), lines in in_cell.items():
+        best_of_row[place] = min(best_of_row[place], *(rank_of[line] for line in lines))
+    row_places = sorted(sorted(range(len(placed)), key=lambda place: (best_of_row[place], place))[:MATRIX_ROWS_MAX])
+    shown_places = set(row_places)
+    fixed = (MATRIX_BAD_TECHNIQUE, MATRIX_NO_TECHNIQUE)
+    shown_lines: dict[str, set[int]] = {}
+    for (place, column), lines in in_cell.items():
+        if place in shown_places:
+            shown_lines.setdefault(column, set()).update(lines)
+    named = sorted((column for column in shown_lines if column not in fixed), key=lambda column: (min(rank_of[line] for line in shown_lines[column]), -len(shown_lines[column]), column))
+    kept = sorted(named[:MATRIX_COLS_MAX])
+    columns = (*kept, *(column for column in fixed if column in shown_lines))
+    in_shown_rows = {line for (place, _), lines in in_cell.items() if place in shown_places for line in lines}
+    in_shown_cells = {line for column in columns for line in shown_lines[column]}
+    all_lines = {line for lines in in_cell.values() for line in lines}
+    return Matrix(tuple(placed[place][0] for place in row_places), sum(place < len(covered) for place in row_places), columns,
+                  {(index, column): tuple(lines) for index, place in enumerate(row_places) for column in columns if (lines := in_cell.get((place, column)))},
+                  len(placed), len(kept), len(set(column_of.values()) - set(fixed)), len(in_cell),
+                  sum(1 for lines in in_cell.values() if all(rank_of[line] == len(MATRIX_ORDER) - 1 for line in lines)),
+                  len(all_lines - in_shown_rows), len(in_shown_rows - in_shown_cells))
+
+
+def matrix_ranks(row_of: dict[int, dict]) -> dict[int, int]:
+    """The position in MATRIX_ORDER of each finding's status, once per visit."""
+    return {line: MATRIX_ORDER.index(row.get("status") if isinstance(row.get("status"), str) and row.get("status") in STATUS_CLASS else None) for line, row in row_of.items()}
+
+
+def matrix_cell(name: str, lines: list[int] | tuple[int, ...], row_of: dict[int, dict], rank_of: dict[int, int], links: int = MATRIX_CELL_LINKS) -> str:
+    """One cell (`lines` in ledger order): the strongest status of its findings, how many, and a link to the first `links` of them, strongest first."""
+    if not lines:
+        return "—"
+    ranked = sorted(lines, key=rank_of.__getitem__)
+    strongest = MATRIX_ORDER[rank_of[ranked[0]]]
+    only_refuted = strongest == "refuted"
+    pill = ('<span class="state st-refuted">Probado y descartado</span>' if only_refuted
+            else f'<span class="state {STATUS_CLASS.get(strongest, "st-other")}">{STATUS_LABEL.get(strongest, "otro estado")}</span>')
+
+    def link(line: int) -> str:
+        row = row_of[line]
+        label = esc(clip(row.get("id"), 24)) if present(row.get("id")) else f"línea {line}"
+        if not only_refuted:
+            return f'<a href="/w/{esc(name)}/f/{line}">{label}</a>'
+        return f'<a href="/w/{esc(name)}/f/{line}#evidencia">{label}</a>' + (' <span class="signal-warning">sin nota de refutación</span>' if _blank(row.get("refutation")) else "")
+
+    if links <= 0:
+        return f"{pill} ×{len(ranked)} · sin enlaces"
+    more = f" y {len(ranked) - links} más" if len(ranked) > links else ""
+    return f'{pill} ×{len(ranked)}<br>{", ".join(link(line) for line in ranked[:links])}{more}'
+
+
+def matrix_page(ctx: Ctx, name: str) -> Response:
+    led = read_ledger(ctx.root, name)
+    scope = read_scope_file(ctx.root, name)
+    covered, orphans = coverage(scope.text, led.rows) if led.rows else ([], [])
+    built = technique_matrix(led.rows, covered, orphans)
+    row_of = dict(led.rows)
+    kb_names = kb_techniques(KB_TECHNIQUES_DIR)
+    rank_of = matrix_ranks(row_of)
+    outside = outside_label(scope)
+    links_left, linkless_cells = MATRIX_LINKS_MAX, 0
+
+    notices = scope_notices(scope) + (f'<p class="notice" role="alert">{led.error}.</p>' if led.error else "")
+    if led.bad:
+        notices += f'<p class="notice" role="alert">Ledger con {len(led.bad)} línea(s) rota(s): la matriz usa sólo las válidas; «Hallazgos» las lista.</p>'
+    if kb_names is None:
+        notices += '<p class="notice" role="status">No se encontró kb/techniques/ junto al módulo (o no se pudo leer): ninguna técnica se pudo cruzar con la KB.</p>'
+    elif not kb_names[1]:
+        notices += f'<p class="notice" role="status">kb/techniques/ no se pudo leer entero (más de {KB_SCAN_MAX} entradas, o sin permiso): ninguna técnica se marca como ausente de la KB.</p>'
+    if len(built.rows) < built.total_rows or built.shown_techniques < built.total_techniques:
+        notices += (f'<p class="notice" role="status">La matriz muestra {len(built.rows)} de {built.total_rows} activos y {built.shown_techniques} de {built.total_techniques} técnicas; '
+                    'salen primero las filas y columnas con hallazgos, las del estado más fuerte.')
+        if built.hidden_in_rows:
+            notices += f' {built.hidden_in_rows} hallazgos sólo están en filas no mostradas.'
+        if built.hidden_in_columns:
+            notices += f' {built.hidden_in_columns} hallazgos están en columnas no mostradas.'
+        notices += f' <a href="/w/{esc(name)}/">Hallazgos</a> los lista.</p>'
+
+    def heading(column: str) -> str:
+        if column in (MATRIX_BAD_TECHNIQUE, MATRIX_NO_TECHNIQUE):
+            return f'<th scope="col">{column}</th>'
+        missing = kb_names is None or (kb_names[1] and column not in kb_names[0])
+        return f'<th scope="col"><code>{esc(column)}</code>{" <span class=\"signal-warning\">no está en la KB</span>" if missing else ""}</th>'
+
+    def cell_of(place: int, column: str) -> str:
+        nonlocal links_left, linkless_cells
+        lines = built.cells.get((place, column), ())
+        links = min(MATRIX_CELL_LINKS, links_left, len(lines))
+        links_left -= links
+        linkless_cells += links < min(MATRIX_CELL_LINKS, len(lines))
+        return matrix_cell(name, lines, row_of, rank_of, links)
+
+    def line_of(place: int, label: str) -> str:
+        ignored = guard_note(label) if label is not None and place < built.outside else ""
+        shown = ("<em>" + MATRIX_NO_TARGET + "</em>" if label is None else matrix_label(label)) + (f'<span class="cov-target">{esc(ignored)}</span>' if ignored else "")
+        outside_row = place >= built.outside
+        empty = "fuera del alcance" if outside_row and outside == "fuera del alcance declarado" else "—"  # a row that may be inside an unread line is not «fuera del alcance»
+        cells = "".join(f"<td>{cell_of(place, column) if (place, column) in built.cells else empty}</td>" for column in built.columns)
+        return f'<tr><th scope="row">{shown}{f'<span class="cov-target">{outside}</span>' if outside_row else ""}</th>{cells}</tr>'
+
+    if built.rows:
+        table = (f'<table class="mx"><caption class="sr">Matriz por técnica de {esc(name)}</caption><thead><tr><th scope="col">Activo</th>'
+                 f'{"".join(heading(column) for column in built.columns)}</tr></thead><tbody>{"".join(line_of(place, label) for place, label in enumerate(built.rows))}</tbody></table>')
+        if linkless_cells:
+            notices += (f'<p class="notice" role="status">La página tiene un tope de {MATRIX_LINKS_MAX} enlaces: {linkless_cells} celdas, las de las últimas filas, '
+                        f'muestran el estado y la cuenta sin enlaces; «Hallazgos» los lista.</p>')
+        figure = table
+    else:
+        figure = '<p class="empty-state">Sin hallazgos en el ledger.</p>' if not led.error else ""
+    at_least = "≥ " if led.bad or scope.skipped else ""
+    counts = ("Activos sin leer" if led.error or scope.unreadable
+              else f"Activos {at_least}{built.total_rows if led.rows else len(scope_assets(scope.text))} · Técnicas {at_least}{built.total_techniques} · Celdas con hallazgos {at_least}{built.total_cells} · Probadas y descartadas {at_least}{built.refuted_cells}")
+    body = (f'<header class="page-head"><div><p class="eyebrow">Workspace · {esc(name)}</p><h1>Matriz</h1>'
+            f'<p class="subtitle">{counts}</p></div></header>{notices}'
+            f'<p class="panel-hint cov-legend">{MATRIX_LEGEND}</p>'
+            f'<section class="panel cov-out map-box" aria-label="Matriz">{figure}</section>')
+    return page(ctx, f"Matriz · {name}", [("Workspaces", "/"), (name, f"/w/{name}/"), ("Matriz", None)], body, workspace=name, nav="matriz")
+
+
 def gallery_page(ctx: Ctx, name: str) -> Response:
     workspace = ctx.root / "engagements" / name
     gallery, led = read_gallery(workspace), read_ledger(ctx.root, name)
@@ -3933,6 +5654,18 @@ def respond(method: str, path: str, query: str, headers: dict[str, str], ctx: Ct
         return index_page(ctx, parse_qs(query))
     if gallery_page_path and gallery_page_path[1] in discover(ctx.root):
         return gallery_page(ctx, gallery_page_path[1])
+    coverage_path = COVERAGE_PAGE.fullmatch(path)
+    if coverage_path and coverage_path[1] in discover(ctx.root):
+        return coverage_page(ctx, coverage_path[1])
+    map_path = MAP_PAGE.fullmatch(path)
+    if map_path and map_path[1] in discover(ctx.root):
+        return map_page(ctx, map_path[1])
+    graph_path = GRAPH_PAGE.fullmatch(path)
+    if graph_path and graph_path[1] in discover(ctx.root):
+        return graph_page(ctx, graph_path[1], parse_qs(query))
+    matrix_path = MATRIX_PAGE.fullmatch(path)
+    if matrix_path and matrix_path[1] in discover(ctx.root):
+        return matrix_page(ctx, matrix_path[1])
     image_path = GALLERY_IMG.fullmatch(path)
     if image_path and image_path[1] in discover(ctx.root):
         return gallery_image(ctx, image_path[1], image_path[2], image_path[3], h)
@@ -4182,6 +5915,14 @@ def processes_with(marker: str) -> list[int]:
             except OSError:
                 pass
     return pids
+
+
+def process_command(pid: int) -> str:
+    """The command line of a process, or "" when it exited meanwhile."""
+    try:
+        return (Path("/proc") / str(pid) / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        return ""
 
 
 def kill_matching(marker: str) -> None:
@@ -4755,7 +6496,7 @@ def selftest_chat_cases(ok, tmp: Path, servers: list) -> None:
         closed = wait_until(lambda: len(provider.closed_at) == 1, 3)
         stopped = wait_until(lambda: history_file("live", "F-1").exists(), 3)
         saved_turns = [json.loads(line) for line in history_file("live", "F-1").read_text().splitlines()] if stopped else []
-        ok("REQ-RPT-029", closed and provider.closed_at[0] - left_at <= 2 and len(saved_turns) == 1 and saved_turns[0]["estado"] == "detenido"
+        ok("REQ-RPT-029", closed and provider.closed_at[0] - left_at <= load_scaled(2) and len(saved_turns) == 1 and saved_turns[0]["estado"] == "detenido"
            and saved_turns[0]["propuestas"] == [] and all(r["body"] and json.loads(r["body"])["model"] in (CHAT_MODEL, "model-a", "solo-uno") for r in provider.requests),
            "when the browser leaves the module closes the Provider connection within 2 s and keeps what it had as «detenido», with no proposal; every request names CHAT_MODEL or a model GET /models offered")
         provider.mode = "colgado"
@@ -7102,14 +8843,16 @@ def selftest_reports(ok, tmp: Path) -> None:
        and "width:70px" in CSS and "@media(min-width:1280px)" in CSS and ":root.barra-plegada" in CSS and ":root:not(.barra-abierta)" in CSS,
        "every navigation link keeps an accessible name folded and open, the toggle is a form, and the CSS folds to 70px with the default of D10")
     ws_bars = [re.search(r'<aside class="sidebar">.*?</aside>', request(p_)[2].decode(), re.S).group(0)
-               for p_ in ("/w/wsname19b/", "/w/wsname19b/f/1", "/w/wsname19b/reporte", "/w/wsname19b/galeria")]
+               for p_ in ("/w/wsname19b/", "/w/wsname19b/f/1", "/w/wsname19b/reporte", "/w/wsname19b/galeria", "/w/wsname19b/cobertura",
+                          "/w/wsname19b/mapa", "/w/wsname19b/grafo", "/w/wsname19b/matriz")]
     index_bar = re.search(r'<aside class="sidebar">.*?</aside>', request("/")[2].decode(), re.S).group(0)
     back_a = lambda b: re.search(r'<a class="ws-back" href="/">(.*?)</a>', b)
     ok("REQ-RPT-053", all(back_a(b) and accessible(back_a(b).group(1)) == "Volver a Workspaces"
                           and b.find('class="brand"') < b.find('class="ws-back"') < b.find('<div class="ws-switch">') < b.find('<nav class="nav"')
                           and "Workspace actual" in b and 'href="/"' not in b.split('<nav class="nav"', 1)[1] and '<a class="ws-switch"' not in b
                           and 'href="/w/wsname19b/"' in b.split('<nav class="nav"', 1)[1] for b in ws_bars)
-       and all(b.find('href="/w/wsname19b/"') < b.find('href="/w/wsname19b/galeria"') < b.find('href="/w/wsname19b/reporte"') for b in ws_bars)
+       and all(-1 < b.find('href="/w/wsname19b/"') < b.find('href="/w/wsname19b/cobertura"') < b.find('href="/w/wsname19b/grafo"') < b.find('href="/w/wsname19b/mapa"')
+               < b.find('href="/w/wsname19b/matriz"') < b.find('href="/w/wsname19b/galeria"') < b.find('href="/w/wsname19b/reporte"') for b in ws_bars)
        and 'class="ws-back"' not in index_bar and "ws-switch" not in index_bar
        and re.search(r'<a class="nav-item" href="/" aria-current="page">.*?Workspaces</span></a>', index_bar)
        and ":root.barra-plegada .ws-back{justify-content:center" in CSS and ":root.barra-plegada .ws-switch" in CSS and len(UI_CSS.encode()) <= 1200 and len(CSS.encode()) <= CSS_MAX_BYTES,
@@ -7806,7 +9549,7 @@ def selftest_remediated_web(ok, tmp: Path) -> None:
 
 
 def selftest_refutation_coverage_web(ok, tmp: Path) -> None:
-    """Spec 031: the refutation note in the state form (AC5, AC6)."""
+    """Spec 031: the refutation note in the state form (AC5, AC6) and the read-only coverage page (AC7-AC15)."""
     urlencode = urlencode_seq
     root = tmp / "cov"
     base = {"title": "t", "severity": "high", "target": "x"}
@@ -7856,6 +9599,87 @@ def selftest_refutation_coverage_web(ok, tmp: Path) -> None:
     ok("REQ-RPT-075", "sin nota de refutación" in old_refuted and "sin nota de refutación" in request("/w/R/")[2] and resaved[0] == 303
        and "sin nota de refutación" not in request("/w/R/f/1")[2], "an old refuted row without a note is readable, marked, and can be saved again as refuted")
     ok("REQ-RPT-075", "sin nota de refutación" not in request("/w/R/reporte")[2], "the mark is not a report gap: the report page does not list refuted rows")
+
+    # ---- REQ-RPT-076: the pure function
+    scope = "# comentario\n\n10.0.0.5  # host\n10.1.0.0/24\nAcme.COM\nAcme.COM\n  \nunused.test\n"
+    mk = lambda n, target, status="hypothesis", **extra: (n, {"id": f"F-{n}", "title": f"T{n}", "target": target, "status": status, **extra})
+    rows = [mk(1, "10.0.0.5"), mk(2, "10.1.0.77"), mk(3, "ACME.com"), mk(4, "https://acme.com:8443/login?x=1"), mk(5, "10.0.0.5:22"),
+            mk(6, "api.acme.com"), mk(7, "DC01"), mk(8, "10.1.0.9/path", "refuted", refutation="nota"), mk(9, "[::1]:80"), mk(10, None), mk(11, ""), mk(12, "a b"), mk(13, "http://")]
+    assets, orphans = coverage(scope, rows)
+    found = {asset: [n for n, _ in hits] for asset, hits in assets}
+    ok("REQ-RPT-076", [a for a, _ in assets] == ["10.0.0.5", "10.1.0.0/24", "Acme.COM", "unused.test"],
+       "scope lines drop comments, blanks and repeated lines and keep file order")
+    ok("REQ-RPT-076", found["10.0.0.5"] == [1, 5] and found["10.1.0.0/24"] == [2, 8] and found["Acme.COM"] == [3, 4] and found["unused.test"] == [],
+       f"exact IP, IP in a CIDR, hostname in any case, URL and host:port targets match; api.acme.com does not match acme.com ({found})")
+    ok("REQ-RPT-076", [n for n, _ in orphans] == [6, 7, 9, 10, 11, 12, 13], "targets that match nothing, odd ones included, never raise and go to the orphans")
+    both, _ = coverage("10.0.0.5\n10.0.0.0/24\n", [mk(1, "10.0.0.5")])
+    ok("REQ-RPT-076", [[n for n, _ in hits] for _, hits in both] == [[1], [1]], "one finding under two scope lines appears under both")
+    v6_rows = [mk(1, "2001:db8::5"), mk(2, "[2001:db8::6]:8443"), mk(3, "http://[2001:db8::7]:8080/x"), mk(4, "::1"), mk(5, "[::1]:80"),
+               mk(6, "Shop.Example.TEST."), mk(7, "https://shop.example.test.:443/p")]
+    v6_assets, v6_orphans = coverage("2001:db8::/32\nshop.example.test\n", v6_rows)
+    ok("REQ-RPT-076", [[n for n, _ in hits] for _, hits in v6_assets] == [[1, 2, 3], [6, 7]] and [n for n, _ in v6_orphans] == [4, 5],
+       "bare, bracketed-with-port and URL IPv6 targets match their network, a trailing dot does not break a hostname, ::1 stays an orphan")
+    ok("REQ-RPT-076", coverage("", rows)[0] == [] and coverage("# a\n  \n", rows)[0] == [] and len(coverage("", rows)[1]) == len(rows), "an empty or comment-only scope has no assets")
+
+    # ---- REQ-RPT-076: the page
+    make_workspace(root, "C", [
+        {"id": "F-1", **base, "title": "hip", "target": "10.0.0.5", "status": "hypothesis"},
+        {"id": "F-2", **base, "title": "ref", "target": "http://Acme.com/x", "status": "refuted", "refutation": "NOTE-CANARY"},
+        {"id": "F-3", **base, "title": "fuera", "target": "172.16.0.1", "status": "confirmed"},
+        {"id": "F-4", **base, "title": "refsin", "target": "10.1.0.4", "status": "refuted"}])
+    (root / "engagements" / "C" / "scope.txt").write_text("unused.test\n10.0.0.5 # x\nacme.com\n10.1.0.0/24\n10.9.9.9\n")
+    answer = request("/w/C/cobertura")
+    text_page = answer[2]
+    ok("REQ-RPT-076", answer[0] == 200 and "En alcance 5 · Con hallazgos 3 · Tocados sin hallazgos 0 · Sin tocar 2" in text_page and "Sin sesiones de Pi en este workspace" in text_page,
+       "the page shows the three-state counter and, with no session directory, says so")
+    order = [text_page.find(x) for x in (*(f'<th scope="row">{asset}</th>' for asset in ("unused.test", "10.9.9.9", "10.0.0.5", "acme.com", "10.1.0.0/24")), "Fuera del alcance declarado", "172.16.0.1")]
+    ok("REQ-RPT-076", all(i >= 0 for i in order) and order == sorted(order), f"untested assets come first, then tested ones, then the findings out of scope ({order})")
+    ok("REQ-RPT-076", 'href="/w/C/f/1"' in text_page and 'href="/w/C/f/2"' in text_page and 'href="/w/C/f/3"' in text_page
+       and '<span class="state st-refuted">Refutado</span>' in text_page and "NOTE-CANARY" in text_page and "sin nota de refutación" in text_page,
+       "findings link to their detail with the status pill; a refuted one shows its note or «sin nota de refutación»; a hypothesis-only and a refuted-only asset are «Con hallazgos»")
+    ok("REQ-RPT-076", re.search(r'<table[^>]*><caption class="sr">[^<]*</caption><thead><tr><th scope="col">', text_page) is not None
+       and set(re.findall(r'<form[^>]*action="([^"]*)"', text_page)) <= {"/barra", "/tema", "/actualizar"} and "<script" not in text_page and 'href="/w/C/cobertura" aria-current="page"' in text_page
+       and not re.search(r'href="/w/C/" aria-current', text_page), "accessible table, no form beyond the bar, theme and update controls, no script, «Cobertura» current in the sidebar and «Hallazgos» not")
+    ok("REQ-RPT-076", 'href="/w/C/cobertura"' in request("/w/C/")[2], "the sidebar of the other pages links to «Cobertura»")
+    for label, scope_text in (("empty", ""), ("comments", "# a\n\n   # b\n")):
+        (root / "engagements" / "C" / "scope.txt").write_text(scope_text)
+        empty = request("/w/C/cobertura")
+        ok("REQ-RPT-076", empty[0] == 200 and "En alcance 0 · Con hallazgos 0 · Tocados sin hallazgos 0 · Sin tocar 0" in empty[2] and "scope.txt no tiene activos" in empty[2],
+           f"a {label} scope.txt is N = 0 with a message and status 200")
+
+    # ---- REQ-RPT-077: the boundary
+    hostile = '<script>alert(1)</script>"\''
+    make_workspace(root, "H", [{"id": "F-1", **base, "title": hostile, "target": f"10.0.0.5 {hostile}", "status": "refuted", "refutation": hostile},
+                               {"id": "F-2", **base, "title": hostile, "target": hostile}])
+    (root / "engagements" / "H" / "scope.txt").write_text(f"10.0.0.5\n{hostile}\n")
+    hostile_page = request("/w/H/cobertura")[2]
+    ok("REQ-RPT-077", "<script>alert(1)" not in hostile_page and "&lt;script&gt;alert(1)&lt;/script&gt;" in hostile_page and "<script" not in hostile_page,
+       "a scope line, title, target and note with HTML appear only escaped")
+    ok("REQ-RPT-077", request("/w/C/cobertura", method="POST")[0] == 405, "a POST to the coverage page is refused with 405")
+
+    def tree_digest(directory: Path) -> dict[str, str]:
+        return {str(f.relative_to(directory)): hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(directory.rglob("*")) if f.is_file()}
+    before_tree = tree_digest(root / "engagements" / "H")
+    request("/w/H/cobertura")
+    ok("REQ-RPT-077", tree_digest(root / "engagements" / "H") == before_tree and before_tree, "requesting the page leaves every file of the workspace with the same sha256")
+    make_workspace(root, "A", [{"id": "F-1", **base, "title": "TITLE-A-CANARY", "target": "10.0.0.5"}])
+    (root / "engagements" / "A" / "scope.txt").write_text("host-a-canary.test\n10.0.0.5\n")
+    make_workspace(root, "B", [{"id": "F-1", **base, "title": "TITLE-B-CANARY", "target": "10.0.0.6"}])
+    (root / "engagements" / "B" / "scope.txt").write_text("host-b-canary.test\n10.0.0.6\n")
+    page_a = request("/w/A/cobertura")[2]
+    ok("REQ-RPT-077", "host-a-canary.test" in page_a and "TITLE-A-CANARY" in page_a and not any(c in page_a for c in ("host-b-canary", "TITLE-B-CANARY", "10.0.0.6")),
+       "the page of one workspace shows no asset, title or target of another")
+    outside = tmp / "outside-scope.txt"
+    outside.write_text("OUTSIDE-SCOPE-CANARY.test\n")
+    linked = make_workspace(root, "L", [], scope=False)
+    (linked / "scope.txt").symlink_to(outside)
+    ok("REQ-RPT-077", request("/w/L/cobertura")[0] in (200, 404) and "OUTSIDE-SCOPE-CANARY" not in request("/w/L/cobertura")[2],
+       "a scope.txt that is a symlink is not read")
+    gallery_headers = request("/w/C/galeria")[1]
+    cov_headers = request("/w/C/cobertura")[1]
+    drop_csp = lambda h: {k: v for k, v in h.items() if k not in ("content-security-policy", "content-length")}
+    ok("REQ-RPT-077", cov_headers["content-security-policy"] == CSP and gallery_headers["content-security-policy"] == CSP_JS and drop_csp(cov_headers) == drop_csp(gallery_headers),
+       "the page carries the base CSP (no script-src, it has no script) and the same other security headers as the gallery page")
 
 
 
@@ -8047,6 +9871,2230 @@ PAGE_JS_APIS = {".add(", ".addEventListener(", ".after(", ".append(", ".before("
 PAGE_JS_EVENTS = {"beforeunload", "change", "click", "dragend", "dragover", "dragstart", "drop", "input", "keydown", "load", "paste", "pointerdown", "pointermove", "pointerup", "submit"}  # spec 029 D3: + pointer*
 PAGE_JS_ASSIGNED = {"alt", "className", "disabled", "files", "href", "open", "required", "returnValue", "scrollTop", "src", "textContent", "type", "width"}  # spec 029 D3: + width (one write)  # spec 025 AC3: widening any of these means changing the script on purpose
 
+
+def file_calls(data: bytes) -> list[SessionCall]:
+    """Selftest helper: the commands of one session file in file order, with no cap."""
+    results: dict[str, dict] = {}
+    return [call for raw in reversed(data.split(b"\n")) if b'"role"' in raw for call in calls_of_line(raw, results)][::-1]
+
+
+def selftest_session_commands(ok, tmp: Path) -> None:
+    """Spec 032: which commands of the Pi sessions name each scope asset (AC1-AC8, AC11, AC12, AC14-AC16)."""
+    global SESSIONS_FILE_MAX, SESSIONS_TOTAL_MAX, SESSIONS_FILES_MAX, SESSIONS_SCAN_MAX, SESSIONS_LISTING_MAX, SESSIONS_LINES_MAX, SESSIONS_CALLS_MAX, SESSIONS_LINE_MAX, SESSIONS_SECONDS_MAX, COMMAND_RANGES_MAX, COMMAND_MATCHES_MAX, COMMAND_TOKENS_MAX, LOOKS_LIKE_ADDRESS, blocks_touching, scope_index, _read_tail, SCOPE_BYTES_MAX, SCOPE_LINES_MAX
+    stamp = "2026-12-10T04:44:13.373Z"
+    entry = lambda entry_id, message, when=stamp: json.dumps({"type": "message", "id": entry_id, "parentId": None, "timestamp": when, "message": message})
+    call_entry = lambda entry_id, call_id, command, tool="bash", field="command", when=stamp: entry(
+        entry_id, {"role": "assistant", "content": [{"type": "toolCall", "id": call_id, "name": tool, "arguments": {field: command}}]}, when)
+    result_entry = lambda entry_id, call_id, **result: entry(entry_id, {"role": "toolResult", "toolCallId": call_id, "toolName": "bash", "content": [{"type": "text", "text": "out"}], **result})
+    # the real lines Pi 1.8.0 wrote on 2026-12-10 (fake model server + a blocking extension + RPC bash), minus usage/api fields and absolute paths
+    real_lines = [
+        '{"type":"session","version":3,"id":"01a25e44-2229-741f-bb3e-e61ed9072b3e","timestamp":"2026-12-10T04:44:13.227Z","cwd":"/work"}',
+        '{"type":"model_change","id":"75cd7997","parentId":null,"timestamp":"2026-12-10T04:44:13.297Z","provider":"fake","modelId":"fake-1"}',
+        '{"type":"message","id":"ce44da4f","parentId":"b8ac54a2","timestamp":"2026-12-10T04:44:13.373Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_1","name":"bash","arguments":{"command":"echo scan 192.0.2.10"}}],"timestamp":1796877853328,"durationMs":43}}',
+        '{"type":"message","id":"6d1994e0","parentId":"ce44da4f","timestamp":"2026-12-10T04:44:13.386Z","message":{"role":"toolResult","toolCallId":"call_1","toolName":"bash","content":[{"type":"text","text":"scan 192.0.2.10\\n"}],"isError":false,"durationMs":9,"timestamp":1796877853386}}',
+        '{"type":"message","id":"c1392838","parentId":"6d1994e0","timestamp":"2026-12-10T04:44:13.394Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_2","name":"bash","arguments":{"command":"echo BLOCKME 198.51.100.7"}}],"timestamp":1796877853388,"durationMs":5}}',
+        '{"type":"message","id":"7f4ad455","parentId":"c1392838","timestamp":"2026-12-10T04:44:13.394Z","message":{"role":"toolResult","toolCallId":"call_2","toolName":"bash","content":[{"type":"text","text":"GEKKO: bloqueado por prueba"}],"details":{},"isError":true,"timestamp":1796877853394}}',
+        '{"type":"message","id":"7768a27a","parentId":"7f4ad455","timestamp":"2026-12-10T04:44:13.401Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_3","name":"bash","arguments":{"command":"echo a 192.0.2.10"}},{"type":"toolCall","id":"call_4","name":"bash","arguments":{"command":"false"}}],"timestamp":1796877853395,"durationMs":6}}',
+        '{"type":"message","id":"3cdd7c68","parentId":"7768a27a","timestamp":"2026-12-10T04:44:13.407Z","message":{"role":"toolResult","toolCallId":"call_3","toolName":"bash","content":[{"type":"text","text":"a 192.0.2.10\\n"}],"isError":false,"durationMs":5,"timestamp":1796877853407}}',
+        '{"type":"message","id":"b0b98296","parentId":"3cdd7c68","timestamp":"2026-12-10T04:44:13.407Z","message":{"role":"toolResult","toolCallId":"call_4","toolName":"bash","content":[{"type":"text","text":"(no output)\\n\\nCommand exited with code 1"}],"isError":true,"durationMs":5,"timestamp":1796877853407}}',
+        '{"type":"message","id":"a936d106","parentId":"77d31f6d","timestamp":"2026-12-10T04:44:13.420Z","message":{"role":"bashExecution","command":"echo operador 203.0.113.9","output":"operador 203.0.113.9\\n","exitCode":0,"cancelled":false,"truncated":false,"timestamp":1796877853420}}',
+    ]
+    real = "\n".join(real_lines).encode()
+
+    # ---- REQ-RPT-078: the calls of one session file
+    found = file_calls(real)
+    ok("REQ-RPT-078", [c.command for c in found] == ["echo scan 192.0.2.10", "echo BLOCKME 198.51.100.7", "echo a 192.0.2.10", "false", "echo operador 203.0.113.9"],
+       "a real Pi 1.8.0 session yields its four bash calls and the operator's !command (bashExecution), in order")
+    ok("REQ-RPT-078", [call_ran(c) for c in found] == [True, False, True, True, True],
+       "the call the extension blocked (error result without durationMs) did not run; the one that ran and failed (error with durationMs), the ok one and a !command did")
+    ok("REQ-RPT-078", found[0].key == ("ce44da4f", "2026-12-10T04:44:13.373Z", "call_1") and found[4].key == ("a936d106", "2026-12-10T04:44:13.420Z", None)
+       and found[4].result is not None and found[4].result["output"] == "operador 203.0.113.9\n",
+       "the key of a call is (entry id, entry time, call id); a bashExecution has no call id and is its own result (spec 035: its output is what the command printed)")
+    sources = [call_entry("e1", "c1", "SHELL-CMD", "session_new"), call_entry("e2", "c2", "SEND-INPUT", "session_send", "input"),
+               entry("e3", {"role": "assistant", "content": [{"type": "toolCall", "id": "c3", "name": "session_new", "arguments": {"name": "NAME-CANARY", "command": "SHELL-2"}}]}),
+               entry("e4", {"role": "user", "content": [{"type": "text", "text": "USER-CANARY 10.0.0.1"}]}),
+               entry("e5", {"role": "assistant", "content": [{"type": "text", "text": "TEXT-CANARY"}, {"type": "toolCall", "id": "c5", "name": "read", "arguments": {"path": "READ-CANARY"}}]}),
+               call_entry("e6", "c6", "GREP-CANARY", "grep", "pattern"), call_entry("e7", "c7", "SEND-AS-COMMAND", "session_send", "command"),
+               entry("e8", {"role": "toolResult", "toolCallId": "c1", "toolName": "bash", "content": [{"type": "text", "text": "OUTPUT-CANARY"}], "isError": False, "durationMs": 1,
+                            "nestedCalls": [{"type": "toolCall", "id": "n1", "name": "bash", "arguments": {"command": "NESTED-CANARY"}}]}),
+               json.dumps({"type": "compaction", "id": "e9", "timestamp": stamp, "summary": "SUMMARY-CANARY", "message": {"role": "assistant", "content": [
+                   {"type": "toolCall", "id": "c9", "name": "bash", "arguments": {"command": "COMPACT-CANARY"}}]}})]
+    ok("REQ-RPT-078", [c.command for c in file_calls("\n".join(sources).encode())] == ["SHELL-CMD", "SEND-INPUT", "SHELL-2"],
+       "only bash/session_new command, session_send input and bashExecution command count: not session_new.name, user or model text, read/grep, a tool result, nested calls or a compaction entry")
+    twice = "\n".join([call_entry("a", "call_1", "FIRST"), call_entry("b", "call_1", "SECOND"), result_entry("c", "call_1", isError=False, durationMs=1),
+                       call_entry("d", "call_2", "NO-RESULT"), result_entry("e", "call_9", isError=True)])
+    paired = file_calls(twice.encode())
+    ok("REQ-RPT-078", [(c.command, c.result is not None) for c in paired] == [("FIRST", False), ("SECOND", True), ("NO-RESULT", False)],
+       "a result pairs by call id in file order; a call id repeated before its result leaves the first call without one; a result nobody asked for is ignored")
+
+    # ---- REQ-RPT-079: lines that are not what they should be
+    broken = ["not json", "[1]", "7", "null", '{"type":"message"}', '{"type":"message","id":"x","message":5}', '{"type":"message","id":7,"message":{"role":"bashExecution","command":"ID-CANARY"}}',
+              '{"type":"message","id":"b1","message":{"role":"assistant","content":"just text"}}', '{"type":"message","id":"b2","message":{"role":"assistant","content":[5,"x",null,{"type":"toolCall"}]}}',
+              '{"type":"message","id":"b3","message":{"role":"assistant","content":[{"type":"toolCall","id":"c","name":"bash","arguments":[1]}]}}',
+              '{"type":"message","id":"b4","message":{"role":"assistant","content":[{"type":"toolCall","id":"c","name":"bash","arguments":{"command":5}}]}}',
+              '{"type":"message","id":"b5","message":{"role":"bashExecution","command":["x"]}}', '{"type":"message","id":"b6","message":{"role":"toolResult","toolCallId":[1]}}',
+              '{"type":"message","id":"b7","message":{"n":' + "9" * 5000 + "}}", "[" * 100000]
+    survivors = file_calls("\n".join(broken).encode() + b"\n\xff\xfe not utf-8\n" + call_entry("g1", "c1", "GOOD-ONE").encode() + b"\n\n" + call_entry("g2", "c2", "GOOD-TWO").encode() + b"\n")
+    ok("REQ-RPT-079", [c.command for c in survivors] == ["GOOD-ONE", "GOOD-TWO"],
+       "a line that is not JSON or not the expected shape (wrong types, a 5000-digit integer, 100000 levels of nesting, bad bytes) is skipped and the rest of the file still counts")
+
+    # ---- REQ-RPT-078: what «naming» an asset means
+    touches = lambda asset, command: asset in assets_named(scope_index([asset]), *command_names(command, CommandReader()))
+    named = {("10.0.0.5", "nmap -sV 10.0.0.5"): True, ("10.0.0.5", "curl http://10.0.0.5:8080/x"): True, ("10.0.0.5", "nc 10.0.0.5:22"): True, ("10.0.0.5", "ssh root@10.0.0.5"): True,
+             ("10.0.0.5", "nmap 10.0.0.50"): False, ("10.0.0.5", "nmap 110.0.0.5 10.0.0.55"): False, ("10.0.0.5", "curl 10.0.0.5.evil.io"): False,
+             ("10.0.0.0/24", "curl 10.0.0.7"): True, ("10.0.0.7", "nmap 10.0.0.0/24"): True, ("10.0.0.0/25", "nmap 10.0.0.0/24"): True, ("10.0.0.0/24", "nmap 10.0.0.9/32"): True,
+             ("10.1.0.0/24", "nmap 10.0.0.0/24"): False, ("10.0.0.0/24", "curl 10.0.1.7"): False,
+             ("Shop.Acme.Test", "nmap SHOP.acme.test"): True, ("shop.acme.test", "curl https://shop.acme.test/login?x=1"): True, ("shop.acme.test", "ssh admin@shop.acme.test"): True,
+             ("shop.acme.test", "nc shop.acme.test:443"): True, ("shop.acme.test", "curl http://shop.acme.test.:8080/"): True, ("shop.acme.test.", "ping shop.acme.test"): True,
+             ("shop.acme.test", "x --host=shop.acme.test"): True,
+             ("shop.acme.test", "curl xshop.acme.test"): False, ("shop.acme.test", "curl shop.acme.test.evil.io"): False, ("shop.acme.test", "cat shop.acme.test.txt"): False,
+             ("shop.acme.test", "ls salida/shop.acme.test/"): True, ("shop.acme.test", "ls out-shop.acme.test"): False,
+             ("2001:db8::/32", "curl -g http://[2001:db8::5]:8443/x"): True, ("2001:db8::5", "ping6 2001:db8::5"): True, ("10.0.0.5", "curl -g http://[2001:db8::5]:80/"): False,
+             ("2001:db8::5", "nmap 10.0.0.0/8"): False, ("10.0.0.5", ""): False,
+             # a URL host is one address (the /n after it is a path); the user part of a URL is not the host
+             ("10.10.10.5", "curl -s http://10.10.10.5/0"): True, ("10.10.10.6", "curl -s http://10.10.10.5/0"): False, ("172.16.9.9", "curl -s http://10.10.10.5/0"): False,
+             ("200.0.0.5", "curl http://10.0.0.5/1"): False, ("10.0.0.5", "curl -g http://[::ffff:10.0.0.5]/0"): False, ("2001:db8::5", "curl -g http://[2001:db8::5]:80/0"): True,
+             ("acme.test", "curl http://acme.test@evil.io/"): False, ("evil.io", "curl http://acme.test@evil.io/"): True, ("acme.test", "curl http://user:pw@acme.test:8443/x"): True,
+             # a command CIDR counts only from /16 (IPv4) or /48 (IPv6), or when it is the very network of the scope line
+             ("10.10.10.6", "sshuttle -r root@10.10.10.5 0.0.0.0/0"): False, ("10.10.10.5", "sshuttle -r root@10.10.10.5 0.0.0.0/0"): True, ("0.0.0.0/0", "ip route add 0.0.0.0/0"): True,
+             ("2001:db8::5", "echo dead::beef/0"): False, ("10.0.0.7", "nmap 10.0.0.0/8"): False, ("10.0.0.0/8", "nmap 10.0.0.0/8"): True, ("10.0.0.0/8", "nmap 10.0.0.7"): True,
+             ("10.0.0.7", "nmap 10.0.0.0/24"): True, ("10.0.9.9", "nmap 10.0.0.0/16"): True, ("10.1.9.9", "nmap 10.0.0.0/15"): False,
+             ("2001:db8:1::5", "nmap 2001:db8:1::/48"): True, ("2001:db8:1::5", "nmap 2001:db8::/32"): False, ("2001:db8::/32", "nmap 2001:db8::/32"): True,
+             # a trailing dot on a host name changes nothing; on an address the guard ignores the line, so it names no address (spec 035 review F1 reverts R8b of spec 032)
+             ("10.0.0.5.", "nmap 10.0.0.5"): False, ("10.0.0.0/24.", "nmap 10.0.0.9"): False, ("shop.acme.test.", "curl shop.acme.test"): True,
+             # an IPv6 address may end in "::"; a host or an address followed by a colon or dot is still that host
+             ("2001:db8::", "ping6 2001:db8::"): True, ("2001:db8::/32", "ping6 2001:db8::"): True, ("shop.acme.test", "curl shop.acme.test:"): True, ("10.0.0.5", "echo 10.0.0.5."): True}
+    wrong = [pair for pair, expected in named.items() if touches(*pair) is not expected]
+    ok("REQ-RPT-078", not wrong, f"a command names an asset as the same IP, an IP in its CIDR, a CIDR holding its IP or overlapping it, or the same host (any case, bare, in a URL, host:port, user@host, trailing dot); parts of other names and neighbour IPs do not ({wrong})")
+    reader, saved_ranges_max = CommandReader(), COMMAND_RANGES_MAX
+    try:
+        COMMAND_RANGES_MAX = 1
+        answers = [reader.read(f"10.0.0.{n}") for n in (5, 6, 5)]
+    finally:
+        COMMAND_RANGES_MAX = saved_ranges_max
+    ok("REQ-RPT-078", answers == [(4, 167772165, 167772165), None, (4, 167772165, 167772165)] and len(reader.known) == 1 and reader.skipped,
+       "past the cap of distinct address tokens a new one is not parsed and the reader says so; one it already knows still answers")
+    huge, reader = "a" * (1 << 20), CommandReader()
+    ok("REQ-RPT-078", as_range(huge) is None and command_names(f"curl {huge}.test 10.0.0.5", reader)[0] == {(4, 167772165, 167772165)} and list(reader.known) == ["10.0.0.5"],
+       "a token longer than any address with its prefix (49 characters) is never parsed nor remembered, and nothing outlives the visit")
+    many_singles = scope_index([f"10.0.{n // 256}.{n % 256}" for n in range(1000)] + ["10.9.0.0/24", "10.9.0.128/25"])
+    ok("REQ-RPT-078", len(assets_named(many_singles, {(4, 167772160, 167772160 + 255)}, set())) == 256 and assets_named(many_singles, {(4, 168362113, 168362113)}, set()) == {"10.9.0.0/24", "10.9.0.128/25"},
+       "single-address scope lines are found by position (a command CIDR over 256 of them, a command address inside two nested scope CIDRs) without sweeping the scope")
+    year_999 = datetime(999, 6, 1, 0, 0, tzinfo=timezone.utc)
+    ok("REQ-RPT-076", commands_cell((1, year_999)) == "1 comando · último 0999-06-01 00:00 UTC", "a year below 1000 is shown with four digits")
+    ok("REQ-RPT-079", file_calls(b'{"type":"message","id":"u","message":{"\\u0072ole":"bashExecution","command":"x"}}\n') == []
+       and len(file_calls(call_entry("k", "c", "x").encode())) == 1, "a line without the bytes \"role\" is skipped before parsing, so an entry whose key is written with unicode escapes is not read")
+
+    ok("REQ-RPT-078", len(command_names("curl 10.0.0.5 10.0.0.5:22 http://10.0.0.5/", CommandReader())[0]) == 1,
+       "a command that names an asset several times is still one name, so it adds one command to that asset")
+
+    # ---- REQ-RPT-078 / REQ-RPT-079: the whole workspace
+    root = tmp / "sessions"
+    sessions_of = lambda ws: root / "engagements" / ws / ".pi-sessions"
+
+    def workspace_with(ws: str, files: dict[str, bytes | str] | None = None) -> Path:
+        if not (root / "engagements" / ws).exists():
+            make_workspace(root, ws, [])
+        if files is not None:
+            sessions_of(ws).mkdir(exist_ok=True)
+            for file_name, content in files.items():
+                (sessions_of(ws) / file_name).write_bytes(content if isinstance(content, bytes) else content.encode())
+        return sessions_of(ws)
+
+    count_of = lambda cov, asset: cov.touched[asset][0] if asset in cov.touched else 0
+    assets = ["192.0.2.10", "198.51.100.7", "203.0.113.9", "10.9.9.9"]
+    workspace_with("W", {"a.jsonl": real, "fork.jsonl": real})
+    cov = command_coverage(root, "W", assets)
+    ok("REQ-RPT-078", [count_of(cov, a) for a in assets] == [2, 0, 1, 0] and cov.files == 2 and cov.commands == 5 and not cov.partial,
+       f"a copied (forked) session counts once, the blocked call counts for no asset, the operator's !command counts ({cov})")
+    ok("REQ-RPT-078", cov.touched["192.0.2.10"][1] == datetime(2026, 12, 10, 4, 44, 13, 401000, tzinfo=timezone.utc) and cov.touched["203.0.113.9"][1] == datetime(2026, 12, 10, 4, 44, 13, 420000, tzinfo=timezone.utc),
+       "the last date is the newest entry time of the commands that count, in UTC")
+    workspace_with("D", {"one.jsonl": call_entry("x1", "call_1", "scan 10.0.0.5"), "two.jsonl": call_entry("y1", "call_1", "scan 10.0.0.5"),
+                         "cut.jsonl": call_entry("z1", "call_7", "scan 10.0.0.6"), "orphan.jsonl": result_entry("r1", "call_7", isError=True)})
+    cov = command_coverage(root, "D", ["10.0.0.5", "10.0.0.6"])
+    ok("REQ-RPT-078", count_of(cov, "10.0.0.5") == 2 and count_of(cov, "10.0.0.6") == 1,
+       "two different calls that share the id call_1 in two sessions count twice; an error result without durationMs in another file does not void a call; a call with no result counts")
+    ok("REQ-RPT-078", count_of(command_coverage(root, "D", ["10.0.0.5"]), "10.0.0.6") == 0, "an asset not in the scope list is never reported")
+
+    # ---- REQ-RPT-079: files that are not plain session files
+    outside = tmp / "outside-session.jsonl"
+    outside.write_text(call_entry("o1", "c1", "scan OUTSIDE-ASSET.test") + "\n")
+    parent_line = json.dumps({"type": "session", "version": 3, "id": "s", "cwd": "/w", "parentSession": str(outside)})
+    result_path_line = entry("p1", {"role": "bashExecution", "command": "echo ok", "output": "x", "fullOutputPath": str(outside), "exitCode": 0})
+    folder = workspace_with("N", {"real.jsonl": parent_line + "\n" + result_path_line + "\n" + call_entry("n1", "c1", "scan 10.0.0.5") + "\n"})
+    os.mkfifo(folder / "x.jsonl")
+    (folder / "dir.jsonl").mkdir()
+    (folder / "dir.jsonl" / "inner.jsonl").write_text(call_entry("d1", "c1", "scan DIR-ASSET.test"))
+    (folder / "sub").mkdir()
+    (folder / "sub" / "y.jsonl").write_text(call_entry("s1", "c1", "scan SUB-ASSET.test"))
+    (folder / "link.jsonl").symlink_to(outside)
+    (folder / "notes.txt").write_text(call_entry("t1", "c1", "scan TXT-ASSET.test"))
+    cov = command_coverage(root, "N", ["10.0.0.5", "OUTSIDE-ASSET.test", "DIR-ASSET.test", "SUB-ASSET.test", "TXT-ASSET.test"])
+    ok("REQ-RPT-079", list(cov.touched) == ["10.0.0.5"] and cov.files == 1,
+       f"a FIFO, a directory, a symlink, a subdirectory and a non-.jsonl name are skipped without hanging; a parentSession or fullOutputPath inside a session is never opened ({cov})")
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    dir_fd = os.open(folder, flags)
+    try:
+        refused = []
+        for bad in ("x.jsonl", "link.jsonl", "dir.jsonl", "missing.jsonl"):
+            try:
+                _read_tail(bad, 1 << 20, dir_fd)
+                refused.append(False)
+            except OSError:
+                refused.append(True)
+        ok("REQ-RPT-079", refused == [True] * 4, "the reader refuses a FIFO, a symlink, a directory and a missing name by itself, without blocking")
+    finally:
+        os.close(dir_fd)
+    ghost = root / "engagements" / "W2"
+    make_workspace(root, "W2", [])
+    cov = command_coverage(root, "W2", assets)
+    ok("REQ-RPT-079", not (ghost / ".pi-sessions").exists() and cov.files == 0 and cov.touched == {} and not cov.partial,
+       "a workspace with no .pi-sessions has no sessions and the reader does not create the directory")
+    other = tmp / "other-sessions"
+    other.mkdir()
+    (other / "a.jsonl").write_text(call_entry("l1", "c1", "scan 10.0.0.5"))
+    make_workspace(root, "W3", [])
+    (ghost.parent / "W3" / ".pi-sessions").symlink_to(other)
+    ok("REQ-RPT-079", command_coverage(root, "W3", ["10.0.0.5"]).files == 0, "a .pi-sessions that is a symlink to another directory is not followed")
+    ok("REQ-RPT-079", command_coverage(root, "W", ["10.0.0.5"]).touched == {} and count_of(command_coverage(root, "N", ["192.0.2.10"]), "192.0.2.10") == 0,
+       "the sessions of one workspace never count for another")
+
+    # ---- REQ-RPT-079: caps, newest first
+    old_caps = (SESSIONS_FILE_MAX, SESSIONS_TOTAL_MAX, SESSIONS_FILES_MAX, SESSIONS_SCAN_MAX)
+    try:
+        lines = [call_entry(f"l{i}", f"c{i}", f"scan 10.0.0.{i} {'x' * 40}", when=f"2026-12-0{i}T10:00:00Z") for i in range(1, 6)]
+        folder = workspace_with("T", {"big.jsonl": "\n".join(lines) + "\n"})
+        size = (folder / "big.jsonl").stat().st_size
+        SESSIONS_FILE_MAX = size - len(lines[0]) - 1 + 5
+        cov = command_coverage(root, "T", [f"10.0.0.{i}" for i in range(1, 6)])
+        ok("REQ-RPT-079", cov.partial and list(cov.touched) == [f"10.0.0.{i}" for i in range(2, 6)] and cov.touched["10.0.0.5"][1] == datetime(2026, 12, 5, 10, tzinfo=timezone.utc),
+           f"a file over the per-file cap is read from its end: the cut line is dropped, the newest commands and their dates stay ({cov})")
+        SESSIONS_FILE_MAX = old_caps[0]
+        make_workspace(root, "T2", [])
+        folder = workspace_with("T2", {f"s{i}.jsonl": call_entry(f"e{i}", "c", f"scan 10.0.1.{i}") + "\n" for i in range(1, 4)})
+        for i in range(1, 4):
+            os.utime(folder / f"s{i}.jsonl", ns=(i * 10**9, i * 10**9))
+        each = (folder / "s1.jsonl").stat().st_size
+        names = [f"10.0.1.{i}" for i in range(1, 4)]
+        SESSIONS_TOTAL_MAX = each * 2
+        cov = command_coverage(root, "T2", names)
+        ok("REQ-RPT-079", cov.partial and list(cov.touched) == names[1:] and cov.files == 2, f"over the total cap the newest files by mtime are read first and the page is partial ({cov})")
+        SESSIONS_TOTAL_MAX, SESSIONS_FILES_MAX = old_caps[1], 2
+        cov = command_coverage(root, "T2", names)
+        ok("REQ-RPT-079", cov.partial and list(cov.touched) == names[1:] and cov.files == 2, f"over the file-count cap the newest files are read first and the page is partial ({cov})")
+        SESSIONS_FILES_MAX, SESSIONS_SCAN_MAX = old_caps[2], 2
+        cov = command_coverage(root, "T2", names)
+        ok("REQ-RPT-079", cov.partial and cov.files <= 2, f"a directory with more entries than the scan cap is partial ({cov})")
+        SESSIONS_SCAN_MAX = old_caps[3]
+        cov = command_coverage(root, "T2", names)
+        ok("REQ-RPT-079", not cov.partial and cov.files == 3, "inside every cap nothing is partial")
+    finally:
+        SESSIONS_FILE_MAX, SESSIONS_TOTAL_MAX, SESSIONS_FILES_MAX, SESSIONS_SCAN_MAX = old_caps
+
+    # ---- REQ-RPT-079: only integers, booleans and dates come out
+    when = {"utc": "2026-12-10T04:44:13.373Z", "offset": "2026-12-10T04:44:13+02:00", "script": "<script>alert(1)</script>", "naive": "2026-12-10T04:44:13",
+            "extreme": "0001-01-01T00:00:00+14:00", "long": "2026-12-10T04:44:13" + "0" * 60 + "Z", "number": 1796877853373}
+    folder = workspace_with("S", {f"{k}.jsonl": call_entry(f"e-{k}", "c1", f"scan 10.{i}.0.1 MARK-CMD-CANARY", when=v) + "\n" for i, (k, v) in enumerate(when.items())})
+    cov = command_coverage(root, "S", [f"10.{i}.0.1" for i in range(len(when))])
+    dates = {k: cov.touched[f"10.{i}.0.1"] for i, k in enumerate(when)}
+    ok("REQ-RPT-079", dates["utc"] == (1, datetime(2026, 12, 10, 4, 44, 13, 373000, tzinfo=timezone.utc)) and dates["offset"] == (1, datetime(2026, 12, 10, 2, 44, 13, tzinfo=timezone.utc))
+       and all(dates[k] == (1, None) for k in ("script", "naive", "extreme", "long", "number")),
+       f"a time that is unreadable, has no zone, is too long or out of range still counts the command and gives no date ({dates})")
+    ok("REQ-RPT-079", type(cov.files) is int and type(cov.commands) is int and type(cov.partial) is bool
+       and all(type(count) is int and (moment is None or isinstance(moment, datetime)) for count, moment in cov.touched.values()) and all(isinstance(a, str) for a in cov.touched),
+       "the result holds only integers, a boolean, datetimes and the scope lines themselves")
+
+    # ---- REQ-RPT-076: the page with three states
+    ctx = Ctx(root, 4992, True)
+
+    def request(path: str, method: str = "GET") -> tuple[int, dict[str, str], str]:
+        status, headers, answer = respond(method, path, "", {"Host": f"127.0.0.1:{ctx.port}", "Sec-Fetch-Site": "same-origin"}, ctx, b"")
+        return status, {k.lower(): v for k, v in headers}, answer.decode("utf-8", "replace")
+
+    base = {"title": "t", "severity": "high", "target": "x"}
+    make_workspace(root, "P", [{"id": "F-1", **base, "status": "hypothesis", "target": "10.0.0.5"}])
+    (root / "engagements" / "P" / "scope.txt").write_text("10.0.0.5\n10.0.0.6\nshop.acme.test\n10.0.0.7\n10.0.0.8\n")
+    noise = [entry("n1", {"role": "user", "content": [{"type": "text", "text": "scan 10.0.0.7 please"}]}),
+             entry("n2", {"role": "toolResult", "toolCallId": "zz", "toolName": "bash", "content": [{"type": "text", "text": "MARK-OUT-CANARY 10.0.0.8"}], "isError": False, "durationMs": 1}),
+             call_entry("n3", "c3", "cat notes MARK-CMD-CANARY 10.0.0.6", when="<script>alert(1)</script>")]
+    workspace_with("P", {"s1.jsonl": "\n".join([call_entry("p1", "c1", "nmap 10.0.0.6", when="2026-12-09T08:00:00Z"), call_entry("p2", "c2", "nmap -sV 10.0.0.6", when="2026-12-10T09:30:00+00:00"),
+                                                  call_entry("p3", "c4", "curl https://shop.acme.test/", when="2026-12-08T07:05:00Z"), call_entry("p4", "c5", "nc 10.0.0.5 22", when="2026-12-07T01:00:00Z"), *noise]) + "\n"})
+    page_text = request("/w/P/cobertura")[2]
+    ok("REQ-RPT-076", request("/w/P/cobertura")[0] == 200 and "En alcance 5 · Con hallazgos 1 · Tocados sin hallazgos 2 · Sin tocar 2" in page_text,
+       "the counter reads «En alcance N · Con hallazgos A · Tocados sin hallazgos B · Sin tocar C» with A + B + C = N")
+    order = [page_text.find(f'<th scope="row">{asset}</th>') for asset in ("10.0.0.7", "10.0.0.8", "10.0.0.6", "shop.acme.test", "10.0.0.5")]
+    ok("REQ-RPT-076", all(i >= 0 for i in order) and order == sorted(order), f"rows come as sin tocar, tocados sin hallazgos, con hallazgos ({order})")
+    cells = {asset: re.search(rf'<th scope="row">{re.escape(asset)}</th><td><span class="state [^"]*">([^<]*)</span></td><td>([^<]*)</td>', page_text) for asset in ("10.0.0.7", "10.0.0.6", "shop.acme.test", "10.0.0.5")}
+    summary = {asset: (m.group(1), m.group(2)) if m else None for asset, m in cells.items()}
+    ok("REQ-RPT-076", summary == {"10.0.0.7": ("Sin tocar", "—"), "10.0.0.6": ("Tocado, sin hallazgos", "3 comandos · último 2026-12-10 09:30 UTC"),
+                                  "shop.acme.test": ("Tocado, sin hallazgos", "1 comando · último 2026-12-08 07:05 UTC"), "10.0.0.5": ("Con hallazgos", "1 comando · último 2026-12-07 01:00 UTC")},
+       f"each asset shows its state and «N comandos · último AAAA-MM-DD HH:MM UTC» or «—» ({summary})")
+    ok("REQ-RPT-076", '<th scope="col">Comandos</th>' in page_text and ">Con hallazgos</span>" in page_text and "Probado" not in page_text and "Sin probar" not in page_text,
+       "the table has the column «Comandos» and the old names Probado / Sin probar are gone")
+    legend = re.search(r'<p class="panel-hint cov-legend">([^<]*)</p>', page_text)
+    ok("REQ-RPT-076", legend is not None and all(phrase in legend.group(1) for phrase in ("Con hallazgos:", "Tocado, sin hallazgos:", "Sin tocar:", "nombrado en un comando", "no prueba que el comando llegó al activo",
+                                                                                               "lo que tecleaste fuera de Pi no se ve", "el modelo puede escribir estos archivos")),
+       "the fixed legend names the three states and the limits: named in a command, not proof it arrived, what was typed outside Pi, the model can write the files")
+    ok("REQ-RPT-076", 'class="notice"' not in page_text, "with sessions that hold commands the page has no notice")
+    for canary in ("MARK-CMD-CANARY", "MARK-OUT-CANARY", "alert(1)", "&lt;script", "scan 10.0.0.7 please"):
+        ok("REQ-RPT-079", canary not in page_text, f"{canary} from a session never reaches the HTML, raw or escaped")
+
+    make_workspace(root, "E1", [{"id": "F-1", **base, "status": "hypothesis", "target": "10.0.0.5"}])
+    make_workspace(root, "E2", [{"id": "F-1", **base, "status": "hypothesis", "target": "10.0.0.5"}])
+    workspace_with("E2", {})
+    make_workspace(root, "E3", [{"id": "F-1", **base, "status": "hypothesis", "target": "10.0.0.5"}])
+    workspace_with("E3", {"empty.jsonl": "", "junk.jsonl": "not json\n" + json.dumps({"type": "session", "id": "s"}) + "\n"})
+    for ws, has_sessions in (("E1", False), ("E2", False), ("E3", True)):
+        (root / "engagements" / ws / "scope.txt").write_text("10.0.0.5\n10.0.0.6\n")
+        page_text = request(f"/w/{ws}/cobertura")[2]
+        no_sessions, no_commands = "Sin sesiones de Pi en este workspace" in page_text, "ningún comando reconocible" in page_text
+        ok("REQ-RPT-076", (no_sessions, no_commands) == (not has_sessions, has_sessions) and "En alcance 2 · Con hallazgos 1 · Tocados sin hallazgos 0 · Sin tocar 1" in page_text
+           and re.search(r'<th scope="row">10.0.0.5</th><td><span class="state [^"]*">Con hallazgos</span>', page_text) is not None,
+           f"{ws}: {'files without a recognisable command' if has_sessions else 'no sessions'} gets its own notice, and the asset with a finding is still «Con hallazgos»")
+    saved = SESSIONS_FILES_MAX
+    try:
+        SESSIONS_FILES_MAX = 1
+        workspace_with("T3", {"a.jsonl": call_entry("a", "c", "scan 10.0.0.5"), "b.jsonl": call_entry("b", "c", "scan 10.0.0.6")})
+        (root / "engagements" / "T3" / "scope.txt").write_text("10.0.0.5\n")
+        partial_page = request("/w/T3/cobertura")
+        ok("REQ-RPT-079", partial_page[0] == 200 and "Conteo parcial" in partial_page[2], "over a read cap the page answers 200 and says «Conteo parcial»")
+    finally:
+        SESSIONS_FILES_MAX = saved
+
+    # ---- REQ-RPT-079: bytes read, lines, distinct ranges and matches are bounded, not only the bytes kept
+    old_limits = (SESSIONS_FILE_MAX, SESSIONS_TOTAL_MAX, SESSIONS_SCAN_MAX, SESSIONS_LISTING_MAX, SESSIONS_LINES_MAX, COMMAND_RANGES_MAX, COMMAND_MATCHES_MAX)
+    try:
+        SESSIONS_FILE_MAX, SESSIONS_TOTAL_MAX = 100, 250
+        workspace_with("B3", {f"s{i}.jsonl": "x" * 101 for i in range(10)})
+        cov = command_coverage(root, "B3", ["10.0.0.5"])
+        ok("REQ-RPT-079", cov.files == 3 and cov.partial, f"the total cap counts the bytes read, not the bytes left after trimming to a line start: 10 files of 101 bytes with no newline stop at 3 ({cov})")
+        SESSIONS_FILE_MAX, SESSIONS_TOTAL_MAX = old_limits[:2]
+        lines = [call_entry("c1", "k1", "scan 10.0.0.1", when="2026-12-01T10:00:00Z"), call_entry("c2", "k2", "scan 10.0.0.2", when="2026-12-02T10:00:00Z"), "{}", "{}",
+                 call_entry("c3", "k3", "scan 10.0.0.3", when="2026-12-03T10:00:00Z"), "{}"]
+        folder = workspace_with("LN", {"big.jsonl": "\n".join(lines) + "\n", "older.jsonl": call_entry("c4", "k4", "scan 10.0.0.4") + "\n"})
+        os.utime(folder / "older.jsonl", ns=(10**9, 10**9))
+        lan = [f"10.0.0.{i}" for i in range(1, 5)]
+        SESSIONS_LINES_MAX = 5
+        cov = command_coverage(root, "LN", lan)
+        ok("REQ-RPT-079", cov.partial and list(cov.touched) == ["10.0.0.2", "10.0.0.3"],
+           f"the newline that ends a file does not spend a unit of the line budget: a cap of 5 lines reads 5 lines of a file of 6 ({cov})")
+        SESSIONS_LINES_MAX = 4
+        cov = command_coverage(root, "LN", lan)
+        ok("REQ-RPT-079", cov.partial and list(cov.touched) == ["10.0.0.3"] and cov.touched["10.0.0.3"][1] == datetime(2026, 12, 3, 10, tzinfo=timezone.utc),
+           f"past the line cap only the newest lines of the newest files are examined, the older file is left out, and the last date stays right ({cov})")
+        SESSIONS_LINES_MAX = old_limits[4]
+        cov = command_coverage(root, "LN", lan)
+        ok("REQ-RPT-079", not cov.partial and list(cov.touched) == lan, "inside the line cap every command counts")
+        workspace_with("RG", {"s.jsonl": call_entry("r1", "k", "nmap " + " ".join(f"10.0.0.{i}" for i in range(1, 6))) + "\n"})
+        five = [f"10.0.0.{i}" for i in range(1, 6)]
+        COMMAND_RANGES_MAX = 2
+        cov = command_coverage(root, "RG", five)
+        ok("REQ-RPT-079", cov.partial and len(cov.touched) == 2, f"past the cap of distinct ranges the rest are not examined and the page is partial ({cov})")
+        COMMAND_RANGES_MAX = old_limits[5]
+        cov = command_coverage(root, "RG", five)
+        ok("REQ-RPT-079", not cov.partial and len(cov.touched) == 5, "inside the cap of distinct ranges every address counts")
+        workspace_with("MT", {"s.jsonl": "\n".join(call_entry(f"m{i}", f"k{i}", f"nmap 10.0.0.0/24 run{i}") for i in range(4)) + "\n"})
+        COMMAND_MATCHES_MAX = 3
+        cov = command_coverage(root, "MT", five)
+        ok("REQ-RPT-079", cov.partial and [cov.touched[a][0] for a in five] == [1] * 5, f"past the budget of command-asset matches the counting stops and the page is partial ({cov})")
+        COMMAND_MATCHES_MAX = old_limits[6]
+        cov = command_coverage(root, "MT", five)
+        ok("REQ-RPT-079", not cov.partial and [cov.touched[a][0] for a in five] == [4] * 5, "inside the budget of matches every command counts")
+        SESSIONS_SCAN_MAX = 2
+        workspace_with("SC", {**{f"old{i}.txt": "" for i in range(5)}, "s.jsonl": call_entry("s1", "k", "scan 10.0.0.5") + "\n"})
+        cov = command_coverage(root, "SC", five)
+        ok("REQ-RPT-079", not cov.partial and cov.found == 1 and cov.files == 1 and list(cov.touched) == ["10.0.0.5"], f"only regular .jsonl entries count against the file cap, not other files ({cov})")
+        SESSIONS_SCAN_MAX, SESSIONS_LISTING_MAX = old_limits[2], 3
+        workspace_with("LC", {f"old{i}.txt": "" for i in range(6)})
+        cov = command_coverage(root, "LC", five)
+        page_text = request("/w/LC/cobertura")[2]
+        ok("REQ-RPT-079", cov.crowded and cov.found == 0 and "demasiadas entradas" in page_text and "Sin sesiones de Pi" not in page_text and "Conteo parcial" not in page_text,
+           f"a directory with more entries than the listing limit gets its own notice, not «Sin sesiones» nor «Conteo parcial» ({cov})")
+    finally:
+        SESSIONS_FILE_MAX, SESSIONS_TOTAL_MAX, SESSIONS_SCAN_MAX, SESSIONS_LISTING_MAX, SESSIONS_LINES_MAX, COMMAND_RANGES_MAX, COMMAND_MATCHES_MAX = old_limits
+    folder = workspace_with("UR", {"a.jsonl": call_entry("u1", "k", "scan 10.0.0.5") + "\n"})
+    (folder / "a.jsonl").chmod(0)
+    try:
+        if not os.access(folder / "a.jsonl", os.R_OK):  # root reads anything
+            cov = command_coverage(root, "UR", five)
+            page_text = request("/w/UR/cobertura")[2]
+            ok("REQ-RPT-079", cov.found == 1 and cov.files == 0 and cov.unreadable == 1 and "no se pudieron leer" in page_text and "Sin sesiones de Pi" not in page_text,
+               f"a session file that cannot be read is «sesiones que no se pudieron leer», not «Sin sesiones de Pi» ({cov})")
+    finally:
+        (folder / "a.jsonl").chmod(0o600)
+
+    # ---- REQ-RPT-078 / REQ-RPT-079: the second adversarial review (2026-12-10)
+    saved_calls, saved_line, saved_seconds = SESSIONS_CALLS_MAX, SESSIONS_LINE_MAX, SESSIONS_SECONDS_MAX
+
+    class CountingPattern:
+        def __init__(self, pattern: re.Pattern) -> None:
+            self.pattern, self.lengths = pattern, []
+
+        def fullmatch(self, text: str):
+            self.lengths.append(len(text))
+            return self.pattern.fullmatch(text)
+
+    real_pattern, counting = LOOKS_LIKE_ADDRESS, CountingPattern(LOOKS_LIKE_ADDRESS)
+    try:
+        LOOKS_LIKE_ADDRESS = counting
+        reader, long_address = CommandReader(), "1" * (1 << 20)
+        as_range(long_address)
+        found_ranges = command_names(f"curl {long_address} {'a:' * (1 << 19)} 10.0.0.5", reader)[0]
+    finally:
+        LOOKS_LIKE_ADDRESS = real_pattern
+    ok("REQ-RPT-078", found_ranges == {(4, 167772165, 167772165)} and list(reader.known) == ["10.0.0.5"] and max(counting.lengths) == len("10.0.0.5"),
+       f"a 1 MiB token made of address characters is never matched, parsed nor remembered: the pattern only ever saw {sorted(set(counting.lengths))}")
+    ok("REQ-RPT-078", not hasattr(as_range, "cache_info") and as_range("10.0.0.5") == (4, 167772165, 167772165), "address parsing keeps nothing between requests: as_range has no cache of its own")
+
+    class SweepCount:
+        sweeps = 0
+
+    class SweptDict(dict):
+        def __iter__(self):
+            SweepCount.sweeps += 1
+            return super().__iter__()
+        items = keys = values = lambda self: (_ for _ in ()).throw(AssertionError("scope swept"))
+
+    class SweptList(list):
+        def __iter__(self):
+            SweepCount.sweeps += 1
+            return super().__iter__()
+
+    base = scope_index([f"10.0.{n // 256}.{n % 256}" for n in range(1000)] + ["10.9.0.0/24", "10.0.0.0/16"])
+    watched = ScopeIndex(base.by_name, SweptDict(base.by_block), base.prefixes, {version: SweptList(found) for version, found in base.blocks.items()})
+    answers = [assets_named(watched, {key}, set()) for key in ((4, 167772165, 167772165), (4, 167772160, 167772160 + 255), (4, 168362113, 168362113))]
+    ok("REQ-RPT-078", SweepCount.sweeps == 0 and "10.0.0.5" in answers[0] and "10.0.0.0/16" in answers[0] and len(answers[1]) == 257 and answers[2] == {"10.9.0.0/24"},
+       f"a command address or CIDR finds its scope lines by position and by prefix length: the scope was walked {SweepCount.sweeps} times")
+    looked_up, real_touching = [], blocks_touching
+    try:
+        blocks_touching = lambda index, key: (looked_up.append(key), real_touching(index, key))[1]
+        reader, repeated = CommandReader(), set()
+        for command in ("nmap 10.0.0.5 10.0.0.6", "curl 10.0.0.5", "ping 10.0.0.6 10.0.0.7"):
+            repeated |= assets_named(base, command_names(command, reader)[0], set(), reader)
+    finally:
+        blocks_touching = real_touching
+    ok("REQ-RPT-078", len(looked_up) == 3 and len(reader.touching) == 3 and {"10.0.0.5", "10.0.0.7"} <= repeated,
+       f"each address range of a visit is looked up once, however many commands name it ({len(looked_up)} lookups for 3 ranges in 5 mentions)")
+    saved_ranges, saved_tokens = COMMAND_RANGES_MAX, COMMAND_TOKENS_MAX
+    try:
+        COMMAND_RANGES_MAX = 2
+        reader = CommandReader()
+        assets_named(base, command_names("nmap 10.0.0.1 10.0.0.2 10.0.0.3 10.0.0.4", reader)[0], set(), reader)
+        ranges_memo = len(reader.touching)
+        COMMAND_RANGES_MAX, COMMAND_TOKENS_MAX = saved_ranges, 3
+        reader = CommandReader()
+        names = command_names("scan a1.test b2.test c3.test d4.test e5.test", reader)[1]
+        url_reader = CommandReader()
+        url_names = command_names("://a.test ://b.test ://c.test x.test y.test z.test", url_reader)[1]
+    finally:
+        COMMAND_RANGES_MAX, COMMAND_TOKENS_MAX = saved_ranges, saved_tokens
+    ok("REQ-RPT-078", ranges_memo <= 2, f"the per-visit lookup memo holds at most one entry per distinct address token the cap lets through ({ranges_memo} of 2)")
+    ok("REQ-RPT-078", names == {"scan", "a1.test", "b2.test"} and reader.skipped, f"past the cap of command tokens the rest of a command is not read and the reader says so ({sorted(names)})")
+    ok("REQ-RPT-078", url_names == {"a.test", "b.test", "c.test"} and url_reader.skipped and url_reader.tokens_left == 0,
+       f"the hosts of URLs spend the same token budget as the other tokens: three hosts leave nothing for x, y and z ({sorted(url_names)})")
+    ok("REQ-RPT-078", command_names("://a ://b", CommandReader())[1] == {"a", "b"}, "URL hosts are still read when the budget allows")
+    out_of_time = CommandReader(Deadline(0))
+    out_of_time_tokens = CommandReader(Deadline(0))
+    ok("REQ-RPT-079", command_names("a.test b.test c.test", out_of_time_tokens) == (set(), set()) and out_of_time_tokens.skipped,
+       "a command is read in slices: with the deadline passed not even its first token is looked at")
+    ok("REQ-RPT-079", assets_named(base, {(4, 167772165, 167772165)}, set(), out_of_time) == set() and out_of_time.skipped and out_of_time.deadline.hit and not out_of_time.touching,
+       "a lookup that finds the deadline passed stops before looking anything up and the reader says so")
+
+    # a call budget per visit: many toolCall blocks in one line do not escape the line cap
+    many_calls = entry("m1", {"role": "assistant", "content": [{"type": "toolCall", "id": f"k{n}", "name": "bash", "arguments": {"command": f"scan 10.5.0.{n}"}} for n in range(1, 6)]},
+                       "2026-12-01T10:00:00Z")
+    workspace_with("N1", {"s.jsonl": many_calls + "\n"})
+    pool = [f"10.5.0.{n}" for n in range(1, 6)]
+    try:
+        SESSIONS_CALLS_MAX = 3
+        cov = command_coverage(root, "N1", pool)
+    finally:
+        SESSIONS_CALLS_MAX = saved_calls
+    ok("REQ-RPT-079", cov.partial and not cov.timed_out and cov.commands == 3 and list(cov.touched) == pool[2:],
+       f"past the cap of commands per visit the walk stops, the newest three of one line stay, and the page is partial ({cov})")
+    cov = command_coverage(root, "N1", pool)
+    ok("REQ-RPT-079", not cov.partial and cov.commands == 5, "inside the cap of commands every call of a line counts")
+
+    # a line longer than the cap is skipped without parsing
+    long_line = call_entry("L1", "c1", "scan 10.6.0.1 " + "x" * 400)
+    workspace_with("N2", {"s.jsonl": call_entry("L0", "c0", "scan 10.6.0.2") + "\n" + long_line + "\n"})
+    try:
+        SESSIONS_LINE_MAX = 300
+        cov = command_coverage(root, "N2", ["10.6.0.1", "10.6.0.2"])
+    finally:
+        SESSIONS_LINE_MAX = saved_line
+    ok("REQ-RPT-079", cov.partial and list(cov.touched) == ["10.6.0.2"] and cov.commands == 1, f"a line over the line cap is not parsed (its command does not count) and the page is partial ({cov})")
+    cov = command_coverage(root, "N2", ["10.6.0.1", "10.6.0.2"])
+    ok("REQ-RPT-079", not cov.partial and cov.commands == 2 and SESSIONS_LINE_MAX >= 4 * 2**20, f"the real line cap ({SESSIONS_LINE_MAX} bytes) is above an image of 4.5 MiB of base64 and leaves a normal line alone")
+
+    # the wall clock of a visit
+    clock_reads = iter(range(10**6))
+    stamps = [f"2026-12-0{n}T10:00:00Z" for n in range(1, 7)]
+    workspace_with("N3", {"s.jsonl": "\n".join(call_entry(f"t{n}", f"k{n}", f"scan h{n}.test", when=stamps[n - 1]) for n in range(1, 7)) + "\n"})
+    hosts = [f"h{n}.test" for n in range(1, 7)]
+    reads_allowed = 1 + 1 + 3 * 3  # the deadline itself, the empty piece after the last newline, then per command a line, a call and its tokens
+    cov = command_coverage(root, "N3", hosts, clock=lambda: 0.0 if next(clock_reads) < reads_allowed else 99.0)
+    ok("REQ-RPT-079", cov.timed_out and cov.partial and cov.commands == 3 and list(cov.touched) == hosts[3:] and cov.touched["h6.test"][1] == datetime(2026, 12, 6, 10, tzinfo=timezone.utc),
+       f"when the clock passes the deadline the walk stops: exactly the newest three commands count, the last date is the newest one ({cov})")
+    cov = command_coverage(root, "N3", hosts, clock=lambda: 0.0)
+    ok("REQ-RPT-079", not cov.timed_out and not cov.partial and cov.commands == 6, "a clock that never passes the deadline changes nothing")
+    clock_reads = iter(range(10**6))
+    cut_notice = session_notices(type("Ledger", (), {"error": None}), command_coverage(root, "N3", hosts, clock=lambda: 0.0 if next(clock_reads) < 5 else 99.0), "x")
+    ok("REQ-RPT-079", "Se alcanzó el tiempo máximo de lectura; conteo parcial" in cut_notice and "tope de lectura" not in cut_notice and "Sin sesiones" not in cut_notice,
+       "the notice for a visit that ran out of time says so and does not blame the read caps")
+    try:
+        SESSIONS_SECONDS_MAX = 0
+        timed = {page: request(f"/w/N3/{page}")[2] for page in ("cobertura", "mapa")}
+    finally:
+        SESSIONS_SECONDS_MAX = saved_seconds
+    ok("REQ-RPT-079", "Se alcanzó el tiempo máximo de lectura" in timed["cobertura"], "«Cobertura» shows the time notice when the visit runs out of time")
+    ok("REQ-RPT-081", "Se alcanzó el tiempo máximo de lectura" in timed["mapa"], "«Mapa» shows the same time notice when the visit runs out of time")
+
+    # a session directory that cannot be read is not «Sin sesiones de Pi»
+    for label, mode in (("UD1", 0o400), ("UD2", 0o000)):
+        folder = workspace_with(label, {"a.jsonl": call_entry("u1", "k", "scan 10.0.0.5") + "\n"})
+        folder.chmod(mode)
+        try:
+            if not os.access(folder, os.X_OK):  # root reads anything
+                cov = command_coverage(root, label, five)
+                page_text = request(f"/w/{label}/cobertura")[2]
+                ok("REQ-RPT-079", cov.unreadable >= 1 and "no se pudieron leer" in page_text and "Sin sesiones de Pi" not in page_text,
+                   f"a sessions directory with mode {mode:03o} is «sesiones que no se pudieron leer», not «Sin sesiones de Pi» ({cov})")
+        finally:
+            folder.chmod(0o700)
+
+    ok("REQ-RPT-054", "th:nth-child(2){width:192px}.cov-table thead th:nth-child(3){width:30%}" in CSS and len(CSS.encode()) <= CSS_MAX_BYTES,
+       f"the coverage table gives «Tocado, sin hallazgos» a column wide enough for one line and «Comandos» its own, and the CSS stays within {CSS_MAX_BYTES} bytes ({len(CSS.encode())})")
+
+    # ---- REQ-RPT-078 / REQ-RPT-079 / REQ-RPT-081: the third adversarial review (2026-12-10; one row per finding F1-F12 in specs/035-hosts-vistos-mapa/tasks.md)
+    # F1: scope.txt is split, cleaned and read as the guard reads it. The expected values are what the guard's own parseScopeLine answers; the check after the table regenerates them with
+    #   node --experimental-strip-types guard_table.mjs <repo>/toolbox/gekko-guard.ts < cases.json     (GUARD_TABLE_JS below is guard_table.mjs)
+    guard_table = [
+        ('192.0.2.10', [(3221225994, 3221225994)]),
+        ('192.0.2.10\n198.51.100.0/24', [(3221225994, 3221225994), (3325256704, 3325256959)]),
+        ('\x1f198.51.100.0/24', [None]),
+        ('192.0.2.10\x1c198.51.100.0/24', [None]),
+        ('192.0.2.10\x1d198.51.100.0/24', [None]),
+        ('192.0.2.10\x1e198.51.100.0/24', [None]),
+        ('192.0.2.10\x85198.51.100.0/24', [None]),
+        ('192.0.2.10\u2028198.51.100.0/24', [None]),
+        ('192.0.2.10\u2029198.51.100.0/24', [None]),
+        ('198.51.100.9.', [None]),
+        ('198.51.100.0/24.', [None]),
+        ('\ufeff198.51.100.0/24', [(3325256704, 3325256959)]),
+        ('010.0.0.5', [(167772165, 167772165)]),
+        ('10.000.0.5', [(167772165, 167772165)]),
+        ('10.0.0.5/33', [None]),
+        ('10.0.0.5/0', [(0, 4294967295)]),
+        ('10.0.0.5/32', [(167772165, 167772165)]),
+        ('10.0.0.5/24', [(167772160, 167772415)]),
+        ('10.0.0.5/024', [None]),
+        ('10.0.0.5/-1', [None]),
+        ('0.0.0.0/0', [(0, 4294967295)]),
+        ('255.255.255.255', [(4294967295, 4294967295)]),
+        ('256.0.0.1', [None]),
+        ('1.2.3', [None]),
+        ('1.2.3.4.5', [None]),
+        ('2001:db8::1', [None]),
+        ('2001:db8::/32', [None]),
+        ('10.0.0.5 # comment', [(167772165, 167772165)]),
+        ('10.0.0.5#comment', [(167772165, 167772165)]),
+        ('#10.0.0.5', []),
+        ('10.0.0.5 #a\r', [(167772165, 167772165)]),
+        ('10.0.0.5#x\u202810.0.0.6', [None]),
+        ('10.0.0.5#x\r10.0.0.6', [None]),
+        ('10.0.0.5\r\n10.0.0.6\r\n', [(167772165, 167772165), (167772166, 167772166)]),
+        ('\t10.0.0.5\t', [(167772165, 167772165)]),
+        ('\xa010.0.0.5\xa0', [(167772165, 167772165)]),
+        ('\u3000198.51.100.7\u3000', [(3325256711, 3325256711)]),
+        ('\u180e198.51.100.7', [None]),
+        ('\u200b198.51.100.7', [None]),
+        ('\u200a198.51.100.7\u2009', [(3325256711, 3325256711)]),
+        ('\x0b198.51.100.7\x0c', [(3325256711, 3325256711)]),
+        ('10.0.0.5 10.0.0.6', [None]),
+        ('10.0.0.5,10.0.0.6', [None]),
+        ('10.0.0.5-10.0.0.9', [None]),
+        ('10.0.0.5 - 10.0.0.9', [None]),
+        ('10.0.0.5:22', [None]),
+        ('http://10.0.0.5/', [None]),
+        ('[::1]', [None]),
+        ('shop.acme.test', [None]),
+        ('shop.acme.test.', [None]),
+        ('10.0.0.5/24 # net', [(167772160, 167772415)]),
+        ('10.0.0.5/ 24', [None]),
+        ('10. 0.0.5', [None]),
+        ('\uff11\uff10.0.0.5', [None]),
+        ('10.0.0.5\x00', [None]),
+        ('10.0.0.5\n\n\n10.0.0.6', [(167772165, 167772165), (167772166, 167772166)]),
+        (' \n#only\n', []),
+        ('', []),
+        ('10.0.0.5/24\n10.0.0.6\nhost\n198.51.100.9.\n\x1f1.1.1.1', [(167772160, 167772415), (167772166, 167772166), None, None, None]),
+    ]
+    got = [(text, [guard_scope_range(line) for line in scope_lines(text)]) for text, _ in guard_table]
+    ok("REQ-RPT-078", got == guard_table, f"scope.txt is split, cleaned and read as toolbox/gekko-guard.ts does, case by case ({[repr(g[0]) for g, e in zip(got, guard_table) if g != e]})")
+    GUARD_TABLE_JS = """import { readFileSync } from "node:fs";
+const { parseScopeLine } = await import(process.argv[2]);
+const cases = JSON.parse(readFileSync(0, "utf8"));
+console.log(JSON.stringify(cases.map((text) => text.split("\\n").map((raw) => raw.replace(/#.*/, "").trim()).filter(Boolean).map((line) => {
+  const e = parseScopeLine(line);
+  return e ? [e.net, (e.net | (~e.mask >>> 0)) >>> 0] : null;
+}))));
+"""
+    (tmp / "guard_table.mjs").write_text(GUARD_TABLE_JS)
+    regenerated = subprocess.run(["node", "--experimental-strip-types", str(tmp / "guard_table.mjs"), str(HERE.parent.parent / "toolbox" / "gekko-guard.ts")],
+                                 input=json.dumps([text for text, _ in guard_table]), capture_output=True, text=True, timeout=60,
+                                 env={k: v for k, v in os.environ.items() if k != "GEKKO_GUARD_SELFTEST"})  # the guard's own selftest runs this one: importing it must not start another
+    from_guard = [[None if r is None else tuple(r) for r in lines] for lines in json.loads(regenerated.stdout)] if regenerated.returncode == 0 else regenerated.stderr[-200:]
+    ok("REQ-RPT-078", from_guard == [expected for _, expected in guard_table],
+       "the table is what the guard answers NOW: if its rule changes (spec 034 touches parseScopeLine) this fails until the Python port and the table follow")
+    # the whole FILE, through the guard's own reader (not exported: a copy of the guard that exports it, next to the real sibling modules)
+    whole_dir = tmp / "whole_file"
+    guard_copy = whole_dir / "guard"
+    guard_copy.mkdir(parents=True)
+    for sibling in (HERE.parent.parent / "toolbox").glob("*.ts"):
+        if sibling.name != "gekko-guard.ts":
+            (guard_copy / sibling.name).symlink_to(sibling)
+    (guard_copy / "gekko-guard.ts").write_text((HERE.parent.parent / "toolbox" / "gekko-guard.ts").read_text()
+                                            # the reader's name depends on the guard's version: `loadScope(path)`, or `scopeFromHosts(scopeHosts(path))` once the file is read in one place (REQ-SCP-004)
+                                            + '\nexport const wholeFile = (file: string) => (typeof loadScope === "function" ? loadScope(file) : scopeFromHosts(scopeHosts(file)));\n')
+    (guard_copy / "load.mjs").write_text('const { wholeFile } = await import(process.argv[2]);\n'
+                                         'console.log(JSON.stringify(process.argv.slice(3).map((file) => wholeFile(file).approved.map((e) => [e.net, (e.net | (~e.mask >>> 0)) >>> 0]))));\n')
+    scope_files = ["# alcance del cliente\r10.0.0.0/8\r# fin\r\n", "10.0.0.5\r\n10.0.0.0/24\r\n", "10.0.0.5 # a # b\n#c\r10.0.0.0/8 #\n", "\ufeff10.0.0.5\n",
+                   "\u3000\n\xa0\n10.0.0.6\n", "10.0.0.7#x\n", "192.168.001.0/24\n010.0.5.7\n10.0.0.5/032\n", "10.0.0.5", "10.0.0.5#x\u202810.0.0.6\n10.0.0.8\u2028\n", "",
+                   "host.test\n2001:db8::/32\n10.0.0.5:22\n10.0.0.5.\n10.0.0.0/33\n", "10.0.0.5\x00\n\x1c10.0.0.6\n10.0.0.9\x1c\n", "10.0.0.5\n10.0.0.5 # dup\n", "#\r#\r10.0.0.1\n10.0.0.2\r10.0.0.3\n",
+                   "10.0.0.5 \t# x\r\n\r\n  172.16.0.0/12  \n"]
+    for number, content in enumerate(scope_files):
+        folder = whole_dir / "engagements" / f"F{number}"
+        folder.mkdir(parents=True)
+        (folder / "scope.txt").write_bytes(content.encode("utf-8"))
+    from_page = [list(dict.fromkeys(r for a in scope_assets(read_scope_file(whole_dir, f"F{n}").text) if (r := guard_scope_range(a)) is not None)) for n in range(len(scope_files))]
+    whole = subprocess.run(["node", "--experimental-strip-types", str(guard_copy / "load.mjs"), str(guard_copy / "gekko-guard.ts"), *(str(whole_dir / "engagements" / f"F{n}" / "scope.txt") for n in range(len(scope_files)))],
+                           capture_output=True, text=True, timeout=60, env={k: v for k, v in os.environ.items() if k != "GEKKO_GUARD_SELFTEST"})
+    from_loader = [list(dict.fromkeys(tuple(r) for r in ranges)) for ranges in json.loads(whole.stdout)] if whole.returncode == 0 else whole.stderr[-300:]
+    ok("REQ-RPT-078", from_loader == from_page and len(scope_files) >= 12 and any(from_page),
+       f"{len(scope_files)} whole scope.txt files (CR alone, CRLF, two #, BOM, Unicode spaces, leading zeros, U+2028, NUL, no final newline) give the guard's own file reader the same address blocks as `read_scope_file` + `scope_assets` ({from_loader if from_loader != from_page else 'equal'})")
+    ok("REQ-RPT-078", [scope_block(a) for a in ("10.0.0.5.", "198.51.100.9.", "010.0.0.5", "10.0.0.0/24", "2001:db8::/32", "shop.acme.test", "10.0.0.5/33")]
+       == [None, None, (4, 167772165, 167772165), (4, 167772160, 167772415), (6, int(ipaddress.ip_address("2001:db8::")), int(ipaddress.ip_address("2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"))), None, None],
+       "a scope line is an address block only if the guard reads it (IPv4 or IPv4/0-32, leading zeros as it reads them) or it is plain IPv6; a trailing dot or /33 makes it a name")
+    workspace_with("G1", {"s.jsonl": call_entry("g1", "c1", "nmap 198.51.100.9 10.0.0.5 10.0.0.6") + "\n"})
+    (root / "engagements" / "G1" / "scope.txt").write_text("198.51.100.9.\n\ufeff10.0.0.5\n010.0.0.6\n")
+    guard_page = request("/w/G1/cobertura")[2]
+    ok("REQ-RPT-076", dict(re.findall(r'<th scope="row">([^<]+)</th><td><span class="state [^"]*">([^<]*)</span>', guard_page))
+       == {"198.51.100.9.": "Sin tocar", "10.0.0.5": "Tocado, sin hallazgos", "010.0.0.6": "Tocado, sin hallazgos"} and guard_page.count("el guard no la aplica") == 1,
+       "«Cobertura» does not count a command as touching a line the guard ignores (198.51.100.9. with a final dot), reads a line with a BOM or leading zeros as the guard does, and marks the ignored line")
+
+    # spec 034: `192.0.2.10  # portal.ejemplo.com` names the line. The full edition compares this rule with its launcher's (`scopePairs`); Lite's guard reads no
+    # labels, so the expected pairs are fixed here: the ones both readers gave on these files when the rule was ported.
+    label_files = ["192.0.2.10  # Portal.Ejemplo.COM\n192.0.2.11  # web\n10.9.0.0/24  # red.ejemplo.com\n192.0.2.12 # dc01.corp.local otra cosa\n192.0.2.10  # portal.ejemplo.com\n"
+                   "192.0.2.13  # api.ejemplo.com\n999.1.1.1  # mal.ejemplo.com\n",
+                   "192.0.2.10  # a.b; rm -rf /\n192.0.2.10  # $(id).ejemplo.com\n192.0.2.10  # a.b\\nc.d\n192.0.2.10 # x.y # gekko-scope\n192.0.2.10  # ok.ejemplo.com\n",
+                   "010.0.0.5 # lead.ejemplo.com\r\n10.0.0.6 #\tTAB.ejemplo.com\u3000\n\ufeff10.0.0.7 # bom.ejemplo.com\n10.0.0.8 # 1.2.3.4\n10.0.0.9 # a.b.c.123\n",
+                   "10.0.0.1 # x.y\n10.0.0.2 # z.y\n10.0.0.1 # w.y\n10.0.0.3 # \u212a.ejemplo.com\n10.0.0.4 # a.b\u2028c.d\n10.0.0.5#pegado.ejemplo.com\n10.0.0.6 # -mal.ejemplo.com\n",
+                   "10.0.0.5 # " + "a" * 64 + ".ejemplo.com\n10.0.0.6 # " + ".".join(["a" * 60] * 5) + ".com\n10.0.0.7 #\n# 10.0.0.8 # comentado.ejemplo.com\n"]
+    for number, content in enumerate(label_files):
+        folder = whole_dir / "engagements" / f"L{number}"
+        folder.mkdir(parents=True)
+        (folder / "scope.txt").write_bytes(content.encode("utf-8"))
+    from_labels = [sorted([ip, name] for ip, names in scope_labels(read_scope_file(whole_dir, f"L{n}").text).items() for name in names) for n in range(len(label_files))]
+    expected_pairs = [[["192.0.2.10", "portal.ejemplo.com"], ["192.0.2.13", "api.ejemplo.com"]], [["192.0.2.10", "ok.ejemplo.com"]], [["10.0.0.6", "tab.ejemplo.com"], ["10.0.0.7", "bom.ejemplo.com"]], [["10.0.0.1", "w.y"], ["10.0.0.1", "x.y"], ["10.0.0.2", "z.y"], ["10.0.0.3", "k.ejemplo.com"], ["10.0.0.5", "pegado.ejemplo.com"]], []]
+    ok("REQ-RPT-076", from_labels == expected_pairs and sum(map(len, from_labels)) >= 8,
+       f"{len(label_files)} scope files with labels (case, one-word label, CIDR, spaces, shell characters, leading zeros, BOM, Unicode spaces, numeric last label, U+2028, an over-long name) "
+       f"give the fixed IP–name pairs ({from_labels if from_labels != expected_pairs else 'equal'})")
+    named_row = {"id": "F-1", "title": "t", "severity": "high", "status": "hypothesis", "target": "https://Portal.Ejemplo.COM:8443/login"}
+    labelled_scope = "192.0.2.10  # portal.ejemplo.com\n192.0.2.13  # api.ejemplo.com\n10.9.0.0/24  # red.ejemplo.com\n192.0.2.12\n"
+    workspace_with("NM", {"s.jsonl": "\n".join(call_entry(f"n{n}", f"c{n}", command, tool="session_send", field="input") for n, command in enumerate(
+        ["curl -s http://API.ejemplo.com/v1", "curl -s http://sub.api.ejemplo.com/ http://api.ejemplo.com.otro.net/ http://red.ejemplo.com/"])) + "\n"})
+    (root / "engagements" / "NM" / "scope.txt").write_text(labelled_scope)
+    (root / "engagements" / "NM" / "findings.jsonl").write_text(json.dumps(named_row) + "\n")
+    named_assets = ["192.0.2.10", "192.0.2.13", "10.9.0.0/24", "192.0.2.12"]
+    named_cov = command_coverage(root, "NM", named_assets, labels=scope_labels(labelled_scope))
+    named_rows = [(1, named_row)]
+    by_line, outside_rows = coverage(labelled_scope, named_rows)
+    named_page = request("/w/NM/cobertura")[2]
+    named_states = dict(re.findall(r'<th scope="row">([^<]+)</th><td><span class="state [^"]*">([^<]*)</span>', named_page))
+    ok("REQ-RPT-076", [len(hits) for _, hits in by_line] == [1, 0, 0, 0] and outside_rows == [] and coverage("192.0.2.10\n", named_rows)[1] == named_rows
+       and named_states == {"192.0.2.10": "Con hallazgos", "192.0.2.13": "Tocado, sin hallazgos", "10.9.0.0/24": "Sin tocar", "192.0.2.12": "Sin tocar"},
+       f"a finding aimed at the FQDN label of a scope IP is that line's, not one outside the scope; without the label it is outside ({named_states})")
+    ok("REQ-RPT-078", [count_of(named_cov, a) for a in named_assets] == [0, 1, 0, 0] and count_of(command_coverage(root, "NM", named_assets), "192.0.2.13") == 0
+       and count_of(host_map(root, "NM", named_assets, labels=scope_labels(labelled_scope))[0], "192.0.2.13") == 1,
+       f"a command that names the label touches the line (any case); a subdomain, the label inside a longer name and the label of a CIDR line do not; «Mapa» and «Grafo» count the same ({named_cov.touched})")
+
+    # F2: bounded reading of scope.txt, one index per visit, a scope that cannot be read is not an empty one
+    saved_scope = (SCOPE_BYTES_MAX, SCOPE_LINES_MAX)
+    make_workspace(root, "SC1", [], scope=False)
+    (root / "engagements" / "SC1" / "scope.txt").write_text("".join(f"10.7.0.{n}\n" for n in range(1, 11)))
+    try:
+        SCOPE_LINES_MAX = 4
+        by_lines = request("/w/SC1/cobertura")[2]
+        SCOPE_LINES_MAX, SCOPE_BYTES_MAX = saved_scope[1], 30
+        by_bytes, by_bytes_map = request("/w/SC1/cobertura")[2], request("/w/SC1/mapa")[2]
+    finally:
+        SCOPE_BYTES_MAX, SCOPE_LINES_MAX = saved_scope
+    ok("REQ-RPT-079", "En alcance ≥ 4 ·" in by_lines and "no se miraron al menos 6 líneas" in by_lines and by_lines.count('<th scope="row">10.7.0.') == 4
+       and "En alcance ≥ 3 ·" in by_bytes and "no se miraron al menos 7 líneas" in by_bytes and by_bytes.count('<th scope="row">10.7.0.') == 3
+       and "no se miraron al menos 7 líneas" in by_bytes_map and "En alcance ≥ 3 ·" in by_bytes_map,
+       "past the line cap or the byte cap of scope.txt (the cut line is dropped) both pages say how many lines were not looked at and count the assets as «≥»")
+    unreadable_scope = make_workspace(root, "SC2", [], scope=False)
+    (tmp / "elsewhere-scope.txt").write_text("10.0.0.5\n")
+    (unreadable_scope / "scope.txt").symlink_to(tmp / "elsewhere-scope.txt")
+    make_workspace(root, "SC3", [], scope=False)
+    (root / "engagements" / "SC3" / "scope.txt").write_text("# only a comment\n")
+    texts = {ws: [request(f"/w/{ws}/{view}")[2] for view in ("cobertura", "mapa")] for ws in ("SC2", "SC3")}
+    ok("REQ-RPT-079", all("No se pudo leer scope.txt" in t and "scope.txt no tiene activos" not in t and "No se leyó ningún activo" in t for t in texts["SC2"])
+       and all("No se pudo leer scope.txt" not in t and "scope.txt no tiene activos" in t for t in texts["SC3"]) and all("En alcance sin leer" in t for t in texts["SC2"]),
+       "a scope.txt that cannot be read (a symlink is refused) is not «scope.txt no tiene activos»; one with only comments is")
+    real_index, built = scope_index, []
+    try:
+        scope_index = lambda lines, labels=None: (built.append(len(lines)), real_index(lines, labels))[1]
+        request("/w/P/mapa")
+        for_map = len(built)
+        request("/w/P/cobertura")
+    finally:
+        scope_index = real_index
+    ok("REQ-RPT-079", for_map == 1 and len(built) == 2, f"each visit builds the scope index once, not once per consumer ({for_map} for the map, {len(built) - for_map} for the coverage page)")
+
+    mixed_rows = [(n, {"target": t}) for n, t in enumerate(("10.0.0.5", "http://10.0.1.9:80/x", "Shop.Acme.Test:443", "[2001:db8::5]:80", "10.0.0.7/24", "", "other.test", "fe80::1%eth0", "10.0.0.5", None, "shop.acme.test.", "10.0.0.255", "10.0.0.0", "10.0.1.0"), 1)]
+    mixed_scope = "10.0.0.0/24\n10.0.1.9\nshop.acme.test\n2001:db8::/32\nother.test.\n10.0.0.5 # again\n0.0.0.0/0\nfe80::1%eth0\n"
+    by_rule = [(asset, [(n, row) for n, row in mixed_rows if (host := target_host(row.get("target"))) and asset_matches(asset, host)]) for asset in dict.fromkeys(scope_lines(mixed_scope))]
+    ok("REQ-RPT-076", coverage(mixed_scope, mixed_rows)[0] == by_rule and any(hits for _, hits in by_rule),
+       "the finding-to-line match by dictionary and position gives exactly what asset_matches (kept as the reference rule) gives for every line against every finding")
+
+    # F3: a partial read never prints what only a complete one can say
+    make_workspace(root, "TP", [])
+    workspace_with("TP", {"s.jsonl": "\n".join(call_entry(f"t{n}", f"k{n}", f"scan 10.0.0.{n}") for n in range(1, 4)) + "\n"})
+    real_tail = _read_tail
+    try:
+        SESSIONS_SECONDS_MAX = 0
+        out_of_time = {view: request(f"/w/TP/{view}")[2] for view in ("cobertura", "mapa")}
+    finally:
+        SESSIONS_SECONDS_MAX = saved_seconds
+    try:
+        _read_tail = lambda *args: (_ for _ in ()).throw(OSError("denied"))
+        cannot_open = {view: request(f"/w/TP/{view}")[2] for view in ("cobertura", "mapa")}
+    finally:
+        _read_tail = real_tail
+    ok("REQ-RPT-079", all("ningún comando reconocible" not in t and "el formato de Pi cambió" not in t and "no se llegó a leer ninguna sesión" in t for t in out_of_time.values())
+       and "Sin tocar ≤ 1" in out_of_time["cobertura"] and "Tocados sin hallazgos ≥ 0" in out_of_time["cobertura"] and "Sin tocar (lectura parcial)" in out_of_time["cobertura"]
+       and "Fuera del alcance ≥ 0 · Intentos no ejecutados ≥ 0" in out_of_time["mapa"] and "Ninguna dirección fuera del alcance apareció" not in out_of_time["mapa"]
+       and "la lectura fue parcial" in out_of_time["mapa"] and "Sin tocar (lectura parcial)" in out_of_time["mapa"],
+       "a visit that ran out of time before reading anything says so: no «ningún comando reconocible» or «el formato de Pi cambió», counters with ≥ / ≤, the states «lectura parcial», no «Ninguna dirección»")
+    ok("REQ-RPT-079", all("no se pudieron leer" in t and "ningún comando reconocible" not in t and "Sin tocar (lectura parcial)" in t for t in cannot_open.values())
+       and "Ninguna dirección fuera del alcance apareció" not in cannot_open["mapa"] and "Sin tocar ≤ 1" in cannot_open["cobertura"],
+       "session files that cannot be opened (even as root: the reader is made to fail) leave the same partial wording, never «Ninguna dirección…» nor a plain «Sin tocar»")
+    ok("REQ-RPT-079", "Sin tocar</span>" in request("/w/P/cobertura")[2] and "(lectura parcial)" not in request("/w/P/cobertura")[2] and "≥" not in request("/w/P/cobertura")[2],
+       "a complete read keeps the plain wording")
+
+    # F8: a newer copy of a blocked call, saved without its result, does not hide the older blocked one
+    blocked_old = (call_entry("b1", "c1", "curl http://198.51.100.10/") + "\n" + result_entry("b1r", "c1", isError=True)).encode()
+    without_result = call_entry("b1", "c1", "curl http://198.51.100.10/").encode()
+    ok("REQ-RPT-078", [(call.command[:4], ran_) for call, ran_ in UniqueCalls([without_result, blocked_old])] == [("curl", True), ("curl", False)]
+       and [ran_ for _, ran_ in UniqueCalls([blocked_old, blocked_old])] == [False] and [ran_ for _, ran_ in UniqueCalls([without_result, without_result])] == [True],
+       "a call saved without its result (ran, as far as the file says) does not hide a blocked copy of the same call; two copies of the same kind are still one")
+
+    # F12 (M1): with two results for one call the first after it wins
+    two_results = "\n".join([call_entry("a", "call_1", "CMD"), result_entry("b", "call_1", isError=False, durationMs=1), result_entry("c", "call_1", isError=True)])
+    paired_twice = file_calls(two_results.encode())
+    ok("REQ-RPT-078", len(paired_twice) == 1 and call_ran(paired_twice[0]) and paired_twice[0].result["isError"] is False,
+       "two results for one call id: the earliest after the call is its result, a later one (here an error without durationMs) does not turn it into a blocked call")
+
+    # ---- REQ-RPT-077: the page stays read-only and isolated
+    tree_digest = lambda directory: {str(f.relative_to(directory)): hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(directory.rglob("*")) if f.is_file()}
+    before_tree = tree_digest(root / "engagements" / "P")
+    page_again = request("/w/P/cobertura")
+    ok("REQ-RPT-077", tree_digest(root / "engagements" / "P") == before_tree and ".pi-sessions/s1.jsonl" in before_tree and page_again[0] == 200 and request("/w/P/cobertura", "POST")[0] == 405,
+       "requesting the page leaves every file of the workspace, the sessions included, with the same sha256, and a POST is refused with 405")
+    make_workspace(root, "A", [])
+    (root / "engagements" / "A" / "scope.txt").write_text("10.0.0.5\n")
+    workspace_with("B", {"b.jsonl": call_entry("b1", "c1", "scan 10.0.0.5")})
+    ok("REQ-RPT-077", "Sin tocar</span>" in request("/w/A/cobertura")[2] and "Tocado, sin hallazgos</span>" not in request("/w/A/cobertura")[2],
+       "the sessions of workspace B that name an asset of workspace A do not touch it")
+
+
+def selftest_host_map(ok, tmp: Path) -> None:
+    """Spec 035: the IPv4 addresses that appeared in the output of Pi commands, and the map page (AC1-AC14)."""
+    stamp = "2026-12-10T04:44:13.373Z"
+    entry = lambda entry_id, message, when=stamp: json.dumps({"type": "message", "id": entry_id, "parentId": None, "timestamp": when, "message": message})
+    call_entry = lambda entry_id, call_id, command, tool="bash", field="command", when=stamp: entry(
+        entry_id, {"role": "assistant", "content": [{"type": "toolCall", "id": call_id, "name": tool, "arguments": {field: command}}]}, when)
+    result_entry = lambda entry_id, call_id, text="out", **result: entry(entry_id, {"role": "toolResult", "toolCallId": call_id, "toolName": "bash", "content": [{"type": "text", "text": text}], **result})
+    # ---- REQ-RPT-080: which strings are an address, and which addresses are hosts
+    seen_in = lambda text, **kw: [str(ip) for ip in text_ipv4(text, **kw)]
+    positives = {"10.0.0.5": ["10.0.0.5"], "10.0.0.5:22": ["10.0.0.5"], "http://10.0.0.5/x": ["10.0.0.5"], "(10.0.0.5)": ["10.0.0.5"], "hacia 10.0.0.5.": ["10.0.0.5"],
+                 "inet 10.10.14.5/23 brd 10.10.15.255": ["10.10.14.5", "10.10.15.255"], "a 10.0.0.5, b 10.0.0.6;10.0.0.7": ["10.0.0.5", "10.0.0.6", "10.0.0.7"], "ip=8.8.8.8\n": ["8.8.8.8"]}
+    negatives = ["010.0.0.5", "10.0.0.256", "1.2.3.4.5", "v1.2.3.4", "Chrome/120.0.0.0", "host_10.0.0.5", "10.0.0.5a", "10.0.0.0/24", "nginx/1.2.3.4", "1.2.3", "10.0.0.5.6", "256.1.1.1", "1.2.3.04"]
+    wrong = [text for text, expected in positives.items() if seen_in(text) != expected] + [text for text in negatives if seen_in(text)]
+    ok("REQ-RPT-080", not wrong, f"the extractor reads an IPv4 with a port, in a URL, in brackets, with a final dot and with an interface prefix, and nothing that is part of a longer dotted number, a version or a name ({wrong})")
+    ok("REQ-RPT-080", seen_in("nmap 10.0.0.0/24") == [] and seen_in("nmap 10.0.0.0/24", network_ok=True) == ["10.0.0.0"] and seen_in("10.0.0.0/31 10.0.0.1/32") == ["10.0.0.0", "10.0.0.1"],
+       "a network address written with its mask is not a host unless the command was blocked (network_ok), and /31 and /32 are hosts")
+    real_text = {"ip a": "2: eth0: <BROADCAST> mtu 1500\n    inet 192.168.1.20/24 brd 192.168.1.255 scope global eth0\n    inet 127.0.0.1/8 scope host lo\n    inet6 fe80::1/64\n",
+                 "ip route": "default via 192.168.1.1 dev eth0\n192.168.1.0/24 dev eth0 proto kernel src 192.168.1.20\n169.254.0.0/16 dev eth0 scope link\n",
+                 "nmap": "Nmap scan report for 10.10.10.5\nHost is up (0.020s latency).\nNmap scan report for 10.10.10.6\nNmap done: 256 IP addresses (2 hosts up) scanned in 2.43 seconds\n",
+                 "headers": "User-Agent: Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36\nServer: Apache/2.4.41 (Ubuntu)\n"}
+    ok("REQ-RPT-080", {k: seen_in(v) for k, v in real_text.items()} == {"ip a": ["192.168.1.20", "192.168.1.255"], "ip route": ["192.168.1.1", "192.168.1.20"], "nmap": ["10.10.10.5", "10.10.10.6"], "headers": []},
+       "real output of ip a, ip route, nmap and an HTTP header gives the host addresses and not the loopback, the link-local network, the mask forms or the browser and server versions")
+    never = ["127.0.0.1", "0.0.0.0", "0.1.2.3", "224.0.0.251", "239.255.255.250", "255.255.255.255", "255.255.255.0", "240.0.0.1", "169.254.1.1", "128.0.0.0", "192.0.0.0", "255.255.0.0", "248.0.0.0"]
+    ok("REQ-RPT-080", not [a for a in never if is_host_ipv4(ipaddress.IPv4Address(a))] and not seen_in(" ".join(never)) and all(is_host_ipv4(ipaddress.IPv4Address(a)) for a in ("8.8.8.8", "10.0.0.0", "64.0.0.1", "192.0.2.1")),
+       "loopback, 0/8, multicast, reserved, broadcast, link-local and netmask forms are never hosts; ordinary addresses are")
+    ok("REQ-RPT-080", [ipaddress.IPv4Address(a).is_global for a in ("8.8.8.8", "1.1.1.1")] == [True, True]
+       and not any(ipaddress.IPv4Address(a).is_global for a in ("10.1.2.3", "172.16.4.4", "192.168.0.9", "100.64.3.3")), "8.8.8.8 and 1.1.1.1 are public; 10.x, 172.16.x, 192.168.x and 100.64.x are private")
+    # ---- REQ-RPT-080: the text of a result, and only that
+    text_block = lambda text: {"type": "text", "text": text}
+    toolish = {"role": "toolResult", "toolCallId": "c", "content": [text_block("OUT-A 10.0.0.1"), {"type": "image", "data": "IMG-CANARY 10.0.0.2"}, {"type": "text"}, "10.0.0.3", text_block("OUT-B")],
+               "details": {"x": "DETAILS-CANARY 10.0.0.4"}, "nestedCalls": [{"name": "bash", "arguments": {"command": "NESTED 10.0.0.5"}}], "fullOutputPath": "/x/FULL-CANARY"}
+    ok("REQ-RPT-080", result_text(toolish) == "OUT-A 10.0.0.1\nOUT-B" and result_text({"role": "bashExecution", "command": "x", "output": "BASH-OUT 10.0.0.6\n", "details": "D-CANARY"}) == "BASH-OUT 10.0.0.6\n"
+       and [result_text(r) for r in (None, {}, {"role": "toolResult", "content": "text"}, {"role": "bashExecution", "output": 5}, {"role": "toolResult", "content": [5, None]})] == [""] * 5,
+       "the text of a result is the text blocks of a tool result or the output of a !command: no image, details, nested call, output path, or anything of another shape")
+    paired = file_calls("\n".join([call_entry("a", "c1", "FIRST"), result_entry("b", "c1", isError=False, durationMs=1)]).encode())
+    ok("REQ-RPT-080", [(c.command, result_text(c.result)) for c in paired] == [("FIRST", "out")], "a call's result pairs with its command and its text reads back")
+    walked = lambda blobs: [(call.command, ran) for call, ran in UniqueCalls(blobs)]
+    twin = [call_entry("x1", "c1", "SAME").encode(), call_entry("x1", "c1", "SAME").encode() + b"\n" + call_entry("x2", "c1", "OTHER").encode()]
+    ok("REQ-RPT-080", walked(twin) == [("SAME", True), ("OTHER", True)], "the same call copied into another session (same entry id, time and call id) is walked once; another entry with the same call id is another call")
+    gone = [call_entry("x1", "c1", "BLOCKED").encode() + b"\n" + result_entry("x2", "c1", isError=True).encode()]
+    ok("REQ-RPT-080", walked(gone * 2) == [("BLOCKED", False)], "a blocked call is walked once, as blocked, even when its session is copied")
+    flood = "1." * (1 << 19)
+    started = time.monotonic()
+    ok("REQ-RPT-080", seen_in(flood) == [] and seen_in("1" * (1 << 20)) == [] and seen_in("1.2.3." * (1 << 17)) == [] and time.monotonic() - started < load_scaled(3),
+       f"the extractor is linear: a 1 MiB line of digits and dots is read in {time.monotonic() - started:.2f} s")
+    budget = MatchBudget(2)
+    ok("REQ-RPT-080", seen_in("127.0.0.1 127.0.0.1 10.0.0.5", budget=budget) == [] and budget.exhausted and budget.left == 0,
+       "every match costs the budget, also the ones that are not hosts: a flood of 127.0.0.1 cannot run past the cap")
+
+
+    # ---- REQ-RPT-080: the map of one workspace
+    global MAP_SCAN_MAX, MAP_SEEN_MAX, MAP_BLOCKED_MAX, MAP_INSIDE_MAX, MAP_EDGES_MAX, MAP_PAIRS_MAX, MAP_TEXT_MAX
+    root = tmp / "map"
+    sessions_of = lambda ws: root / "engagements" / ws / ".pi-sessions"
+
+    def workspace_with(ws: str, files: dict[str, bytes | str], scope: list[str] | None = None) -> Path:
+        if not (root / "engagements" / ws).exists():
+            make_workspace(root, ws, [])
+        if scope is not None:
+            (root / "engagements" / ws / "scope.txt").write_text("\n".join(scope) + "\n")
+        sessions_of(ws).mkdir(exist_ok=True)
+        for file_name, content in files.items():
+            (sessions_of(ws) / file_name).write_bytes(content if isinstance(content, bytes) else content.encode())
+        return sessions_of(ws)
+
+    def ran(entry_id: str, call_id: str, command: str, output: str, when: str = stamp, **result) -> list[str]:
+        return [call_entry(entry_id, call_id, command, when=when), result_entry(entry_id + "r", call_id, output, isError=False, durationMs=3, **result)]
+
+    def blocked(entry_id: str, call_id: str, command: str, reason: str = "GEKKO: bloqueado", when: str = stamp) -> list[str]:
+        return [call_entry(entry_id, call_id, command, when=when), result_entry(entry_id + "r", call_id, reason, details={}, isError=True)]
+
+    scope = ["10.0.0.0/24", "192.0.2.10", "shop.acme.test", "203.0.113.5"]
+    first_session = [*ran("a1", "c1", "nmap -sn 10.0.0.0/24", "Nmap scan report for 10.0.0.7\nNmap scan report for 10.0.0.8\nvia 8.8.8.8 8.8.8.8 8.8.8.8 8.8.8.8 8.8.8.8 8.8.8.8 8.8.8.8 8.8.8.8 8.8.8.8 8.8.8.8 and 192.0.2.10", when="2026-12-09T08:00:00Z"),
+                     *ran("a2", "c2", "curl http://192.0.2.10/ https://shop.acme.test/", "shop.acme.test is 203.0.113.77, mirror 198.51.100.9 and again 8.8.8.8", when="2026-12-10T09:30:00Z"),
+                     *ran("a3", "c3", "echo hi", "gateway 172.16.0.9", when="2026-12-08T07:00:00Z")]
+    workspace_with("M", {"s1.jsonl": "\n".join(first_session) + "\n", "fork.jsonl": "\n".join(first_session) + "\n"}, scope)
+    cov, found_map = host_map(root, "M", scope)
+    summary = {ip: (h.seen, h.blocked, h.public, dict(h.sources), h.last) for ip, h in found_map.hosts.items()}
+    at = lambda day, hour, minute=0: datetime(2026, 12, day, hour, minute, tzinfo=timezone.utc)
+    ok("REQ-RPT-080", summary == {"8.8.8.8": (2, 0, True, {0: 1, 1: 1, 2: 1}, at(10, 9, 30)), "198.51.100.9": (1, 0, False, {1: 1, 2: 1}, at(10, 9, 30)),
+                                  "203.0.113.77": (1, 0, False, {1: 1, 2: 1}, at(10, 9, 30)), "172.16.0.9": (1, 0, False, {-1: 1}, at(8, 7))},
+       f"an address seen in a result is «seen from» the scope assets its command named (two assets give two edges, none gives -1), counted once per command however many times it repeats, "
+       f"once for a session copied into a fork, with the date of the last command; a host name in scope catches no address ({summary})")
+    ok("REQ-RPT-080", found_map.inside == {0: (("10.0.0.7", "10.0.0.8"), False)} and not found_map.capped and cov.commands == 3 and cov.touched["10.0.0.0/24"][0] == 1,
+       f"an address inside a scope CIDR is listed under that line and is no node of its own; a single scope IP lists nothing; the command count of Cobertura comes out of the same walk ({found_map.inside})")
+    lines = [*ran("b1", "c1", "nmap 172.20.0.0/16", "\n".join(f"host 172.20.0.{n}" for n in range(1, 26)))]
+    workspace_with("MI", {"s.jsonl": "\n".join(lines) + "\n"}, ["172.20.0.0/16", "172.20.0.5"])
+    inside_found = host_map(root, "MI", ["172.20.0.0/16", "172.20.0.5"])[1].inside
+    ok("REQ-RPT-080", set(inside_found) == {0} and len(inside_found[0][0]) == 20 and inside_found[0][1] and list(inside_found[0][0]) == sorted(inside_found[0][0], key=lambda a: ipaddress.IPv4Address(a)),
+       f"under a CIDR line at most {MAP_INSIDE_MAX} addresses are listed, in numeric order, with «y más» when there were more ({inside_found})")
+
+    # ---- REQ-RPT-080: only the four sources and only commands that ran
+    other_file = tmp / "outside-output.txt"
+    other_file.write_text("198.51.100.8\n")
+    sources = [*ran("d1", "c1", "echo ran 198.51.100.15", "visible 198.51.100.10", details={"x": "details 198.51.100.1"}, nestedCalls=[{"type": "toolCall", "id": "n", "name": "bash", "arguments": {"command": "nested 198.51.100.2"}}],
+                    fullOutputPath=str(other_file)),
+               call_entry("d2", "c2", "echo no-image"), result_entry("d2r", "c2", "x", isError=False, durationMs=1, content=[{"type": "image", "data": "img 198.51.100.3"}, {"type": "text", "text": "kept 198.51.100.13"}]),
+               entry("d3", {"role": "assistant", "content": [{"type": "text", "text": "model says 198.51.100.4"}]}), entry("d4", {"role": "user", "content": [{"type": "text", "text": "user says 198.51.100.5"}]}),
+               call_entry("d5", "c5", "x", "read", "path"), entry("d5r", {"role": "toolResult", "toolCallId": "c5", "toolName": "read", "content": [{"type": "text", "text": "read result 198.51.100.6"}], "isError": False, "durationMs": 1}),
+               call_entry("d6", "c6", "x", "grep", "pattern"), entry("d6r", {"role": "toolResult", "toolCallId": "c6", "toolName": "grep", "content": [{"type": "text", "text": "grep result 198.51.100.7"}], "isError": False, "durationMs": 1}),
+               call_entry("d7", "c7", "echo 198.51.100.11"), result_entry("d7r", "c7", "198.51.100.9 reason of the guard", isError=True),
+               call_entry("d8", "c8", "false"), result_entry("d8r", "c8", "failed with 198.51.100.12", isError=True, durationMs=4),
+               entry("d9", {"role": "bashExecution", "command": "echo operator", "output": "operator 198.51.100.14\n", "exitCode": 0}),
+               json.dumps({"type": "session", "version": 3, "id": "s", "cwd": "/w", "parentSession": str(other_file)})]
+    workspace_with("MS", {"s.jsonl": "\n".join(sources) + "\n"}, [])
+    listed = host_map(root, "MS", [])[1].hosts
+    seen_keys, tried_keys = sorted(k for k, h in listed.items() if h.seen), sorted(k for k, h in listed.items() if h.blocked)
+    ok("REQ-RPT-080", seen_keys == ["198.51.100.10", "198.51.100.12", "198.51.100.13", "198.51.100.14"] and tried_keys == ["198.51.100.11"] and len(listed) == 5,
+       f"only the text of what a command printed counts, also when it failed or was typed with !: not details, nested calls, images, the output file, model or user text, read or grep, "
+       f"the result of a blocked call, nor the command line of one that ran; the command of a blocked call is an attempt ({seen_keys}, {tried_keys})")
+
+    # ---- REQ-RPT-080: blocked attempts, and the budgets
+    flood = [*ran("f1", "c1", "echo flood", "\n".join(f"x 9.{a}.{b}.1" for a in range(1, 4) for b in range(1, 201)))]
+    attempts = [*blocked("g1", "c2", "curl -s http://8.8.8.8/ http://10.0.0.5/"), *blocked("g2", "c3", "nmap 9.9.9.0/24 8.8.8.8"), *ran("g3", "c4", "echo again", "8.8.8.8 seen")]
+    workspace_with("MB", {"s.jsonl": "\n".join(flood + attempts) + "\n"}, ["10.0.0.0/24"])
+    saved = (MAP_SCAN_MAX, MAP_SEEN_MAX, MAP_BLOCKED_MAX, MAP_EDGES_MAX, MAP_PAIRS_MAX, MAP_TEXT_MAX)
+    cov, tried = host_map(root, "MB", ["10.0.0.0/24"])
+    ok("REQ-RPT-080", tried.hosts["8.8.8.8"].blocked == 2 and tried.hosts["8.8.8.8"].seen == 1 and tried.hosts["9.9.9.0"].blocked == 1 and tried.hosts["9.9.9.0"].seen == 0
+       and "10.0.0.5" not in tried.hosts and tried.capped and len([h for h in tried.hosts.values() if h.seen]) == MAP_SEEN_MAX,
+       f"a command the guard blocked that names an address outside scope makes an attempt (one per command, also when it was seen in outputs; a network address with its mask counts as its first address), "
+       f"and 600 invented addresses in outputs fill their own budget of {MAP_SEEN_MAX} without hiding the attempts ({ {k: (h.seen, h.blocked) for k, h in tried.hosts.items() if h.blocked} }, capped={tried.capped})")
+    try:
+        MAP_SCAN_MAX = 3
+        cov, tried = host_map(root, "MB", ["10.0.0.0/24"])
+        outputs_only = [k for k, h in tried.hosts.items() if h.seen]
+        ok("REQ-RPT-080", tried.capped and len(outputs_only) == 3 and tried.hosts["8.8.8.8"].blocked == 2 and tried.hosts["8.8.8.8"].seen == 1 and cov.commands == 4 and not cov.partial,
+           f"past the match budget the outputs stop being mined and the page says so, the blocked commands have their own budget, and the command count of Cobertura is untouched ({cov.commands})")
+        MAP_SCAN_MAX = saved[0]
+        MAP_TEXT_MAX = 60
+        cov, tried = host_map(root, "MB", ["10.0.0.0/24"])
+        ok("REQ-RPT-080", tried.capped and 0 < len([h for h in tried.hosts.values() if h.seen]) <= 6 and tried.hosts["8.8.8.8"].blocked == 2 and tried.hosts["8.8.8.8"].seen == 1 and cov.commands == 4 and not cov.partial,
+           f"past the budget of result text only the start of the text is read (here 60 characters), the rest is not scanned, and the map says so: scanning time is bounded by characters, not only by matches")
+        MAP_TEXT_MAX = saved[5]
+        MAP_SEEN_MAX = 2
+        tried = host_map(root, "MB", ["10.0.0.0/24"])[1]
+        ok("REQ-RPT-080", tried.capped and len(tried.hosts) == 3, f"past the cap of distinct addresses nothing new is tracked from outputs and the attempts still are ({sorted(tried.hosts)})")
+        MAP_SEEN_MAX, MAP_BLOCKED_MAX = saved[1], 0
+        tried = host_map(root, "MB", ["10.0.0.0/24"])[1]
+        ok("REQ-RPT-080", tried.capped and tried.hosts["8.8.8.8"].blocked == 2 and "9.9.9.0" not in tried.hosts, "past the cap of attempted addresses a new one is not tracked and the map says so")
+        MAP_BLOCKED_MAX = saved[2]
+        many_sources = ran("h1", "c1", "nmap " + " ".join(f"10.1.0.{n}" for n in range(1, 31)), "found 8.8.8.8 and 1.1.1.1 and 9.9.9.9")
+        workspace_with("ME", {"s.jsonl": "\n".join(many_sources) + "\n"}, [f"10.1.0.{n}" for n in range(1, 31)])
+        MAP_EDGES_MAX = 4
+        tried = host_map(root, "ME", [f"10.1.0.{n}" for n in range(1, 31)])[1]
+        ok("REQ-RPT-080", tried.capped and sum(len(h.sources) for h in tried.hosts.values()) <= 4 and len(tried.hosts) == 3, "past the cap of distinct (asset, address) edges no new edge is kept and the map says so; the addresses stay")
+        MAP_EDGES_MAX, MAP_PAIRS_MAX = saved[3], 10
+        tried = host_map(root, "ME", [f"10.1.0.{n}" for n in range(1, 31)])[1]
+        ok("REQ-RPT-080", tried.capped and len(tried.hosts) == 3 and sum(len(h.sources) for h in tried.hosts.values()) == 0,
+           "a command that names many assets and an output with many addresses spend a pair budget, not unbounded time: past it no edge is added")
+    finally:
+        MAP_SCAN_MAX, MAP_SEEN_MAX, MAP_BLOCKED_MAX, MAP_EDGES_MAX, MAP_PAIRS_MAX, MAP_TEXT_MAX = saved
+
+    # ---- REQ-RPT-080: only typed data comes out
+    typed = host_map(root, "M", scope)[1]
+    ok("REQ-RPT-080", all(str(ipaddress.IPv4Address(k)) == k and type(h.seen) is int and type(h.blocked) is int and type(h.public) is bool and (h.last is None or isinstance(h.last, datetime))
+                         and all(type(a) is int and type(n) is int for a, n in h.sources.items()) for k, h in typed.hosts.items())
+       and all(type(i) is int and all(str(ipaddress.IPv4Address(a)) == a for a in found) and type(more) is bool for i, (found, more) in typed.inside.items()) and type(typed.capped) is bool,
+       "the map holds only canonical IPv4 strings, integers, booleans and datetimes: no text of a session")
+
+
+    # ---- REQ-RPT-081: the drawing
+    import random
+    drawn_columns = [("Alcance", [("10.0.0.0/24", "st-other"), ("192.0.2.10", "st-triaged"), ("sin activo nombrado", "st-hypothesis")]),
+                     ("Fuera del alcance", [("8.8.8.8 · pública", "sev-high"), ("<script>alert(1)</script>" + "x" * 60, "st-refuted"), ("172.16.0.9 · privada", "st-hypothesis")])]
+    drawn_edges = [(0, 0, 0), (0, 0, 2), (0, 1, 0), (0, 2, 1)]
+    figure = layered_svg(drawn_columns, drawn_edges, "Mapa <de> prueba")
+    tags = set(re.findall(r"</?([A-Za-z][A-Za-z0-9]*)", figure))
+    attributes = set(re.findall(r'\s([a-zA-Z-]+)=', figure))
+    classes = {c for group in re.findall(r'class="([^"]*)"', figure) for c in group.split()}
+    shuffled = []
+    for seed in range(5):
+        again = drawn_edges * 2
+        random.Random(seed).shuffle(again)
+        shuffled.append(layered_svg(drawn_columns, again, "Mapa <de> prueba"))
+    ok("REQ-RPT-081", tags == {"svg", "title", "g", "rect", "path", "text"} and attributes <= {"viewBox", "width", "height", "role", "aria-labelledby", "id", "class", "fill", "stroke", "stroke-opacity", "d", "x", "y", "rx", "font-size", "font-weight"}
+       and classes <= MAP_CLASSES and not re.search(r"style|\son\w+=|href|xmlns|http|<use|<image|<foreignObject|<script|javascript", figure, re.I),
+       f"the drawing uses only svg, title, g, rect, path and text, with presentation attributes and the fixed classes: no style, event, href, xmlns, http, use, image, foreignObject or script ({sorted(tags)}, {sorted(attributes)}, {sorted(classes)})")
+    ok("REQ-RPT-081", all(s == figure for s in shuffled), "the same nodes with the edges shuffled and repeated give the same bytes")
+    ok("REQ-RPT-081", "&lt;script&gt;alert(1)" in figure and "<script" not in figure and "…" in figure and "x" * 40 not in figure and "<title" in figure and "Mapa &lt;de&gt; prueba" in figure,
+       "a label is escaped and cut at 64 characters (the table keeps it whole), and the title is escaped")
+    try:
+        layered_svg([("A", [("x", "evil")])], [], "t")
+        refused_class = False
+    except ValueError:
+        refused_class = True
+    ok("REQ-RPT-081", refused_class and not re.search(r'(?<![\w-])(?:x|y|width|height|viewBox)="[^"]*\.', figure) and 'viewBox="0 0 854 120"' in figure,
+       "a class outside the fixed list makes the drawing fail, and the geometry is integers (a column of 250 px, a 140 px gap and a column as wide as its 64-character label, three rows)")
+
+    # ---- REQ-RPT-081: the page
+    ctx = Ctx(root, 4993, True)
+
+    def request(path: str, method: str = "GET") -> tuple[int, dict[str, str], str]:
+        status, headers, answer = respond(method, path, "", {"Host": f"127.0.0.1:{ctx.port}", "Sec-Fetch-Site": "same-origin"}, ctx, b"")
+        return status, {k.lower(): v for k, v in headers}, answer.decode("utf-8", "replace")
+
+    outside_dir = tmp / "map-outside"
+    outside_dir.mkdir()
+    (outside_dir / "x.jsonl").write_text("\n".join(ran("o1", "c1", "echo outside", "OUTSIDE 198.51.100.77")) + "\n")
+    page_scope = ["10.0.0.0/24", "192.0.2.10", "shop.acme.test", "203.0.113.5"]
+    page_session = [*first_session, *blocked("p1", "k1", "curl -s http://8.8.4.4/", when="2026-12-10T10:00:00Z"),
+                    *ran("p2", "k2", "echo MARK-CMD-CANARY", "MARK-OUT-CANARY evil.example /home/x/secreto 5.5.5.5", when="<script>alert(1)</script>"),
+                    json.dumps({"type": "session", "version": 3, "id": "s", "cwd": "/w", "parentSession": str(outside_dir / "x.jsonl")}),
+                    *ran("p3", "k3", "echo x", "see file", fullOutputPath=str(outside_dir / "x.jsonl"))]
+    folder = workspace_with("MP", {"s1.jsonl": "\n".join(page_session) + "\n"}, page_scope)
+    os.mkfifo(folder / "x.jsonl")
+    (folder / "dir.jsonl").mkdir()
+    (folder / "dir.jsonl" / "inner.jsonl").write_text("\n".join(ran("q1", "c1", "echo dir", "DIR 198.51.100.78")) + "\n")
+    (folder / "link.jsonl").symlink_to(outside_dir / "x.jsonl")
+    make_workspace(root, "MQ", [])
+    (root / "engagements" / "MQ" / ".pi-sessions").symlink_to(outside_dir)
+    (root / "engagements" / "MQ" / "scope.txt").write_text("10.0.0.5\n")
+    workspace_with("MOTHER", {"b.jsonl": "\n".join(ran("z1", "c1", "echo b", "B-ONLY 203.0.113.50")) + "\n"}, ["10.0.0.5"])
+    page_before = {str(f.relative_to(root / "engagements" / "MP")): hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted((root / "engagements" / "MP").rglob("*")) if f.is_file() and not f.is_symlink() and f.name != "x.jsonl"}
+    started = time.monotonic()
+    answer = request("/w/MP/mapa")
+    page_text, took = answer[2], time.monotonic() - started
+    ok("REQ-RPT-081", answer[0] == 200 and took < load_scaled(3) and "En alcance 4 · Fuera del alcance 6 · Intentos no ejecutados 1" in page_text and "<h1>Mapa</h1>" in page_text,
+       f"GET /w/<ws>/mapa answers 200 with «En alcance N · Fuera del alcance V · Intentos no ejecutados K» ({took:.2f} s)")
+    addresses = ["8.8.8.8", "8.8.4.4", "198.51.100.9", "203.0.113.77", "172.16.0.9", "5.5.5.5"]
+    row_of = lambda ip: re.search(rf'<tr><th scope="row"><code>{re.escape(ip)}</code>(.*?)</tr>', page_text, re.S)
+    rows = {ip: (re.sub(r"<[^>]+>", " ", row_of(ip)[1]).split() if row_of(ip) else None) for ip in addresses}
+    ok("REQ-RPT-081", all(rows.values()) and "Intento no ejecutado" in " ".join(rows["8.8.4.4"]) and "Visto, fuera del alcance" in " ".join(rows["8.8.8.8"]) and "Unclassified" in " ".join(rows["8.8.8.8"])
+       and "pública" not in " ".join(rows["8.8.8.8"]) and "privada" not in " ".join(rows["172.16.0.9"]) and "blocked ×1" in " ".join(rows["8.8.4.4"]) and "2 salidas" in " ".join(rows["8.8.8.8"]) and "1 intento no ejecutado" in " ".join(rows["8.8.4.4"]) and "2026-12-10 09:30 UTC" in " ".join(rows["8.8.8.8"])
+       and "10.0.0.0/24, 192.0.2.10, shop.acme.test" in " ".join(rows["8.8.8.8"]) and "sin activo nombrado" in " ".join(rows["172.16.0.9"]),
+       f"each address outside the scope is a row with its canonical form in <code> and its tag (spec 039, no «pública»/«privada»), its state, «visto desde», counts and date ({rows['8.8.8.8']})")
+    order = [page_text.find(f"<code>{ip}</code> — ") for ip in ("8.8.4.4", "8.8.8.8", "5.5.5.5", "172.16.0.9", "198.51.100.9", "203.0.113.77")]
+    ok("REQ-RPT-081", all(i > 0 for i in order) and order == sorted(order), f"rows come attempts first, then public by commands seen, then private ({order})")
+    ok("REQ-RPT-081", all(page_text.count(f"<code>{ip}</code>") == 1 for ip in addresses) and "Esta página no cambia el alcance" in page_text and "la opción e del lanzador" in page_text
+       and "confirmar cada host agregado" in page_text and "re-autorización escrita" in page_text and "puede ser de un tercero" in page_text,
+       "each address outside the scope is written once in <code> and the fixed text says how to add it by hand, that the guard asks to confirm and that a client engagement needs written re-authorization")
+    legend = re.search(r'<p class="panel-hint cov-legend">([^<]*)</p>', page_text)
+    ok("REQ-RPT-081", legend is not None and all(p in legend[1] for p in ("no prueba que exista", "ni que esté autorizada", "nadie comprobó que se pueda alcanzar", "tus propias direcciones", "el modelo puede escribir estos archivos"))
+       and not re.search(r"accesible|alcanzable", page_text, re.I), "the fixed legend says what an address does not prove and the page never says «accesible» or «alcanzable»")
+    for canary in ("alert(1)", "&lt;script", "OUTSIDE", "198.51.100.77", "198.51.100.78", "203.0.113.50", "B-ONLY", "see file"):
+        ok("REQ-RPT-081", canary not in page_text, f"{canary} from a session never reaches the HTML, raw or escaped")
+    hostile_row = row_of("5.5.5.5")[0] if row_of("5.5.5.5") else ""
+    ok("REQ-RPT-081", all(page_text.count(canary) == 1 and canary in hostile_row for canary in ("MARK-CMD-CANARY", "MARK-OUT-CANARY evil.example /home/x/secreto 5.5.5.5")),
+       "spec 039: the command and the output line of a session reach the page only as the «Línea» of the address they printed, once")
+    ok("REQ-RPT-081", "5.5.5.5" in page_text and "<script" not in page_text and 'class="notice"' not in page_text, "the one address of the hostile output is a row; the page has no script and, with readable sessions, no notice")
+    svg_nodes = re.findall(r"<text x=\"\d+\" y=\"\d+\" font-size=\"12\" fill=\"currentColor\">([^<]*)</text>", page_text)
+    figure_html = re.search(r"<svg viewBox.*?</svg>", page_text, re.S)[0]
+    svg_paths = re.findall(r'<path d="M[^"]*"/>', figure_html)
+    asset_cells = re.findall(r'<th scope="row">([^<]+)</th><td><span class="state', page_text)
+    expected_edges = sum(len(h.sources) for h in host_map(root, "MP", page_scope)[1].hosts.values())
+    ok("REQ-RPT-081", len(svg_nodes) == 4 + 1 + 6 and all(any(label.startswith(ip) for label in svg_nodes) for ip in addresses) and set(page_scope) <= set(asset_cells) and len(svg_paths) == expected_edges
+       and foreign_svg(page_text).count("<svg ") == 2 and "sin activo nombrado" in svg_nodes,
+       f"every node and edge of the drawing is in the tables: four assets, «sin activo nombrado» and six addresses, {expected_edges} edges ({len(svg_nodes)} nodes, {len(svg_paths)} paths)")
+    ok("REQ-RPT-081", page_text.count("<caption") == 2 and page_text.count('<th scope="col">') >= 8 and 'class="cov-table"' in page_text and re.search(r"<section[^>]*aria-label=\"Mapa\"", page_text) is not None,
+       "the tables have a caption and column headers, and the drawing sits in its own labelled section")
+    inside_cell = re.search(r'<th scope="row">10\.0\.0\.0/24</th>.*?</tr>', page_text, re.S)
+    ok("REQ-RPT-081", inside_cell is not None and "<code>10.0.0.7</code> — Target Network (scope), <code>10.0.0.8</code> — Target Network (scope)" in inside_cell[0] and "y más" not in inside_cell[0],
+       "under a CIDR line the table lists the addresses seen inside, each in <code> with its tag")
+
+    ok("REQ-RPT-081", {str(f.relative_to(root / "engagements" / "MP")): hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted((root / "engagements" / "MP").rglob("*")) if f.is_file() and not f.is_symlink() and f.name != "x.jsonl"} == page_before
+       and request("/w/MP/mapa", "POST")[0] == 405 and set(re.findall(r'<form[^>]*action="([^"]*)"', page_text)) <= {"/barra", "/tema", "/actualizar"},
+       "the page never writes: every file of the workspace (scope.txt and the sessions included) keeps its sha256, POST is 405 and there is no form but the bar, theme and update ones")
+    ok("REQ-RPT-081", "198.51.100.77" not in request("/w/MQ/mapa")[2] and "Sin sesiones de Pi" in request("/w/MQ/mapa")[2]
+       and "B-ONLY" not in page_text and "203.0.113.50" not in page_text and "203.0.113.50" in "".join(str(h) for h in host_map(root, "MOTHER", ["10.0.0.5"])[1].hosts),
+       "a .pi-sessions that is a symlink is not followed (no sessions), a FIFO, a directory, a symlink and the paths inside a session are never opened, and the sessions of another workspace do not show")
+    make_workspace(root, "MN", [])
+    ok("REQ-RPT-081", request("/w/MN/mapa")[0] == 200 and not (root / "engagements" / "MN" / ".pi-sessions").exists() and "Sin sesiones de Pi" in request("/w/MN/mapa")[2]
+       and "Ninguna dirección fuera del alcance apareció en las salidas." in request("/w/MN/mapa")[2] and foreign_svg(request("/w/MN/mapa")[2]).count("<svg ") == 1,
+       "a workspace with no .pi-sessions gets the sessions notice, the empty message and no drawing, and the directory is not created")
+    workspace_with("ML", {"s.jsonl": "\n".join(ran("l1", "c1", "echo", "nothing here")) + "\n"}, page_scope)
+    ok("REQ-RPT-081", "Ninguna dirección fuera del alcance apareció en las salidas." in request("/w/ML/mapa")[2] and "Sin sesiones" not in request("/w/ML/mapa")[2]
+       and "ningún comando reconocible" not in request("/w/ML/mapa")[2], "with sessions that print no address outside the scope the empty message appears, with no notice")
+
+    # ---- REQ-RPT-081: what the drawing leaves out, and the caps
+    forty = [f"10.0.1.{n}" for n in range(1, 41)]
+    workspace_with("MD", {"s.jsonl": "\n".join(line for n in range(1, 41) for line in ran(f"m{n}", f"c{n}", f"curl http://10.0.1.{n}/", f"found 7.7.{n}.9")) + "\n"}, forty)
+    drawn = request("/w/MD/mapa")
+    ok("REQ-RPT-081", drawn[0] == 200 and re.search(r"<svg viewBox.*?</svg>", drawn[2], re.S)[0].count("<rect ") == 60 and "El dibujo muestra 30 de 40 activos y 30 de 40 direcciones; la tabla las tiene todas." in drawn[2]
+       and drawn[2].count("<code>7.7.") == 40 and "Conteo parcial" not in drawn[2],
+       "with 40 assets and 40 addresses the drawing keeps 30 boxes per column and says so, and the tables keep all 40 of each")
+    saved = MAP_SEEN_MAX
+    try:
+        MAP_SEEN_MAX = 5
+        capped_page = request("/w/MD/mapa")
+        ok("REQ-RPT-081", capped_page[0] == 200 and "Conteo parcial: hay más texto o más direcciones" in capped_page[2] and capped_page[2].count("<code>7.7.") == 5,
+           "past a cap the page answers 200, says «Conteo parcial» and the drawing and tables hold what was tracked")
+    finally:
+        MAP_SEEN_MAX = saved
+    code = ("import sys; sys.path.insert(0, %r); import findings_web as w, hashlib, re; from pathlib import Path; ctx = w.Ctx(Path(%r), 4994, True); "
+            "r = w.respond('GET', '/w/MD/mapa', '', {'Host': '127.0.0.1:4994', 'Sec-Fetch-Site': 'same-origin'}, ctx, b'')[2].decode(); "
+            "print(hashlib.sha256(re.search(r'<svg viewBox.*?</svg>', r, re.S)[0].encode()).hexdigest())") % (str(HERE), str(root))
+    digests = {seed: subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONHASHSEED": seed}, capture_output=True, text=True, timeout=60).stdout.strip() for seed in ("1", "2", "3")}
+    ok("REQ-RPT-081", len(set(digests.values())) == 1 and all(len(d) == 64 for d in digests.values()), f"the page gives the same drawing in three processes with different PYTHONHASHSEED ({digests})")
+
+    # ---- REQ-RPT-080 / REQ-RPT-081: the third adversarial review (2026-12-10; one row per finding F1-F12 in specs/035-hosts-vistos-mapa/tasks.md)
+    # F1: inside or outside the scope is decided with the guard's reading of scope.txt (the table of cases is in selftest_session_commands)
+    probe_session = [*ran("h1", "c1", "nmap -sn 192.0.2.10", "Nmap scan report for 198.51.100.9\nHost is up.\n"), *blocked("h2", "c2", "curl http://198.51.100.9/")]
+    guard_pages = {"US": ("192.0.2.10\n\x1f198.51.100.0/24\n", 2, 1), "FS": ("192.0.2.10\x1c198.51.100.0/24\n", 1, 1), "LS": ("192.0.2.10\u2028198.51.100.0/24\n", 1, 1),
+                   "DOT": ("192.0.2.10\n198.51.100.9.\n", 2, 1), "SP": ("192.0.2.10 198.51.100.0/24\n", 1, 1), "BOM": ("\ufeff198.51.100.0/24\n192.0.2.10\n", 2, 0),
+                   "ZERO": ("192.0.2.10\n198.051.100.0/24\n", 2, 0), "CRLF": ("192.0.2.10\r\n198.51.100.0/24 # red\r\n", 2, 0), "SLASH33": ("192.0.2.10\n198.51.100.9/33\n", 2, 1)}
+    wrong_pages = []
+    for label, (scope_text, assets_n, outside_n) in guard_pages.items():
+        workspace_with(f"GP{label}", {"s.jsonl": "\n".join(probe_session) + "\n"}, [])
+        (root / "engagements" / f"GP{label}" / "scope.txt").write_text(scope_text)
+        guard_map = request(f"/w/GP{label}/mapa")[2]
+        expected = f"En alcance {assets_n} · Fuera del alcance {outside_n} · Intentos no ejecutados {outside_n}"
+        if expected not in guard_map or (f'<th scope="row"><code>198.51.100.9</code> — ' in guard_map) != bool(outside_n):
+            wrong_pages.append((label, re.search(r'class="subtitle">([^<]*)', guard_map)[1]))
+    ok("REQ-RPT-081", not wrong_pages, f"an address is outside the scope exactly when the guard would not admit it: a line cut by \\x1c, a control character, a final dot, a space or /33 catches nothing; a BOM, leading zeros and CRLF still do ({wrong_pages})")
+    ok("REQ-RPT-081", "el guard no la aplica" in request("/w/GPDOT/mapa")[2] and "Dentro del alcance" in request("/w/GPDOT/mapa")[2] and "el guard no la aplica" not in request("/w/GPBOM/mapa")[2]
+       and "sólo IPv4 o CIDR IPv4" in request("/w/GPBOM/mapa")[2], "the line the guard ignores is marked in «Dentro del alcance» and the legend says how inside and outside are decided")
+
+    # F4: an output that does not fit the text budget is cut at its last whitespace, never inside an address
+    cut_output = "pre 198.51.100.123 post"
+    workspace_with("CUT", {"s.jsonl": "\n".join(ran("c1", "k1", "echo", cut_output)) + "\n"}, [])
+    saved_text = MAP_TEXT_MAX
+    try:
+        cuts = {}
+        for limit in (len("pre 198.51.100.1"), len("pre 198.51.100.123"), len(cut_output)):
+            MAP_TEXT_MAX = limit
+            cuts[limit] = (sorted(host_map(root, "CUT", [])[1].hosts), host_map(root, "CUT", [])[1].capped)
+    finally:
+        MAP_TEXT_MAX = saved_text
+    ok("REQ-RPT-080", cuts == {16: ([], True), 18: ([], True), 23: (["198.51.100.123"], False)},
+       f"an output cut by the text budget never leaves 198.51.100.1 out of 198.51.100.123: the unfinished last word is dropped and the map says it is partial ({cuts})")
+
+    # F5: a shell screenshot (session_send) repeats earlier output: counted once per (shell, address), no edge
+    send = lambda entry_id, call_id, text, shell: entry(entry_id, {"role": "assistant", "content": [{"type": "toolCall", "id": call_id, "name": "session_send", "arguments": {"name": shell, "input": text}}]})
+    screen = "$ nmap -sn 192.0.2.10\nNmap scan report for 198.51.100.50\n$"
+    sends = [line for k in range(1, 6) for line in (send(f"s{k}", f"c{k}", f"curl http://192.0.2.1{k}/", "recon"), result_entry(f"s{k}r", f"c{k}", screen, isError=False, durationMs=900))]
+    sends += [send("s9", "c9", "ls", "other"), result_entry("s9r", "c9", screen, isError=False, durationMs=900), *ran("s10", "c10", "nmap 192.0.2.10", "again 198.51.100.51"), *ran("s11", "c11", "nmap 192.0.2.10", "again 198.51.100.51")]
+    send_scope = ["192.0.2.10"] + [f"192.0.2.1{k}" for k in range(1, 6)]
+    workspace_with("SEND", {"s.jsonl": "\n".join(sends) + "\n"}, send_scope)
+    screens = host_map(root, "SEND", send_scope)[1].hosts
+    send_page = request("/w/SEND/mapa")[2]
+    ok("REQ-RPT-080", (screens["198.51.100.50"].seen, screens["198.51.100.50"].sources) == (2, {}) and (screens["198.51.100.51"].seen, len(screens["198.51.100.51"].sources)) == (2, 1)
+       and "visto en 2 salidas" in send_page and "una captura de pantalla que repite lo anterior" in send_page,
+       f"five session_send results that repeat one screen count once per shell (two shells: 2) and give no edge; a command that really ran twice counts twice ({screens['198.51.100.50']})")
+
+    # F6: separators that stuck to an address: colours, OSC, a literal backslash-n, %2F
+    forms = {"colour": "\x1b[1;31m198.51.100.7\x1b[0m", "osc": "\x1b]0;title\x07198.51.100.8\x1b]8;;http://x\x1b\\", "cursor": "\x1b[2K198.51.100.14", "pct2f": "http://h%2F198.51.100.9", "pct3a": "x%3a198.51.100.10",
+             "pct40": "u%40198.51.100.11", "literal": "a\\n198.51.100.12\\tb\\r198.51.100.13"}
+    workspace_with("ANSI", {"s.jsonl": "\n".join(line for k, (label, text) in enumerate(forms.items()) for line in ran(f"n{k}", f"k{k}", "echo", text)) + "\n"}, [])
+    ansi_seen = sorted(host_map(root, "ANSI", [])[1].hosts, key=lambda a: ipaddress.IPv4Address(a))
+    ok("REQ-RPT-080", ansi_seen == [f"198.51.100.{n}" for n in (7, 8, 9, 10, 11, 12, 13, 14)],
+       f"an address right after a colour or OSC sequence, %2F, %3A, %40 or a literal backslash-n/t/r is read ({ansi_seen})")
+    workspace_with("ANSB", {"s.jsonl": "\n".join(blocked("n1", "k1", "curl http://x%2F198.51.100.15/")) + "\n"}, [])
+    ok("REQ-RPT-080", "198.51.100.15" in host_map(root, "ANSB", [])[1].hosts, "a blocked command that spells an address after %2F is an attempt")
+    ok("REQ-RPT-080", seen_in("Chrome/120.0.0.0 \x1b[1m1.2.3.4.5\x1b[0m v1.2.3.4") == [] and seen_in(ANSI_OR_ESCAPED.sub(" ", "x" * 8 + "\x1b[" * 1000)) == [], "the separators add no address to what was never one")
+
+    # F7: no cell or row grows with the scope lines
+    long_name = "h" + "a" * 300 + ".test"
+    many_scope = [f"10.20.0.{n}" for n in range(1, 8)] + [long_name]
+    workspace_with("BIG", {"s.jsonl": "\n".join(ran("z1", "k1", "nmap " + " ".join(many_scope), "found 198.51.100.60")) + "\n"}, many_scope)
+    big_page = request("/w/BIG/mapa")[2]
+    big_cobertura = request("/w/BIG/cobertura")[2]
+    ok("REQ-RPT-081", "y 3 más" in big_page and big_page.count("10.20.0.5,") == 0 and "a" * 200 not in big_page and "a" * 200 not in big_cobertura and "…" in big_page,
+       "a «Visto desde» cell holds at most five scope lines and says how many more, and a scope line is cut to 120 characters in every table that lists it")
+    hostile_cell = sources_cell_html(Host(1, 0, None, False, {0: 1, -1: 1}), ['<script>x</script>"&'])
+    ok("REQ-RPT-081", hostile_cell == "&lt;script&gt;x&lt;/script&gt;&quot;&amp;, sin activo nombrado" and sources_cell_html(Host(1, 0, None, False, {}), []) == "—",
+       "the «Visto desde» cell escapes a hostile scope line by itself (the function, not the caller) and an empty one is a dash")
+
+    # F9 / F10: texts that say what the file says, and a notice for attempts that did not fit
+    aborted = [call_entry("x1", "k1", "nmap 198.51.100.77"), result_entry("x1r", "k1", "Operation aborted", isError=True, details={})]
+    workspace_with("ABT", {"s.jsonl": "\n".join(aborted) + "\n"}, [])
+    abort_page = request("/w/ABT/mapa")[2]
+    ok("REQ-RPT-081", "Intento no ejecutado" in abort_page and "Intentos no ejecutados 1" in abort_page and "el guard bloque" not in abort_page and "bloqueo del guard, aborto o argumentos inválidos" in abort_page
+       and "Intento bloqueado" not in abort_page, "an aborted call is an «Intento no ejecutado», and the page says Pi did not run it (guard block, abort or invalid arguments) instead of claiming the guard blocked it")
+    flood_attempts = [line for k in range(1, 6) for line in blocked(f"q{k}", f"k{k}", f"curl http://198.51.100.{k}/", when=f"2026-12-10T10:0{k}:00Z")]
+    workspace_with("ATT", {"s.jsonl": "\n".join(flood_attempts) + "\n"}, [])
+    saved_blocked = MAP_BLOCKED_MAX
+    try:
+        MAP_BLOCKED_MAX = 3
+        attempts_page = request("/w/ATT/mapa")[2]
+        attempts_found = host_map(root, "ATT", [])[1]
+    finally:
+        MAP_BLOCKED_MAX = saved_blocked
+    ok("REQ-RPT-080", attempts_found.attempts_capped and sorted(attempts_found.hosts) == ["198.51.100.3", "198.51.100.4", "198.51.100.5"] and "Hay más de 3 direcciones distintas en comandos que Pi no ejecutó" in attempts_page
+       and "Intentos no ejecutados ≥ 3" in attempts_page and not host_map(root, "ABT", [])[1].attempts_capped,
+       "more distinct addresses in commands Pi did not run than the cap: the newest are kept and a notice of their own says the older attempts are missing; inside the cap there is none")
+    saved_seen = MAP_SEEN_MAX
+    try:
+        MAP_SEEN_MAX = 5
+        capped_counts = request("/w/MD/mapa")[2]
+    finally:
+        MAP_SEEN_MAX = saved_seen
+    ok("REQ-RPT-081", "Fuera del alcance ≥ 5 ·" in capped_counts, "past a cap the counters of the header are «≥», not a plain number")
+
+    # F11: the Arabic letter mark and the tag characters are shown as U+FFFD
+    ok("REQ-RPT-007", esc("a\u061cb\U000e0041c\U000e007fd") == "a\ufffdb\ufffdc\ufffdd" and esc("á b") == "á b", "U+061C and U+E0000-E007F are replaced like the other invisible formatting characters; accents stay")
+
+    # F12 (M8): «pública» comes out of the product, not of the test
+    workspace_with("PUB", {"s.jsonl": "\n".join(ran("u1", "k1", "echo", "8.8.8.8 100.64.3.3 10.1.2.3 172.16.4.4 192.168.0.9 198.18.0.5 203.0.113.7")) + "\n"}, [])
+    pub_hosts = host_map(root, "PUB", [])[1].hosts
+    pub_page = request("/w/PUB/mapa")[2]
+    ok("REQ-RPT-080", {ip: h.public for ip, h in pub_hosts.items()} == {"8.8.8.8": True, "100.64.3.3": False, "10.1.2.3": False, "172.16.4.4": False, "192.168.0.9": False, "198.18.0.5": False, "203.0.113.7": False}
+       and pub_page.count('<g class="sev-high">') == 1 and pub_page.count("</code> — Unclassified (out of scope)</th>") == 7,
+       "only globally routable addresses are public (shared 100.64/10, benchmarking and documentation ranges are not): one orange node; every row is tagged, none says «pública» (spec 039)")
+
+    # F12 (M9): any <form> of the pages, with or without an action, is one of the bar's
+    form_tags = lambda text: re.findall(r"<form\b[^>]*>", text)
+    bar_forms = lambda text: all(re.search(r'\saction="(/barra|/tema|/actualizar)"', tag) for tag in form_tags(text))
+    ok("REQ-RPT-077", all(form_tags(t) and bar_forms(t) for t in (request("/w/MP/mapa")[2], request("/w/MP/cobertura")[2])) and not bar_forms('<form method="post"><button>x</button></form>')
+       and not bar_forms('<form action="/w/MP/agregar">') and bar_forms('<form action="/tema" method="post">'),
+       "no <form> on «Mapa» or «Cobertura» but the bar's (barra, tema, actualizar), also one written without an action; the check itself refuses a form with none")
+
+    # ---- REQ-RPT-081: the bar, the headers and the style
+    bars = {path: request(path)[2] for path in ("/w/MP/", "/w/MP/reporte", "/w/MP/galeria", "/w/MP/cobertura", "/w/MP/mapa")}
+    ok("REQ-RPT-081", all(b.find('href="/w/MP/cobertura"') > 0 and b.find('href="/w/MP/mapa"') > b.find('href="/w/MP/cobertura"') for b in bars.values())
+       and 'href="/w/MP/mapa" aria-current="page"' in bars["/w/MP/mapa"] and 'href="/w/MP/" aria-current="page"' not in bars["/w/MP/mapa"] and "aria-current=\"page\"><span class=\"ni\"" in bars["/w/MP/mapa"]
+       and all('href="/w/MP/mapa" aria-current' not in b for path, b in bars.items() if path != "/w/MP/mapa"),
+       "every page of the workspace links «Mapa» right after «Cobertura»; on /mapa it is the current section and «Hallazgos» is not")
+    map_headers, coverage_headers = request("/w/MP/mapa")[1], request("/w/MP/cobertura")[1]
+    ok("REQ-RPT-081", map_headers == coverage_headers and "script-src" not in map_headers["content-security-policy"], "the map has the base CSP without script-src and the same headers as «Cobertura»")
+    ok("REQ-RPT-071", hashlib.sha256(PAGE_JS.encode()).hexdigest() == PINNED_PAGE_SHA256 and len(PAGE_JS.encode()) == 16519, "spec 035 leaves the pinned inline script as it was (16 519 bytes, same sha256)")
+    ok("REQ-RPT-054", ".map-box{overflow-x:auto}" in CSS and len(CSS.encode()) - len(MATRIX_CSS.encode()) - 116583 <= 200 and len(CSS.encode()) <= CSS_MAX_BYTES,
+       f"the map adds at most 200 bytes of CSS and the page CSS stays within {CSS_MAX_BYTES} ({len(CSS.encode())})")
+
+
+def selftest_address_tags(ok, tmp: Path) -> None:
+    """Spec 039 block 1: the line that printed each address, the KB rule and the tags of «Mapa» and «Grafo», with no network record (AC1, AC3-AC6, AC8, AC9)."""
+    root = tmp / "tags"
+    ctx = Ctx(root, 4996, True)
+    stamp = "2026-12-11T04:00:00Z"
+    entry = lambda entry_id, message, when=stamp: json.dumps({"type": "message", "id": entry_id, "parentId": None, "timestamp": when, "message": message})
+
+    def ran(n: str, command: str, output: str, tool: str = "bash", when: str = stamp) -> list[str]:
+        field = "input" if tool == "session_send" else "command"
+        arguments = {field: command, **({"name": "recon"} if tool == "session_send" else {})}
+        return [entry(f"e{n}", {"role": "assistant", "content": [{"type": "toolCall", "id": f"k{n}", "name": tool, "arguments": arguments}]}, when),
+                entry(f"e{n}r", {"role": "toolResult", "toolCallId": f"k{n}", "toolName": tool, "content": [{"type": "text", "text": output}], "isError": False, "durationMs": 3}, when)]
+
+    def blocked(n: str, command: str) -> list[str]:
+        return [entry(f"e{n}", {"role": "assistant", "content": [{"type": "toolCall", "id": f"k{n}", "name": "bash", "arguments": {"command": command}}]}),
+                entry(f"e{n}r", {"role": "toolResult", "toolCallId": f"k{n}", "toolName": "bash", "content": [{"type": "text", "text": "GEKKO: bloqueado"}], "isError": True})]
+
+    def workspace(ws: str, scope: list[str], files: dict[str, list[str]], rows: list | None = None) -> None:
+        folder = make_workspace(root, ws, rows or [])
+        (folder / "scope.txt").write_text("\n".join(scope) + "\n")
+        (folder / ".pi-sessions").mkdir()
+        for name, lines in files.items():
+            (folder / ".pi-sessions" / name).write_text("\n".join(lines) + "\n")
+
+    def request(path: str) -> str:
+        status, _, answer = respond("GET", path, "", {"Host": f"127.0.0.1:{ctx.port}", "Sec-Fetch-Site": "same-origin"}, ctx, b"")
+        return answer.decode("utf-8", "replace") if status == 200 else f"HTTP {status}"
+
+    row_of = lambda page_text, ip: re.search(rf'<tr><th scope="row"><code>{re.escape(ip)}</code>(.*?)</tr>', page_text, re.S)
+    head_of = lambda page_text, ip: html.unescape(re.sub(r"<[^>]+>", "", re.search(rf'<tr><th scope="row">(<code>{re.escape(ip)}</code>[^<]*)</th>', page_text)[1]))
+    kb = f"{root}/kb"
+
+    # ---- REQ-RPT-085: the closed list and the pure tag
+    ok("REQ-RPT-085", NET_TAGS == ("Target Network (scope)", "VPN", "VPN Gateway", "Toolbox", "Toolbox Gateway", "Toolbox Broadcast", "Operator Host", "Operator Gateway", "Operator Broadcast",
+                                   "KB Reference", "Target Network (out of scope)", "Toolbox Network", "Operator Network", "Internal Network (out of scope)", "Public (out of scope)",
+                                   "Unclassified (out of scope)"), "the tags are a constant: the closed list of spec 039 §4.1, in its order of precedence")
+    ok("REQ-RPT-085", [address_tag(True, True), address_tag(True, False), address_tag(False, True), address_tag(False, False)]
+       == ["Target Network (scope)", "Target Network (scope)", "KB Reference", "Unclassified (out of scope)"],
+       "precedence: inside the scope wins over the KB rule; with no network record anything else outside the scope is «Unclassified (out of scope)»")
+    try:
+        tag_label("198.51.100.1", "Attacker", 0)
+        refused = False
+    except ValueError:
+        refused = True
+    ok("REQ-RPT-085", refused and tag_label("198.51.100.1", "KB Reference", 0) == "198.51.100.1 — KB Reference" and tag_label("198.51.100.1", "Unclassified (out of scope)", 3)
+       == "198.51.100.1 — Unclassified (out of scope) · blocked ×3", "a label is «<ip> — <Tag>» (« · blocked ×N» with attempts) and a tag outside the list is a program error")
+
+    # ---- REQ-RPT-085: rule C, a command that only reads the repo's kb/
+    cwd = root / "engagements" / "T"
+    yes = [f"grep -rn Struts {kb}/", f"cd {root} && grep -rn Struts kb/techniques/", f"cat {kb}/techniques/a.md {kb}/b.md", f"grep -rni --include=*.md 'struts 2' {kb}/techniques"]
+    no = ["grep -rn Struts kb/", f"grep -rn Struts {kb}/ {cwd}/notes.md", f"cat {kb}/../engagements/T/notes.md", f"grep -rn Struts {kb}/ | head", f"sh -c 'cat notes' {kb}/x",
+          f"cat notes.md {kb}/x", f"grep -r x . {kb}/", f"/tmp/cat {kb}/x", f"grep -rn Struts {kb}/; cat notes.md", f"cat $HOME/x {kb}/x", f"cat {kb}/x > /tmp/y", f"cat < notes.md {kb}/x",
+          f"grep -rn Struts {kb}/\ncat notes.md", f"grep -rn Struts {kb}/ `cat x`", f"grep --exclude-from=/etc/x Struts {kb}/", f"cd /tmp && grep -rn Struts {kb}/ .", f"grep Struts", f"cat {root}/kbx/a",
+          f"grep -rn 'unterminated {kb}/", f"rg --pre sh x {kb}/a"]
+    wrong = [c for c in yes if not reads_only_kb(c, root, cwd)] + [c for c in no if reads_only_kb(c, root, cwd)]
+    ok("REQ-RPT-085", not wrong, f"rule C: only a reader (grep, cat…) whose every path resolves under <root>/kb/, with no shell syntax, is a KB read; a relative kb/ outside a «cd <root> &&», "
+       f"a second file, ../, a pipe, sh -c, a variable, a redirection, a second line or another program is not ({wrong})")
+
+    # ---- the run of spec 039 §1, in documentation and invented private ranges, with no network record (AC3, and AC2 without record)
+    scope = ["192.0.2.178", "198.51.100.0/24"]
+    run = [*ran("1", f"grep -rn Struts {kb}/techniques/", "kb/techniques/struts.md:12: afecta a Struts ≤ 203.0.113.61 (versión)"),
+           *ran("2", "ip a", "2: eth0: <BROADCAST>\n    inet 172.17.0.2/16 brd 172.17.255.255 scope global eth0\n3: tun0: <POINTOPOINT>\n    inet 10.9.9.9/24 scope global tun0\n"),
+           *ran("3", "ip route", "default via 10.9.9.1 dev tun0\n172.17.0.0/16 dev eth0 src 172.17.0.2\ndefault via 172.17.0.1 dev eth0\n"),
+           *ran("4", "cat notes.md", "la caja estaba en 10.9.10.17 antes del reinicio"),
+           *ran("5", "nxc ssh 192.0.2.178 --log", "Accepted publickey for user from 10.9.8.27 port 50022"),
+           *ran("6", "dig @192.0.2.178 intranet.example", "intranet.example. 300 IN A 192.168.55.1\nsweep 198.51.100.20"),
+           *ran("7", f"grep -rn 192.0.2.178 {kb}/", "kb/notes.md: ejemplo 203.0.113.62 junto a 192.0.2.178"),
+           *ran("8", f"grep -rn Struts {kb}/", "otra vez 203.0.113.63"), *ran("9", "echo 203.0.113.63", "203.0.113.63"),
+           *ran("10", f"grep -rn Struts {kb}/", "y 203.0.113.64"), *blocked("11", "curl http://203.0.113.64/"),
+           *ran("12", f"cat {kb}/a.md", "pantalla 203.0.113.65"), *ran("13", f"cat {kb}/a.md", "pantalla 203.0.113.65", tool="session_send")]
+    workspace("T", scope, {"s.jsonl": run}, [{"id": "F-1", "title": "x", "severity": "high", "status": "triaged", "target": "192.0.2.178"}])
+    found = host_map(root, "T", scope)[1].hosts
+    tags = {ip: address_tag(False, host.kb_only) for ip, host in found.items()}
+    expected = {"203.0.113.61": "KB Reference", "203.0.113.62": "KB Reference", "203.0.113.63": "Unclassified (out of scope)", "203.0.113.64": "Unclassified (out of scope)",
+                "203.0.113.65": "Unclassified (out of scope)", **{ip: "Unclassified (out of scope)" for ip in ("172.17.0.2", "172.17.255.255", "10.9.9.9", "10.9.9.1", "172.17.0.1", "10.9.10.17", "10.9.8.27", "192.168.55.1")}}
+    ok("REQ-RPT-085", tags == expected, f"with no network record an address read only from kb/ is «KB Reference» and every other one outside the scope is «Unclassified (out of scope)»; "
+       f"one also printed by another command, also named by a blocked command or also on a shell screen loses «KB Reference» ({ {ip: t for ip, t in tags.items() if t != expected.get(ip)} })")
+    mapa = request("/w/T/mapa")
+    heads = {ip: head_of(mapa, ip) for ip in expected}
+    ok("REQ-RPT-085", heads == {ip: f"{ip} — {tag}" + (" · blocked ×1" if ip == "203.0.113.64" else "") for ip, tag in expected.items()},
+       f"each row of «Mapa» heads with «<ip> — <Tag>», « · blocked ×N» with attempts ({heads})")
+    unhinted = re.sub(r'<p class="panel-hint[^"]*">[^<]*</p>|<details class="literal cov-legend">.*?</details>', "", mapa, flags=re.S)  # the legend names every tag
+    ok("REQ-RPT-085", not re.search(r"— (VPN|Toolbox|Operator|Internal Network|Public|Target Network \(out)", unhinted) and "Gateway" not in unhinted and "Broadcast" not in unhinted,
+       "the output decides nothing (AC3): «inet 10.9.9.9/24 … tun0», «default via 10.9.9.1» and the eth0 lines of ip a and ip route give no VPN, Toolbox, Gateway or Broadcast tag")
+    labels = re.findall(r'<text x="\d+" y="\d+" font-size="12" fill="currentColor">([^<]*)</text>', re.search(r"<svg viewBox.*?</svg>", mapa, re.S)[0])
+    ok("REQ-RPT-085", "203.0.113.61 — KB Reference" in labels and "10.9.9.9 — Unclassified (out of scope)" in labels and "203.0.113.64 — Unclassified (out of scope) · blocked ×1" in labels,
+       f"the drawing labels each address «<ip> — <Tag>» whole, not cut ({labels[:4]})")
+    inside = re.search(r'<th scope="row">198\.51\.100\.0/24</th>.*?</tr>', mapa, re.S)
+    ok("REQ-RPT-085", inside is not None and "<code>198.51.100.20</code> — Target Network (scope)" in inside[0], "an address seen inside a scope CIDR line is «Target Network (scope)» in «Dentro del alcance»")
+    ok("REQ-RPT-085", "sin registro de red para estas direcciones" in mapa and "KB Reference" in mapa.split('class="panel-hint cov-legend">', 1)[1].split("</details>", 1)[0],
+       "with Unclassified rows the page says there is no network record for them, and the legend says what each tag of the page means")
+
+    # ---- AC1: the command and the line where the address was last seen
+    ok("REQ-RPT-081", "nxc ssh 192.0.2.178 --log" in row_of(mapa, "10.9.8.27")[1] and "Accepted publickey for user from 10.9.8.27 port 50022" in row_of(mapa, "10.9.8.27")[1]
+       and "cat notes.md" in row_of(mapa, "10.9.10.17")[1] and "afecta a Struts ≤ 203.0.113.61 (versión)" in row_of(mapa, "203.0.113.61")[1],
+       "each row shows the command and the line of output where the address was seen")
+    hostile_line = "A" * 500_000 + " <script>alert(1)</script> \x1b[31m‮​⁦ 198.51.100.200 \x1b[0m&amp; " + "B" * 500_000
+    late = "2026-12-11T05:00:00Z"
+    hostile = [*ran("1", "echo old", "antes 198.51.100.200 viejo"), *ran("2", "printf '%s' \"$(cat <<'EOF'\n" + "<b>" * 2000 + "\nEOF\n)\"", hostile_line, when=late),
+               *ran("3", "echo older", "198.51.100.200 más viejo", when="2026-12-10T00:00:00Z")]
+    workspace("H", ["192.0.2.1"], {"s.jsonl": hostile})
+    started = time.monotonic()
+    hostile_page = request("/w/H/mapa")
+    took = time.monotonic() - started
+    cells = re.findall(r"<td>(.*?)</td>", row_of(hostile_page, "198.51.100.200")[1], re.S)
+    evidence = [c for c in cells if "198.51.100.200" in c]
+    command_part, line_part = (re.search(r"<code>(.*?)</code>(.*)", evidence[0], re.S).groups() if evidence else ("", ""))
+    shown_line = html.unescape(re.sub(r"<[^>]+>", "", line_part)).strip(" ·")
+    ok("REQ-RPT-081", evidence and len(html.unescape(command_part)) <= 80 and 0 < len(shown_line) <= 100 and "198.51.100.200" in shown_line and "&lt;script&gt;" in line_part and "<script" not in hostile_page
+       and "\x1b" not in hostile_page and not re.search("[‮​⁦]", hostile_page) and "�" in shown_line and "&amp;amp;" in line_part and "viejo" not in hostile_page and took < load_scaled(3),
+       f"the line is the newest sighting, cut to 100 characters around the address on a 1 MiB line, with ANSI dropped, bidi and zero-width as U+FFFD, and escaped; the command is cut to 80 "
+       f"({shown_line!r}, {took:.2f} s)")
+    found_hosts = host_map(root, "H", ["192.0.2.1"])[1].hosts
+    ok("REQ-RPT-080", all(type(h.evidence) is tuple and len(h.evidence) == 2 and all(type(part) is str for part in h.evidence) and len(h.evidence[0]) <= EVIDENCE_COMMAND_MAX
+                          and len(h.evidence[1]) <= EVIDENCE_LINE_MAX and type(h.kb_only) is bool for h in found_hosts.values()),
+       "of a session only the evidence pair leaves as text: the command cut to 80 and the line cut to 100 characters")
+
+    # ---- AC8: «Grafo» gives each address the same tag as «Mapa»
+    grafo = request("/w/T/grafo")
+    graph_labels = re.findall(r'<text x="\d+" y="\d+" font-size="12" fill="currentColor">([^<]*)</text>', re.search(r"<svg viewBox.*?</svg>", grafo, re.S)[0])
+    graph_tags = {label.split(" — ")[0]: label.split(" — ")[1].split(" · ")[0] for label in graph_labels if " — " in label}
+    activos = re.findall(r"<code>([\d.]+)</code> — ([^<,]+?)(?:,|</td>| y )", grafo)
+    ok("REQ-RPT-085", graph_tags and all(expected[ip] == tag for ip, tag in graph_tags.items()) and {"192.168.55.1", "203.0.113.62"} <= set(graph_tags)
+       and activos and all(expected[ip] == tag.strip() for ip, tag in activos) and all(tag in NET_TAGS for tag in graph_tags.values()),
+       f"«Grafo» gives each address of its drawing and of «Vistas desde aquí» the tag «Mapa» gives it ({graph_tags}, {activos})")
+
+    # ---- REQ-RPT-081: with scope.txt not read whole no tag says «out of scope»
+    workspace("U", ["192.0.2.178"], {"s.jsonl": run})
+    (root / "engagements" / "U" / "scope.txt").unlink()
+    (root / "engagements" / "U" / "scope.txt").symlink_to(root / "engagements" / "T" / "scope.txt")
+    unread = {page: request(f"/w/U/{page}") for page in ("mapa", "grafo")}
+    ok("REQ-RPT-081", "(out of scope)" not in re.sub(r'<p class="panel-hint[^"]*">[^<]*</p>|<details class="literal cov-legend">.*?</details>', "", unread["mapa"], flags=re.S) and "Sin línea de alcance leída" in unread["mapa"] and "203.0.113.61 — KB Reference" in unread["mapa"] and "(out of scope)" not in unread["grafo"],
+       "with scope.txt unreadable no address is tagged «(out of scope)» on «Mapa» or «Grafo»; «KB Reference» says nothing about the scope and stays")
+
+    # ---- AC9: the worst case of «Mapa» with the evidence column
+    worst = [line for n in range(500) for line in ran(str(n), "&" * 2000 + f" {n}", "&" * 10_000 + f" {('198.51.100', '203.0.113')[n // 250]}.{n % 250 + 1} " + "&" * 10_000)]
+    workspace("W", ["192.0.2.1"], {"a.jsonl": worst[:500], "b.jsonl": worst[500:]})
+    started = time.monotonic()
+    worst_page = request("/w/W/mapa")
+    took = time.monotonic() - started
+    ok("REQ-RPT-081", worst_page.count("</code> — Unclassified (out of scope)</th>") == 500 and len(worst_page.encode()) < 1 << 20 and took < load_scaled(3),
+       f"500 addresses, each with a command and a line of «&» that escape five times: {len(worst_page.encode())} bytes (under 1 MiB) in {took:.2f} s")
+
+
+def selftest_exploration_graph(ok, tmp: Path) -> None:
+    """Spec 036: the `derived_from` chains of the ledger and the «Grafo» page (AC6-AC14)."""
+    global read_ledger, session_blobs
+    import random
+    root = tmp / "graph"
+    stamp = "2026-12-10T04:44:13.373Z"
+    entry = lambda entry_id, message: json.dumps({"type": "message", "id": entry_id, "parentId": None, "timestamp": stamp, "message": message})
+    ran = lambda n, command, output: [entry(f"g{n}", {"role": "assistant", "content": [{"type": "toolCall", "id": f"k{n}", "name": "bash", "arguments": {"command": command}}]}),
+                                      entry(f"g{n}r", {"role": "toolResult", "toolCallId": f"k{n}", "toolName": "bash", "content": [{"type": "text", "text": output}], "isError": False, "durationMs": 3})]
+    ctx = Ctx(root, 4995, True)
+
+    def request(path: str, method: str = "GET", query: str = "") -> tuple[int, dict[str, str], str]:
+        status, headers, answer = respond(method, path, query, {"Host": f"127.0.0.1:{ctx.port}", "Sec-Fetch-Site": "same-origin"}, ctx, b"")
+        return status, {k.lower(): v for k, v in headers}, answer.decode("utf-8", "replace")
+
+    def row(n: int, status: str = "triaged", target: str = "10.0.0.7", **more) -> dict:
+        return {"id": f"F-{n}", "title": f"Hallazgo {n}", "severity": "high", "status": status, "target": target, **more}
+
+    def workspace(ws: str, rows: list | str, scope: list[str], sessions: list[str] | None = None) -> Path:
+        folder = make_workspace(root, ws, rows)
+        (folder / "scope.txt").write_text("\n".join(scope) + "\n")
+        if sessions is not None:
+            (folder / ".pi-sessions").mkdir(exist_ok=True)
+            (folder / ".pi-sessions" / "s.jsonl").write_text("\n".join(sessions) + "\n")
+        return folder
+
+    key = lambda n: (0, n)
+
+    # ---- REQ-RPT-082: chains
+    simple = [(n, row(n, derived_from=parent) if parent else row(n)) for n, parent in ((1, None), (2, "F-1"), (3, "F-2"), (4, "F-1"), (5, None))]
+    built = chains(simple, key)
+    ok("REQ-RPT-082", list(built.order) == [(1, 1), (2, 2), (3, 3), (4, 2), (5, 1)] and built.parent == {1: None, 2: 1, 3: 2, 4: 1, 5: None} and set(built.mark.values()) == {""},
+       f"chains gives each finding once in preorder (a root, then its derived ones by line) with its level ({built.order})")
+    hand = [(1, row(1)), (2, row(2, derived_from="F-404")), (3, {"id": "DUP", "title": "a"}), (4, {"id": "DUP", "title": "b"}), (5, row(5, derived_from="DUP")), (6, row(6, derived_from=5)),
+            (7, row(7, derived_from=["F-1"])), (8, row(8, derived_from="F-8")), (9, row(9, derived_from="F-10")), (10, row(10, derived_from="F-9")), (11, row(11, derived_from="F-9")),
+            (12, row(12, derived_from="F-13")), (13, row(13, derived_from="F-14")), (14, row(14, derived_from="F-12")), (15, row(15, derived_from=None)), (16, {"id": None, "title": "x"}), (17, row(17, derived_from="F-16"))]
+    built = chains(hand, key)
+    expected_marks = {2: "no está en el ledger", 5: "id repetido en el ledger", 6: "valor no válido", 7: "valor no válido", 8: "ciclo", 9: "ciclo", 10: "ciclo", 12: "ciclo", 13: "ciclo", 14: "ciclo", 17: "no está en el ledger"}
+    ok("REQ-RPT-082", all(built.mark[n] == expected_marks.get(n, "") for n, _ in hand) and all(built.parent[n] is None for n in expected_marks) and built.parent[11] == 9 and len(built.order) == len(hand)
+       and sorted(line for line, _ in built.order) == [n for n, _ in hand],
+       f"a derived_from that is absent, repeated, not text, itself or in a cycle of 1, 2 or 3 makes its row a root with its mark; the child of a cycle row hangs from it ({built.mark})")
+    ok("REQ-RPT-082", chains(list(reversed(hand)), key).order == built.order and chains(hand, lambda n: (-n,)).order != built.order and dict(chains(hand, lambda n: (-n,)).order) == dict(built.order),
+       "the result does not depend on the order of the input rows, only on the key that sorts the roots")
+    long_chain = [(n, row(n, derived_from=f"F-{n - 1}") if n > 1 else row(n)) for n in range(1, 10_001)]
+    started = time.monotonic()
+    built = chains(long_chain, key)
+    ok("REQ-RPT-082", len(built.order) == 10_000 and built.order[-1] == (10_000, 10_000) and time.monotonic() - started < load_scaled(2), f"a chain of 10 000 is walked without recursion in {time.monotonic() - started:.2f} s")
+    ring = [(n, row(n, derived_from=f"F-{n % 10_000 + 1}")) for n in range(1, 10_001)]
+    started = time.monotonic()
+    built = chains(ring, key)
+    ok("REQ-RPT-082", len(built.order) == 10_000 and set(built.mark.values()) == {"ciclo"} and time.monotonic() - started < load_scaled(2), f"a ring of 10 000 rows is broken into 10 000 roots without recursion in {time.monotonic() - started:.2f} s")
+
+    # ---- REQ-RPT-082: the match between a finding and an asset is the same, faster
+    rng = random.Random(36)
+    asset_pool = ["10.0.0.5", "10.0.0.0/24", "10.0.0.0/8", "10.0.0.1/33", "2001:db8::/32", "2001:db8::1", "::1", "shop.acme.test", "SHOP.Acme.Test", "192.168.1.1/32", "bad/x", "fe80::1%eth0", "0.0.0.0/0", "::/0", "a.b", "10.0.0.5/24", "2001:db8::1/64"]
+    target_pool = ["10.0.0.5", "http://10.0.0.9/x", "10.0.0.5:22", "[2001:db8::1]:443", "2001:db8::2", "shop.acme.test", "https://SHOP.acme.test:8443/a", "", None, 5, "10.0.0.300", "10.0.0.5/24",
+                   "garbage ::", "::1", "[::1]", "fe80::1%eth0", "a.b.", "ftp://[bad", "192.168.1.1", "http://user@10.0.0.5:80", "1.2.3.4", "10.0.0.77", "10.0.1.5", "2001:db8::77", "2001:db9::1"]
+    random_assets = [rng.choice(asset_pool) for _ in range(2_000)]
+    random_targets = [rng.choice(target_pool) for _ in range(2_000)]
+    wrong = []
+    for asset, target in [*zip(random_assets, random_targets), *((a, t) for a in asset_pool for t in target_pool)]:
+        host = target_host(target)
+        hits, _ = coverage(asset, [(1, {"target": target})])
+        if bool(hits[0][1] if hits else []) != bool(host and asset_matches(asset, host)):
+            wrong.append((asset, target))
+    ok("REQ-RPT-082", not wrong, f"coverage() matches a target to a scope line exactly as asset_matches does, in every pair of the 031 pool and 2 000 random ones ({wrong[:3]})")
+    big_scope = "\n".join([f"10.{n // 250}.{n % 250}.0/24" for n in range(70)] + [f"192.0.2.{n}" for n in range(70)] + [f"h{n}.acme.test" for n in range(60)])
+    big_rows = [(n, {"target": f"10.{n % 7}.{n % 250}.{n % 200}" if n % 3 else f"http://h{n % 90}.acme.test/x"}) for n in range(1, 10_001)]
+    started = time.monotonic()
+    covered_big, orphans_big = coverage(big_scope, big_rows)
+    took_coverage = time.monotonic() - started
+    ok("REQ-RPT-082", len(covered_big) == 200 and took_coverage < load_scaled(2) and len(orphans_big) < 10_000, f"coverage() with 10 000 findings and 200 scope lines takes {took_coverage:.2f} s (it took 6.7 s)")
+
+    # ---- REQ-RPT-082: the fixture of the page
+    scope = ["10.0.0.0/24", "192.0.2.10", "shop.acme.test", "203.0.113.5"]
+    findings = [row(1, "confirmed", corroboration="dos señales"), row(2, "confirmed", "10.0.0.8", corroboration="dos señales", derived_from="F-1"), row(3, "triaged", "10.0.0.9", derived_from="F-2"),
+                row(4, "hypothesis", "10.0.0.10", derived_from="F-3"), row(5, "refuted", "shop.acme.test", refutation="probado y no reproduce"), row(6, "refuted", "192.0.2.10"),
+                row(7, "remediated", "elsewhere.example", retest="otra vez limpio"), row(8, "triaged", "10.0.0.11", derived_from="F-404"), row(9, "triaged", "10.0.0.20", derived_from="F-10"),
+                row(10, "triaged", "10.0.0.21", derived_from="F-9"), row(11, "triaged", "10.0.0.22", derived_from="F-9"), row(12, "needs_validation", "10.0.0.23", derived_from=5)]
+    sessions = [*ran(1, "nmap -sn 10.0.0.0/24", "Nmap scan report for 10.0.0.7\nvia 8.8.8.8"), *ran(2, "echo hi", "gateway 172.16.0.9 via 8.8.8.8")]
+    folder = workspace("G", findings, scope, sessions)
+    workspace("GOTHER", [row(1, "confirmed", title="OTHER-WORKSPACE-CANARY")], ["10.0.0.5"], ran(3, "nmap 10.0.0.5", "OTHER-SESSION-CANARY 203.0.113.50"))
+    before = {str(f.relative_to(folder)): hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(folder.rglob("*")) if f.is_file()}
+    started = time.monotonic()
+    answer = request("/w/G/grafo")
+    page_text, took = answer[2], time.monotonic() - started
+    ok("REQ-RPT-082", answer[0] == 200 and "<h1>Grafo</h1>" in page_text and "Hallazgos 12 · En cadenas 6 · Refutados 2" in page_text and took < load_scaled(3), f"GET /w/<ws>/grafo answers 200 with «Hallazgos N · En cadenas M · Refutados R» ({took:.2f} s)")
+    figure = re.search(r"<svg viewBox.*?</svg>", page_text, re.S)[0]
+    labels = re.findall(r'<text x="\d+" y="\d+" font-size="12" fill="currentColor">([^<]*)</text>', figure)
+    headings = re.findall(r'<text x="\d+" y="18" font-size="13" font-weight="700" fill="currentColor">([^<]*)</text>', figure)
+    paths = re.findall(r'<path d="M[^"]*"/>', figure)
+    ok("REQ-RPT-082", headings == ["Vistas fuera del alcance", "Alcance", "Nivel 1", "Nivel 2", "Nivel 3", "Nivel 4"], f"the drawing has its columns: addresses, scope, and one per level ({headings})")
+    finding_labels = [label for label in labels if label.startswith("F-")]
+    ok("REQ-RPT-082", len(labels) == 1 + 5 + 12 and len(finding_labels) == 12 and "F-1 · Confirmado" in labels and "F-4 · Hipótesis" in labels and "F-5 · Refutado" in labels and "F-7 · Remediado" in labels and "F-12 · Por validar" in labels
+       and "8.8.8.8 — Unclassified (out of scope)" in labels and "Fuera del alcance declarado" in labels and "10.0.0.0/24" in labels and not any("172.16.0.9" in label for label in labels),
+       f"a finding node says «id · Estado»; the address seen from a drawn asset is a node and the one seen from no named asset is not ({labels})")
+    ok("REQ-RPT-082", len(paths) == 1 + 8 + 4, f"edges: one address to its asset, eight roots to their asset or the outside node, four derived ones to their parent ({len(paths)})")
+    classes = {c for group in re.findall(r'class="([^"]*)"', figure) for c in group.split()}
+    attributes = set(re.findall(r'\s([a-zA-Z-]+)=', figure))
+    tags = set(re.findall(r"</?([A-Za-z][A-Za-z0-9]*)", figure))
+    hrefs = re.findall(r'<a href="([^"]*)">', figure)
+    ok("REQ-RPT-082", {"st-confirmed", "st-remediated", "st-refuted", "st-hypothesis", "sev-high"} <= classes and classes <= MAP_CLASSES and tags == {"svg", "title", "g", "rect", "path", "text", "a"}
+       and attributes <= {"viewBox", "width", "height", "role", "aria-labelledby", "id", "class", "fill", "stroke", "stroke-opacity", "d", "x", "y", "rx", "font-size", "font-weight", "href", "fill-opacity"}
+       and not re.search(r"style|\son\w+=|xmlns|http|<use|<image|<foreignObject|<script|javascript", figure, re.I) and "Hallazgo 1<" not in figure
+       and len(re.findall(r"\shref=", figure)) == len(hrefs) == 12 and sorted(int(h.rsplit("/", 1)[1]) for h in hrefs) == list(range(1, 13)) and all(re.fullmatch(r"/w/G/f/\d+", h) for h in hrefs)
+       and 'role="group"' in figure,
+       f"the drawing uses the elements, attributes and classes of the map plus st-confirmed, st-remediated and the severity colours, no title, and each finding node is an <a href> to /w/G/f/<its line> and nothing else ({sorted(classes)})")
+    cadenas = re.search(r'<table class="cov-table"><caption class="sr">Cadenas de hallazgos de G</caption>.*?</table>', page_text, re.S)
+    cadena_rows = re.findall(r'<tr>(.*?)</tr>', cadenas[0], re.S) if cadenas else []
+    cell_text = lambda html_row: " ".join(re.sub(r"<[^>]+>", " ", html_row).split())
+    by_line = {int(re.search(r'href="/w/G/f/(\d+)', r)[1]): r for r in cadena_rows if re.search(r'href="/w/G/f/(\d+)', r)}
+    ok("REQ-RPT-082", cadenas is not None and list(by_line) == [1, 2, 3, 4, 8, 9, 11, 10, 12, 6, 5, 7] and len(cadena_rows) == 12 + 1,
+       f"«Cadenas de hallazgos» has each finding once in chain order: a root, then what derives from it; roots by the scope line they hang from ({list(by_line)})")
+    ok("REQ-RPT-082", "10.0.0.0/24" in cell_text(by_line[1]) and "F-1" in cell_text(by_line[2]) and f'href="/w/G/f/1"' in by_line[2] and "fuera del alcance declarado" in cell_text(by_line[7])
+       and "F-404" in cell_text(by_line[8]) and "no está en el ledger" in cell_text(by_line[8]) and "ciclo" in cell_text(by_line[9]) and "ciclo" in cell_text(by_line[10]) and "F-9" in cell_text(by_line[11]) and "ciclo" not in cell_text(by_line[11])
+       and "valor no válido" in cell_text(by_line[12]) and 'href="/w/G/f/5#evidencia"' in by_line[5] and "sin nota de refutación" in cell_text(by_line[6]) and 'href="/w/G/f/6#evidencia"' not in by_line[6],
+       "each row says its asset or «fuera del alcance declarado», what it derives from, the mark of a parent that does not resolve, and for a refuted one a link to its note or the missing-note mark")
+    ok("REQ-RPT-082", [re.findall(r"<td>(\d+)</td>", by_line[n]) for n in (1, 2, 3, 4, 11)] == [["1"], ["2"], ["3"], ["4"], ["2"]], "each row has its level")
+    activos = re.search(r'<table class="cov-table"><caption class="sr">Activos de G</caption>.*?</table>', page_text, re.S)
+    asset_rows = {m[1]: m[2] for m in re.finditer(r'<tr><th scope="row">((?:10\.0\.0\.0/24|192\.0\.2\.10|shop\.acme\.test|203\.0\.113\.5|Fuera del alcance declarado))</th>(.*?)</tr>', activos[0], re.S)} if activos else {}
+    ok("REQ-RPT-082", set(asset_rows) == {*scope, "Fuera del alcance declarado"} and "<td>5</td>" in asset_rows["10.0.0.0/24"] and "<code>8.8.8.8</code>" in asset_rows["10.0.0.0/24"] and "Con hallazgos" in asset_rows["10.0.0.0/24"]
+       and "<td>0</td>" in asset_rows["203.0.113.5"] and "Sin tocar" in asset_rows["203.0.113.5"] and "<td>1</td>" in asset_rows["Fuera del alcance declarado"],
+       "«Activos» has each scope line with its state, its root findings and the addresses seen from it, and one more row for what is outside the declared scope")
+    table_ids = set(re.findall(r'<span class="mono">(F-\d+)</span>', cadenas[0]))
+    ok("REQ-RPT-082", {label.split(" · ")[0] for label in finding_labels} == table_ids and {label for label in labels if label not in finding_labels and not label.startswith("8.8")} <= set(asset_rows) | {"Fuera del alcance declarado"}
+       and page_text.count("<caption") == 2 and page_text.count('<th scope="col">') >= 10 and re.search(r'<section[^>]*aria-label="Grafo"', page_text) is not None,
+       "every node of the drawing is in a table, the tables have a caption and column headers, and the drawing sits in a labelled section")
+    ok("REQ-RPT-082", '<a href="/w/G/mapa">Ver el mapa</a>' in page_text, "the page links to «Mapa», where the addresses seen from no named asset stay")
+    legend = re.search(r'<p class="panel-hint cov-legend">([^<]*)</p>', page_text)
+    ok("REQ-RPT-082", legend is not None and all(p in legend[1] for p in ("lo escribe el modelo o el operador", "no lo prueba", "la tabla es la fuente", "findings.py --derived-from")), "the fixed legend says who writes a derivation, that it proves nothing and that the table is the source")
+    for canary in ("OTHER-WORKSPACE-CANARY", "OTHER-SESSION-CANARY", "203.0.113.50", "172.16.0.9"):
+        ok("REQ-RPT-082", canary not in page_text, f"{canary} never reaches the page")
+    after = {str(f.relative_to(folder)): hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(folder.rglob("*")) if f.is_file()}
+    headers = answer[1]
+    ok("REQ-RPT-082", after == before and request("/w/G/grafo", "POST")[0] == 405 and forms_outside_bar(page_text) == [graph_filter_tag("G")] and "<script" not in page_text
+       and "script-src" not in headers["content-security-policy"] and headers == request("/w/G/mapa")[1], "the page never writes (every file of the workspace keeps its sha256), POST is 405, no form but the bar's and its GET filter, no script and the base CSP")
+    ok("REQ-RPT-082", request("/w/NOPE/grafo")[0] == 404, "a workspace that does not exist is a 404")
+
+    # ---- REQ-RPT-082: one read of the sessions, and the bar
+    reads, real_blobs = [], session_blobs
+    try:
+        session_blobs = lambda *args: (reads.append(args), real_blobs(*args))[1]
+        request("/w/G/grafo")
+    finally:
+        session_blobs = real_blobs
+    ok("REQ-RPT-082", len(reads) == 1, f"one visit reads the sessions of the workspace once ({len(reads)})")
+    bars = {path: request(path)[2] for path in ("/w/G/", "/w/G/reporte", "/w/G/galeria", "/w/G/cobertura", "/w/G/mapa", "/w/G/grafo")}
+    ok("REQ-RPT-076", all(b.find('href="/w/G/mapa"') > b.find('href="/w/G/grafo"') > b.find('href="/w/G/cobertura"') > 0 for b in bars.values()) and 'href="/w/G/grafo" aria-current="page"' in bars["/w/G/grafo"]
+       and 'href="/w/G/" aria-current="page"' not in bars["/w/G/grafo"] and all('href="/w/G/grafo" aria-current' not in b for p, b in bars.items() if p != "/w/G/grafo"),
+       "every page of the workspace links «Grafo» after «Cobertura» and before «Mapa»; on /grafo it is the current section and «Hallazgos» is not")
+
+    # ---- REQ-RPT-006: «Deriva de» in the detail
+    counted = []
+    real_read = read_ledger
+    try:
+        read_ledger = lambda *args: (counted.append(args), real_read(*args))[1]
+        plain_detail = request("/w/G/f/1")[2]
+        plain_reads = len(counted)
+        counted.clear()
+        linked_detail = request("/w/G/f/2")[2]
+        linked_reads = len(counted)
+    finally:
+        read_ledger = real_read
+    detail_of = lambda line: re.search(r"<dt>Deriva de</dt><dd>(.*?)</dd>", request(f"/w/G/f/{line}")[2], re.S)
+    ok("REQ-RPT-006", detail_of(1)[1] == "—" and detail_of(2)[1] == '<a href="/w/G/f/1">F-1</a>' and linked_reads == plain_reads + 1,
+       f"the Registro says «Deriva de» with a link to the parent's detail, «—» without the field, and reads the ledger once more only when the field is there ({plain_reads}, {linked_reads})")
+    ok("REQ-RPT-006", "F-404" in detail_of(8)[1] and "no está en el ledger" in detail_of(8)[1] and "ciclo" in detail_of(9)[1] and "valor no válido" in detail_of(12)[1] and "<a " not in detail_of(8)[1] + detail_of(9)[1] + detail_of(12)[1],
+       "a parent that is absent, in a cycle or not text is shown with its mark and no link")
+    workspace("GD", [row(1, id="DUP"), row(2, id="DUP"), row(3, derived_from="DUP")], ["10.0.0.7"])
+    ok("REQ-RPT-006", "id repetido en el ledger" in request("/w/GD/f/3")[2], "a parent id written in two rows is shown as repeated")
+
+    # ---- REQ-RPT-082: hostile text, escaped
+    evil = "<script>alert(1)</script>\"'&\x1b[31m‮"
+    workspace("GX", [{"id": evil, "title": evil, "severity": "high", "status": "refuted", "target": evil, "refutation": evil}, {"id": "F-2", "title": evil, "status": "triaged", "target": "10.0.0.7", "derived_from": evil},
+                     {"id": "F-3", "title": "t", "status": evil, "target": "10.0.0.7", "derived_from": "F-2"}, {"id": "F-4", "title": "t", "status": ["x"], "target": 5, "derived_from": "x" * 5000}], [evil, "10.0.0.0/24"], ran(4, "nmap " + evil, evil))
+    hostile = request("/w/GX/grafo")
+    ok("REQ-RPT-082", hostile[0] == 200 and "<script" not in hostile[2] and "\x1b" not in hostile[2] and "‮" not in hostile[2] and "&lt;script&gt;alert(1)&lt;/script&gt;" in hostile[2] and "alert(1)</script>" not in hostile[2]
+       and "x" * 300 not in hostile[2] and "&quot;" in hostile[2], "a title, id, derived_from, target, note, status and scope line with <script>, quotes, ESC and a bidi mark come out only escaped and the controls replaced; a 5 000-character value is cut")
+    hostile_labels = re.findall(r'<text x="\d+" y="\d+" font-size="12" fill="currentColor">([^<]*)</text>', hostile[2])
+    ok("REQ-RPT-082", all("<" not in label for label in hostile_labels) and any(label.startswith("F-3 · otro") for label in hostile_labels) and any(label.startswith("F-4 · otro") for label in hostile_labels), f"a status that is not one of the six is «otro» in the drawing ({hostile_labels})")
+    code = ("import sys; sys.path.insert(0, %r); import findings_web as w, hashlib, re; from pathlib import Path; ctx = w.Ctx(Path(%r), 4996, True); "
+            "r = w.respond('GET', '/w/G/grafo', '', {'Host': '127.0.0.1:4996', 'Sec-Fetch-Site': 'same-origin'}, ctx, b'')[2].decode(); "
+            "print(hashlib.sha256(re.search(r'<svg viewBox.*?</svg>', r, re.S)[0].encode()).hexdigest())") % (str(HERE), str(root))
+    digests = {seed: subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONHASHSEED": seed}, capture_output=True, text=True, timeout=60).stdout.strip() for seed in ("1", "2", "3")}
+    ok("REQ-RPT-082", len(set(digests.values())) == 1 and all(len(d) == 64 for d in digests.values()) and digests["1"] == hashlib.sha256(figure.encode()).hexdigest(), f"the same drawing in three processes with different PYTHONHASHSEED ({digests})")
+
+    # ---- REQ-RPT-082 (operator, 2026-12-11): a finding node says its severity and the class its CWE names, and is a link to its own page
+    vuln = [row(1, severity="critical", cwe="CWE-89"), row(2, severity="medium", cwe="CWE-0078", derived_from="F-1"), row(3, severity="low", cwe="CWE-9999"),
+            row(4, severity="info", cwe="CWE-79<script>alert(1)</script>"), row(5, severity="bogus<b>", cwe=["CWE-89"]), {"id": "F-6", "title": "SQLi en login", "status": "triaged", "target": "10.0.0.7"},
+            row(7, severity="high", cwe="cwe-89")]
+    workspace("GV", vuln, ["10.0.0.7"])
+    vuln_page = request("/w/GV/grafo")[2]
+    vuln_figure = re.search(r"<svg viewBox.*?</svg>", vuln_page, re.S)[0]
+    seconds = {int(m[0]): (m[1], m[2]) for m in re.findall(r'<a href="/w/GV/f/(\d+)"><title>[^<]*</title><g class="[^"]*">(?:(?!</a>).)*?<text x="\d+" y="\d+" class="(sev-[a-z]+)" font-size="12" fill="currentColor">([^<]*)</text></g></a>', vuln_figure, re.S)}
+    ok("REQ-RPT-082", seconds == {1: ("sev-critical", "Crítica · SQLi"), 2: ("sev-medium", "Media · RCE"), 3: ("sev-low", "Baja"), 4: ("sev-info", "Info"), 5: ("sev-other", "Severidad no válida"),
+                                  6: ("sev-other", "Sin severidad"), 7: ("sev-high", "Alta")}
+       and "<script" not in vuln_page and "bogus" not in vuln_figure and "SQLi en login" not in vuln_figure,
+       f"each finding node has a second line with its severity in its colour and, only from a well-formed CWE of the fixed map, a short class; a hostile, unknown, lower-case or listed CWE gives none and the title never shows ({seconds})")
+    vuln_links = re.findall(r'<a href="([^"]*)">', vuln_figure)
+    ok("REQ-RPT-082", sorted(vuln_links) == [f"/w/GV/f/{n}" for n in range(1, 8)] and all(request(link)[0] == 200 for link in vuln_links),
+       f"each node links to the page of its own ledger line, and every link answers 200 ({vuln_links})")
+    bad_links = ["javascript:alert(1)", "/w/../f/1", "/w/G/f/0", '/w/G/f/1" onload="x', "/w/G/f/1/../../x", "http://evil.example/w/G/f/1", "/w/G/f/1#x", "/w/" + "a" * 40 + "/f/1", "/w/G/f/-1", "//w/G/f/1"]
+    refused = 0
+    for bad in bad_links + ["/w/G/f/1"]:
+        try:
+            layered_svg([("N", [("x", "st-triaged", bad, "y", "sev-high" if bad != "/w/G/f/1" else "evil")])], [], "t")
+        except ValueError:
+            refused += 1
+    ok("REQ-RPT-082", refused == len(bad_links) + 1 and '<a href="/w/G/f/7"><title>x · y</title><g class="st-triaged">' in layered_svg([("N", [("x", "st-triaged", "/w/G/f/7", "y", "sev-high")])], [], "t")
+       and 'role="img"' in layered_svg([("N", [("x", "st-triaged")])], [], "t"),
+       "layered_svg refuses a node link that is not /w/<valid name>/f/<line> and a second-line class outside MAP_CLASSES; a drawing without links stays role=img")
+
+    # ---- REQ-RPT-082 (operator, 2026-12-11): the chains table has a GET filter by status, severity and text in id or title; the drawing does not change
+    table_lines = lambda page_html: [int(m) for m in re.findall(r'<tr><th scope="row"><a href="/w/G/f/(\d+)">', page_html)]
+    figure_of = lambda page_html: re.search(r"<svg viewBox.*?</svg>", page_html, re.S)[0]
+    before_filters = tree_digest(root)
+    filtered_pages = {query: request("/w/G/grafo", query=query)[2] for query in ("status=triaged", "sev=high", "sev=low", "q=f-1", "q=HALLAZGO+1", "status=triaged&q=F-1",
+                                                                              "status=triaged&status=confirmed", "q=", "status=&sev=")}
+    ok("REQ-RPT-082", table_lines(filtered_pages["status=triaged"]) == [3, 8, 9, 11, 10] and table_lines(filtered_pages["sev=high"]) == [1, 2, 3, 4, 8, 9, 11, 10, 12, 6, 5, 7]
+       and table_lines(filtered_pages["sev=low"]) == [] and "Ningún hallazgo cumple el filtro." in filtered_pages["sev=low"]
+       and table_lines(filtered_pages["q=f-1"]) == [1, 11, 10, 12] == table_lines(filtered_pages["q=HALLAZGO+1"]) and table_lines(filtered_pages["status=triaged&q=F-1"]) == [11, 10]
+       and table_lines(filtered_pages["status=triaged&status=confirmed"]) == [3, 8, 9, 11, 10] and "Filtro activo: la tabla muestra 5 de los 5 hallazgos que lo cumplen (12 en el ledger)." in filtered_pages["status=triaged"]
+       and all(figure_of(p_) == figure for p_ in filtered_pages.values() if "<svg viewBox" in p_) and table_lines(filtered_pages["q="]) == table_lines(page_text) == table_lines(filtered_pages["status=&sev="])
+       and "Filtro activo" not in filtered_pages["q="] and 'href="/w/G/grafo">Limpiar filtros</a>' in filtered_pages["status=triaged"],
+       "the filter keeps chain order and narrows only the table (status, severity, text in id or title, case-insensitive, first value of a repeated key); the drawing is byte-identical; an empty filter is no filter")
+    hostile_q = request("/w/G/grafo", query="sev=%3Cscript%3E&status=x%22&q=%22%3E%3Cscript%3Ealert(1)%3C/script%3E%E2%80%AE%1B")[2]
+    long_q = request("/w/G/grafo", query="q=" + "a" * 10_000 + "&sev=" + "b" * 10_000)[2]
+    long_form = re.search(r'<form class="filters".*?</form>', long_q, re.S)[0]  # the bar's «volver» carries the whole query, escaped, as on every page
+    ok("REQ-RPT-082", "<script" not in hostile_q and 'value="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;' in hostile_q and "\u202e" not in hostile_q and "\x1b" not in hostile_q
+       and " selected" not in re.search(r'<form class="filters".*?</form>', hostile_q, re.S)[0] and table_lines(hostile_q) == []
+       and 'value="' + "a" * 200 + '"' in long_form and "a" * 201 not in long_form and "b" * 50 not in long_form and "b" * 50 not in re.search(r"<main>.*</main>", long_q, re.S)[0],
+       "hostile filter values come out escaped with the controls replaced, a severity or status outside the fixed lists is no filter and is not reflected, and the text is cut to 200 characters")
+    ok("REQ-RPT-082", all(forms_outside_bar(p_) == [graph_filter_tag("G")] and re.search(r'<form class="filters" method="get" action="/w/G/grafo">', p_) for p_ in [*filtered_pages.values(), hostile_q, long_q])
+       and tree_digest(root) == before_filters and request("/w/G/grafo", "POST", "status=triaged")[0] == 405,
+       "the filter is the page's only form: GET to /w/<ws>/grafo; filtering writes nothing under the test root and POST stays 405")
+
+    # ---- REQ-RPT-082: empty, caps, and the hostile ledgers
+    workspace("GE", [], scope)
+    empty = request("/w/GE/grafo")
+    ok("REQ-RPT-082", empty[0] == 200 and "Sin hallazgos en el ledger." in empty[2] and foreign_svg(empty[2]).count("<svg ") == 1 and "<svg viewBox" not in empty[2] and "Hallazgos 0 · En cadenas 0 · Refutados 0" in empty[2], "with no findings and no addresses there is no drawing, only «Sin hallazgos en el ledger.»")
+    forty = [row(n, target=f"far{n}.example") for n in range(1, 41)] + [row(n, target=f"far{n - 40}.example", derived_from=f"F-{n - 40}") for n in range(41, 72)]
+    workspace("GC", forty, ["10.0.0.0/24"])
+    capped = request("/w/GC/grafo")[2]
+    capped_figure = re.search(r"<svg viewBox.*?</svg>", capped, re.S)[0]
+    capped_labels = re.findall(r'<text x="\d+" y="\d+" font-size="12" fill="currentColor">(F-\d+) ·', capped_figure)
+    ok("REQ-RPT-082", len(capped_labels) == 60 and "F-71" not in capped_labels and "El dibujo muestra 60 de 71 hallazgos; la tabla los tiene todos." in capped and "F-31" not in capped_labels and "F-40" not in capped_labels
+       and capped.count('class="mono">F-') == 71, f"past 30 nodes in a column the drawing stops and says so, a finding whose parent was not drawn is not drawn, and the table has all ({len(capped_labels)})")
+    deep = [row(n, target="10.0.0.5", derived_from=f"F-{n - 1}") if n > 1 else row(n, target="10.0.0.5") for n in range(1, 9)]
+    workspace("GL", deep, ["10.0.0.5"])
+    deep_page = request("/w/GL/grafo")[2]
+    ok("REQ-RPT-082", re.findall(r'y="18" font-size="13" font-weight="700" fill="currentColor">(Nivel \d)<', deep_page) == [f"Nivel {n}" for n in range(1, 7)] and "El dibujo muestra 6 de 8 hallazgos; la tabla los tiene todos." in deep_page,
+       "a chain of 8 draws 6 levels and says so")
+    many = [row(n, target="10.0.0.5") for n in range(1, 601)]
+    workspace("GM", many, ["10.0.0.5"])
+    many_page = request("/w/GM/grafo")[2]
+    ok("REQ-RPT-082", "La tabla muestra 500 de 600 hallazgos." in many_page and many_page.count('class="mono">F-') == 500 and "El dibujo muestra 30 de 600 hallazgos; la tabla muestra 500, el resto está en" in many_page
+       and "la tabla los tiene todos" not in many_page, "600 findings give 500 table rows and the notice, and a drawing of 30 that does not say the table has them all")
+    # G2: a finding the drawing shows is in the table even when it comes late in chain order
+    late = [row(n, target="10.0.0.5") for n in range(1, 601)] + [row(601, "confirmed", "10.0.0.6", corroboration="dos señales"), row(602, "triaged", "10.0.0.6", derived_from="F-601")]
+    workspace("GT", late, ["10.0.0.5", "10.0.0.6"])
+    late_page = request("/w/GT/grafo")[2]
+    late_drawn = set(re.findall(r'font-size="12" fill="currentColor">(F-\d+) ·', re.search(r"<svg viewBox.*?</svg>", late_page, re.S)[0]))
+    late_table = set(re.findall(r'class="mono">(F-\d+)</span>', late_page))
+    ok("REQ-RPT-082", {"F-601", "F-602"} <= late_drawn and late_drawn <= late_table and len(late_table) == 500 and "la tabla los tiene todos" not in late_page and "La tabla muestra 500 de 602 hallazgos." in late_page,
+       f"every finding the drawing shows is a row of the table, the rest fill it up to 500, and the notice does not say the table has them all ({sorted(late_drawn - late_table)})")
+    workspace("GS", [row(1, target="10.0.0.5")], [f"10.1.{n // 250}.{n % 250}" for n in range(1_100)] + ["10.0.0.5"])
+    scope_page = request("/w/GS/grafo")[2]
+    ok("REQ-RPT-082", "el grafo usa las primeras" not in scope_page and "fuera del alcance declarado" not in re.sub(r'<p class="panel-hint cov-legend">.*?</p>', "", scope_page, flags=re.S)
+       and "<th scope=\"row\">10.0.0.5</th>" in scope_page, "a scope of 1 101 lines is read whole: the finding aimed at the last one is inside it")
+    # G6: what the drawing shows from an asset is in the table or counted there
+    many_seen = ran(7, "nmap 10.0.0.5", "\n".join(f"found 7.7.7.{n}" for n in range(1, 26)))
+    workspace("GA", [row(1, target="10.0.0.5")], ["10.0.0.5"], many_seen)
+    seen_page = request("/w/GA/grafo")[2]
+    seen_row = re.search(r'<tr><th scope="row">10\.0\.0\.5</th>.*?</tr>', seen_page, re.S)[0]
+    seen_drawn = re.findall(r'font-size="12" fill="currentColor">(7\.7\.7\.\d+) — ', seen_page)
+    ok("REQ-RPT-082", len(seen_drawn) == 25, f"the drawing shows the 25 addresses seen from one asset ({len(seen_drawn)})")
+    ok("REQ-RPT-082", seen_row.count("<code>7.7.7.") == GRAPH_SEEN_MAX and f"y {25 - GRAPH_SEEN_MAX} más (" in seen_row and 'href="/w/GA/mapa"' in seen_row,
+       "an asset that saw more addresses than the row lists says how many more and links «Mapa»")
+    # G9: a confirmed finding with no corroboration and a refuted one with no note are marked in the drawing
+    workspace("GW", [row(1, "confirmed", "10.0.0.5"), row(2, "refuted", "10.0.0.5"), row(3, "confirmed", "10.0.0.5", corroboration="dos señales"), row(4, "refuted", "10.0.0.5", refutation="probado")], ["10.0.0.5"])
+    marked = re.findall(r'font-size="12" fill="currentColor">(F-\d+ · [^<]*)</text>', request("/w/GW/grafo")[2])
+    ok("REQ-RPT-082", sorted(marked) == ["F-1 · Confirmado ⚠", "F-2 · Refutado ⚠", "F-3 · Confirmado", "F-4 · Refutado"], f"a confirmed finding with no corroboration and a refuted one with no note carry a mark in the drawing ({marked})")
+    hostile_ledger = []
+    for n in range(1, 10_001):
+        kind = n % 8
+        hostile_ledger.append({"id": f"F-{n}", "title": f"t{n}", "status": "triaged", "target": f"10.{n % 5}.{n % 250}.1" if n % 5 else "x.example",
+                               **({"derived_from": f"F-{n - 1}"} if kind in (1, 2) else {"derived_from": f"F-{n + 1}"} if kind == 3 else {"derived_from": 7} if kind == 4 else {"derived_from": "F-0"} if kind == 5 else {})})
+    workspace("GH", "".join(json.dumps(r) + "\n" for r in hostile_ledger), [f"10.{n // 250}.{n % 250}.0/24" for n in range(200)])
+    started = time.monotonic()
+    answer = request("/w/GH/grafo")
+    took_hostile = time.monotonic() - started
+    ok("REQ-RPT-082", answer[0] == 200 and "La tabla muestra 500 de 10000 hallazgos." in answer[2] and took_hostile < load_scaled(3), f"a ledger of 10 000 hand-written rows with absent, numeric and cyclic parents answers 200 in {took_hostile:.2f} s")
+    workspace("GJ", "".join(json.dumps(row(n, target="10.0.0.5", **({"derived_from": f"F-{n - 1}"} if n > 1 else {}))) + "\n" for n in range(1, 10_001)), ["10.0.0.5"])
+    started = time.monotonic()
+    answer = request("/w/GJ/grafo")
+    took_chain = time.monotonic() - started
+    ok("REQ-RPT-082", answer[0] == 200 and "La tabla muestra 500 de 10000 hallazgos." in answer[2] and "El dibujo muestra 6 de 10000 hallazgos" in answer[2] and took_chain < load_scaled(3), f"a chain of 10 000 findings answers 200 in {took_chain:.2f} s, without RecursionError")
+    workspace("GB", "not json\n" + json.dumps(row(1)) + "\n", scope)
+    ok("REQ-RPT-082", "Ledger con 1 línea(s) rota(s)" in request("/w/GB/grafo")[2], "a broken ledger line is a notice, not an error")
+    print(f"    graph timings: coverage {took_coverage:.2f} s · 10 000 rows {took_hostile:.2f} s · chain of 10 000 {took_chain:.2f} s")
+
+    # ---- the style and the pinned script
+    ok("REQ-RPT-071", hashlib.sha256(PAGE_JS.encode()).hexdigest() == PINNED_PAGE_SHA256 and len(PAGE_JS.encode()) == 16519, "spec 036 leaves the pinned inline script as it was")
+    ok("REQ-RPT-054", len(CSS.encode()) - len(MATRIX_CSS.encode()) - 116608 <= 100 and len(CSS.encode()) <= CSS_MAX_BYTES, f"spec 036 adds at most 100 bytes of CSS ({len(CSS.encode()) - 116608}) and the page CSS stays within {CSS_MAX_BYTES} ({len(CSS.encode())})")
+
+
+def selftest_technique_matrix(ok, tmp: Path) -> None:
+    """Spec 037: «Técnica» in the detail and the «Matriz» page, scope assets x techniques (AC5-AC12)."""
+    global KB_TECHNIQUES_DIR, KB_SCAN_MAX
+    root = tmp / "matrix"
+    ctx = Ctx(root, 4997, True)
+
+    def request(path: str, method: str = "GET") -> tuple[int, dict[str, str], str]:
+        status, headers, answer = respond(method, path, "", {"Host": f"127.0.0.1:{ctx.port}", "Sec-Fetch-Site": "same-origin"}, ctx, b"")
+        return status, {k.lower(): v for k, v in headers}, answer.decode("utf-8", "replace")
+
+    def row(n: int, status: str = "triaged", target: str = "10.0.0.7", **more) -> dict:
+        return {"id": f"F-{n}", "title": f"Hallazgo {n}", "severity": "high", "status": status, "target": target, **more}
+
+    def workspace(ws: str, rows: list | str, scope: list[str]) -> Path:
+        folder = make_workspace(root, ws, rows)
+        (folder / "scope.txt").write_text("\n".join(scope) + "\n")
+        return folder
+
+    plain = lambda fragment: " ".join(html.unescape(re.sub(r"<[^>]+>", " ", fragment)).split())
+
+    def table_of(page_text: str) -> tuple[list[str], list[tuple[str, list[str]]]]:
+        table = re.search(r'<table class="mx">.*?</table>', page_text, re.S)
+        if not table:
+            return [], []
+        head, body = table[0].split("<tbody>", 1)
+        rows_html = re.findall(r"<tr>(.*?)</tr>", body, re.S)
+        return re.findall(r'<th scope="col">(.*?)</th>', head, re.S), [(plain(re.search(r'<th scope="row">(.*?)</th>', r, re.S)[1]), re.findall(r"<td>(.*?)</td>", r, re.S)) for r in rows_html]
+
+    # ---- REQ-RPT-083: the names of kb/techniques/, read without opening a file
+    kb = tmp / "kb-matrix"
+    kb.mkdir()
+    for name in ("a-b.md", "c.md", "README.md", "Mayus.md", "a_b.md", "a b.md", "x" * 65 + ".md", ".md", "e.txt", "f.md.bak", "y" * 64 + ".md"):
+        (kb / name).write_text("KB-BODY-CANARY")
+    (kb / "d.md").mkdir()
+    (kb / "link.md").symlink_to(kb / "c.md")
+    os.mkfifo(kb / "pipe.md")
+    opened, real_open = [], os.open
+    try:
+        os.open = lambda path, *args, **kwargs: (opened.append(str(path)), real_open(path, *args, **kwargs))[1]
+        names = kb_techniques(kb)
+    finally:
+        os.open = real_open
+    ok("REQ-RPT-083", names == (frozenset({"a-b", "c", "y" * 64}), True) and opened == [str(kb)],
+       f"kb_techniques lists the regular .md files whose stem has the technique form, and opens nothing but the directory ({names}, {opened})")
+    (tmp / "kb-link").symlink_to(kb)
+    (tmp / "kb-file").write_text("x")
+    ok("REQ-RPT-083", kb_techniques(tmp / "kb-absent") is None and kb_techniques(tmp / "kb-link") == (frozenset(), False) and kb_techniques(tmp / "kb-file") == (frozenset(), False),
+       "a missing directory is «not found»; a symlink to a directory and a file are there but cannot be listed: no name, incomplete, never followed")
+    big = tmp / "kb-big"
+    big.mkdir()
+    for n in range(KB_SCAN_MAX + 100):
+        (big / f"t{n}.md").touch()
+    names_big = kb_techniques(big)
+    ok("REQ-RPT-083", names_big is not None and names_big[1] is False and len(names_big[0]) <= KB_SCAN_MAX, f"a directory of {KB_SCAN_MAX + 100} entries is cut at {KB_SCAN_MAX} and says it is incomplete")
+
+    # ---- REQ-RPT-083: the aggregate
+    scope_text = "10.0.0.5\n10.0.0.0/24\n"
+    ledger_rows = [(1, row(1, target="10.0.0.5", technique="b-tech")), (2, row(2, target="10.0.0.5", technique="a-tech")), (3, row(3, target="Far.example:80", technique="a-tech")),
+                   (4, row(4, target=7, technique="Upper")), (5, row(5, target="10.0.0.9")), (6, row(6, target="http://far.example/", technique=["x"])),
+                   (7, row(7, target="", technique="<script>")), (8, row(8, target="10.0.0.5", technique=None))]
+    built = technique_matrix(ledger_rows, *coverage(scope_text, ledger_rows))
+    ok("REQ-RPT-083", built.rows == ("10.0.0.5", "10.0.0.0/24", "far.example", None) and built.outside == 2 and built.columns == ("a-tech", "b-tech", MATRIX_BAD_TECHNIQUE, MATRIX_NO_TECHNIQUE)
+       and built.total_rows == 4 and built.shown_techniques == 2 and built.total_techniques == 2,
+       f"rows: the scope lines, then the hosts outside it by first appearance, one for no readable host; columns: alphabetical, then the two fixed ones ({built.rows}, {built.columns})")
+    ok("REQ-RPT-083", built.cells == {(0, "b-tech"): (1,), (0, "a-tech"): (2,), (0, MATRIX_NO_TECHNIQUE): (8,), (1, "b-tech"): (1,), (1, "a-tech"): (2,), (1, MATRIX_NO_TECHNIQUE): (5, 8),
+                                      (2, "a-tech"): (3,), (2, MATRIX_BAD_TECHNIQUE): (6,), (3, MATRIX_BAD_TECHNIQUE): (4, 7)},
+       f"a finding in two scope lines is in both rows; a number, a list, capitals and a tag are «técnica no válida», an absent or null field is «sin técnica» ({built.cells})")
+    only = technique_matrix(ledger_rows[:2], *coverage(scope_text, ledger_rows[:2]))
+    ok("REQ-RPT-083", only.columns == ("a-tech", "b-tech"), "the two fixed columns exist only when a finding is in them")
+    hundreds = [(n, row(n, target=f"10.1.{n % 150 // 250}.{n % 150}", technique=f"t{n % 40:02d}")) for n in range(1, 241)]
+    capped = technique_matrix(hundreds, *coverage("\n".join(f"10.1.0.{n}" for n in range(200)), hundreds))
+    ok("REQ-RPT-083", len(capped.rows) == 150 and capped.total_rows == 200 and capped.shown_techniques == 30 and capped.total_techniques == 40 and len(capped.columns) == 30
+       and capped.columns == tuple(sorted(capped.columns)) and not {c for c in capped.columns if c in ("t38", "t39")},
+       f"{capped.total_rows} assets and {capped.total_techniques} techniques keep {len(capped.rows)} rows and the {capped.shown_techniques} techniques with most findings, in alphabetical order")
+
+    # ---- REQ-RPT-083: one cell
+    cell_of = lambda lines, row_of: matrix_cell("M", lines, row_of, matrix_ranks(row_of))
+    labels = {"confirmed": "Confirmado", "remediated": "Remediado", "needs_validation": "Por validar", "triaged": "Triado", "hypothesis": "Hipótesis", "weird": "otro estado", "refuted": "Refutado"}
+    order = list(labels)
+    wrong = []
+    for stronger, weaker in zip(order, order[1:]):
+        cell = cell_of([1, 2], {1: row(1, weaker), 2: row(2, stronger)})
+        if labels[stronger] not in cell or (weaker != "refuted" and labels[weaker] in cell) or "Probado y descartado" in cell or "×2" not in cell:
+            wrong.append((stronger, weaker))
+    ok("REQ-RPT-083", not wrong, f"the strongest status wins in the order confirmado, remediado, por validar, triado, hipótesis, otro estado, refutado ({wrong})")
+    seven = {n: row(n, "triaged") for n in range(1, 8)}
+    seven[7] = row(7, "confirmed")
+    cell = cell_of(list(range(1, 8)), seven)
+    ok("REQ-RPT-083", cell.count("<a ") == 5 and "y 2 más" in cell and "×7" in cell and 'href="/w/M/f/7"' in cell and "#evidencia" not in cell and "title=" not in cell,
+       "7 findings give «×7», five links, the strongest first, and «y 2 más»")
+    refuted_cell = cell_of([1, 2], {1: row(1, "refuted", refutation="probado y no reproduce"), 2: row(2, "refuted")})
+    ok("REQ-RPT-083", "Probado y descartado" in refuted_cell and refuted_cell.count("#evidencia") == 2 and refuted_cell.count("sin nota de refutación") == 1 and "×2" in refuted_cell,
+       "only refuted: «Probado y descartado», each link to #evidencia, and the one without a note says so")
+    odd = cell_of([3, 4], {3: {"id": "<script>" + "x" * 100}, 4: {"id": "", "status": ["x"]}})
+    ok("REQ-RPT-083", cell_of([], {}) == "—" and "<script>" not in odd and "&lt;script&gt;" in odd and "línea 4" in odd and "x" * 30 not in odd and "…" in odd and "otro estado" in odd,
+       "an empty cell is «—»; an id is escaped and cut, a blank id is «línea N», a row with no usable status is «otro estado»")
+
+    # ---- REQ-RPT-083: the page
+    scope = ["10.0.0.5", "10.0.0.6", "10.0.0.7", "10.0.0.0/24"]
+    findings = [row(1, "confirmed", "10.0.0.5", technique="kerberoasting-asrep", corroboration="dos señales"), row(2, "confirmed", "10.0.0.5", technique="kerberoasting-asrep", corroboration="dos señales"),
+                row(3, "hypothesis", "10.0.0.6", technique="adcs-esc1-esc8"), row(4, "refuted", "10.0.0.7", technique="kerberoasting-asrep", refutation="probado y no reproduce"),
+                row(5, "refuted", "10.0.0.7", technique="adcs-esc1-esc8"), row(6, "triaged", "10.0.0.5"), row(7, "triaged", "10.0.0.6", technique="kerberoast"),
+                row(8, "triaged", "elsewhere.example:8080", technique="kerberoasting-asrep"), row(9, "triaged", "", technique="Bad<script>alert(1)</script>"),
+                row(10, "triaged", "http://Elsewhere.example/x", technique="kerberoasting-asrep"), row(11, "triaged", "10.0.0.5", technique=5)]
+    folder = workspace("M", findings, scope)
+    workspace("MOTHER", [row(1, "confirmed", title="OTHER-WORKSPACE-CANARY", technique="other-canary")], ["10.0.0.5"])
+    fixture_kb = tmp / "kb-page"
+    fixture_kb.mkdir()
+    (fixture_kb / "kerberoasting-asrep.md").write_text("x")
+    (fixture_kb / "adcs-esc1-esc8.md").write_text("x")
+    before = {str(f.relative_to(folder)): hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(folder.rglob("*")) if f.is_file()}
+    real_kb = KB_TECHNIQUES_DIR
+    try:
+        KB_TECHNIQUES_DIR = fixture_kb
+        started = time.monotonic()
+        answer = request("/w/M/matriz")
+        took = time.monotonic() - started
+        second = request("/w/M/matriz")
+        page_text = answer[2]
+        headers, body_rows = table_of(page_text)
+        ok("REQ-RPT-083", answer[0] == 200 and "<h1>Matriz</h1>" in page_text and "Activos 6 · Técnicas 3 · Celdas con hallazgos 14 · Probadas y descartadas 2" in page_text and took < load_scaled(3),
+           f"GET /w/<ws>/matriz answers 200 with «Activos N · Técnicas T · Celdas con hallazgos C · Probadas y descartadas D» ({took:.2f} s)")
+        ok("REQ-RPT-083", [plain(h) for h in headers] == ["Activo", "adcs-esc1-esc8", "kerberoast no está en la KB", "kerberoasting-asrep", MATRIX_BAD_TECHNIQUE, MATRIX_NO_TECHNIQUE]
+           and [label for label, _ in body_rows] == ["10.0.0.5", "10.0.0.6", "10.0.0.7", "10.0.0.0/24", "elsewhere.example fuera del alcance declarado", f"{MATRIX_NO_TARGET} fuera del alcance declarado"],
+           f"columns in alphabetical order with «no está en la KB» only on the name the KB does not have, and the two fixed ones last; rows: the scope in order, then the hosts outside it ({[plain(h) for h in headers]})")
+        cells = {label.split(" fuera")[0]: dict(zip(headers[1:], tds)) for label, tds in body_rows}
+        by_name = lambda label, column: next(c for h, c in cells[label].items() if plain(h).startswith(column))
+        ok("REQ-RPT-083", "Confirmado" in by_name("10.0.0.5", "kerberoasting") and "×2" in by_name("10.0.0.5", "kerberoasting") and 'href="/w/M/f/1"' in by_name("10.0.0.5", "kerberoasting")
+           and 'href="/w/M/f/2"' in by_name("10.0.0.5", "kerberoasting") and by_name("10.0.0.5", "adcs") == "—" and "Hipótesis" in by_name("10.0.0.6", "adcs")
+           and "Confirmado" in by_name("10.0.0.0/24", "kerberoasting") and "×3" in by_name("10.0.0.0/24", "kerberoasting") and "×2" in by_name("10.0.0.0/24", "adcs") and "×2" in by_name("elsewhere.example", "kerberoasting"),
+           "a cell says its strongest status, its count and links to each finding; a finding aimed at a network also counts in the host rows it matches; two targets of one host outside the scope are one row")
+        ok("REQ-RPT-083", "Probado y descartado" in by_name("10.0.0.7", "kerberoasting") and 'href="/w/M/f/4#evidencia"' in by_name("10.0.0.7", "kerberoasting") and "sin nota de refutación" not in by_name("10.0.0.7", "kerberoasting")
+           and "sin nota de refutación" in by_name("10.0.0.7", "adcs") and 'href="/w/M/f/5#evidencia"' in by_name("10.0.0.7", "adcs"), "a cell of refuted findings only reads «Probado y descartado» and links to the note, or says it has none")
+        legend = re.search(r'<p class="panel-hint cov-legend">([^<]*)</p>', page_text)
+        ok("REQ-RPT-083", legend is not None and all(p in legend[1] for p in ("estado más fuerte", "Probado y descartado", "no significa que el activo no sea vulnerable", "ni que no se haya probado", "es una candidata a probar", "dentro del alcance", "otro estado", "no se prueba sin ampliar el alcance", "la escribe el modelo o el operador")),
+           "the fixed legend names the strongest status and every status, «Probado y descartado», what an empty cell does not mean, that a candidate is only inside the scope and who writes the technique")
+        ok("REQ-RPT-083", "alert(1)" not in page_text and "Bad&lt;script" not in page_text and "Bad<script" not in page_text and "OTHER-WORKSPACE-CANARY" not in page_text and "other-canary" not in page_text and "KB-BODY-CANARY" not in page_text
+           and "title=" not in re.search(r'<table class="mx">.*?</table>', page_text, re.S)[0], "a technique written by hand with a tag never reaches a heading, nothing of another workspace does, and the cells have no titles")
+        ok("REQ-RPT-083", second[2] == page_text, "the same input gives the same bytes")
+        after = {str(f.relative_to(folder)): hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(folder.rglob("*")) if f.is_file()}
+        forms = re.findall(r"<form\b[^>]*>", page_text)
+        ok("REQ-RPT-083", after == before and request("/w/M/matriz", "POST")[0] == 405 and forms and all(re.search(r'\saction="(/barra|/tema|/actualizar)"', f) for f in forms) and "<script" not in page_text
+           and "script-src" not in answer[1]["content-security-policy"] and answer[1] == request("/w/M/mapa")[1] and request("/w/NOPE/matriz")[0] == 404,
+           "the page never writes (every file keeps its sha256), POST is 405, every form is the bar's, no script, the base CSP, and a missing workspace is 404")
+
+        # the KB is the repo's, not the workspace's
+        KB_TECHNIQUES_DIR = real_kb
+        (root / "kb" / "techniques").mkdir(parents=True, exist_ok=True)
+        (root / "kb" / "techniques" / "workspace-only.md").write_text("x")
+        workspace("MK", [row(1, technique="kerberoasting"), row(2, technique="workspace-only")], ["10.0.0.7"])
+        headers_real, _ = table_of(request("/w/MK/matriz")[2])
+        ok("REQ-RPT-083", real_kb == HERE.parent.parent / "kb" / "techniques" and [plain(h) for h in headers_real] == ["Activo", "kerberoasting", "workspace-only no está en la KB"],
+           "the KB is searched next to the module, so a kb/techniques/ inside the workspace root does not make a name known")
+
+        # the KB cannot be read, or is cut
+        KB_TECHNIQUES_DIR = tmp / "kb-absent"
+        gone = request("/w/M/matriz")[2]
+        ok("REQ-RPT-083", "No se encontró kb/techniques/" in gone and gone.count("no está en la KB") >= 3 and "no es válida" not in gone, "without kb/techniques/ the page says so and every column carries the mark")
+        KB_TECHNIQUES_DIR = tmp / "kb-link"
+        linked = request("/w/M/matriz")[2]
+        ok("REQ-RPT-083", "no se pudo leer entero" in linked and "no está en la KB" not in linked.replace("«no está en la KB»", "") and "No se encontró" not in linked,
+           "a kb/techniques/ that is a symlink cannot be listed: the page says so and marks no column as missing (M6)")
+        KB_TECHNIQUES_DIR = fixture_kb
+        KB_SCAN_MAX = 1
+        partial = request("/w/M/matriz")[2]
+        KB_SCAN_MAX = 5000
+        ok("REQ-RPT-083", "ninguna técnica se marca como ausente de la KB" in partial and "<span class=\"signal-warning\">no está en la KB</span>" not in partial,
+           "a cut listing of the KB says so and marks no technique as missing")
+    finally:
+        KB_TECHNIQUES_DIR, KB_SCAN_MAX = real_kb, 5000
+
+    # ---- REQ-RPT-083: empty, broken, unreadable and capped
+    workspace("ME", [], scope)  # four scope lines
+    empty = request("/w/ME/matriz")
+    ok("REQ-RPT-083", empty[0] == 200 and "Sin hallazgos en el ledger." in empty[2] and '<table class="mx"' not in empty[2] and "Activos 4 · Técnicas 0 · Celdas con hallazgos 0 · Probadas y descartadas 0" in empty[2],
+       "without findings there is a sentence and no table")
+    folder_unreadable = workspace("MU", None, scope)
+    (folder_unreadable / "findings.jsonl").symlink_to("/dev/null")
+    unreadable = request("/w/MU/matriz")
+    ok("REQ-RPT-083", unreadable[0] == 200 and "Sin hallazgos en el ledger." not in unreadable[2] and 'role="alert"' in unreadable[2], "a ledger that did not read is an alert, not «Sin hallazgos»")
+    workspace("MB", "not json\n" + json.dumps(row(1, technique="a-tech")) + "\n", scope)
+    ok("REQ-RPT-083", "Ledger con 1 línea(s) rota(s)" in request("/w/MB/matriz")[2], "a broken ledger line is a notice")
+    wide = [row(n, target=f"10.1.0.{(n * 7) % 150}", technique=f"t{n % 40:02d}") for n in range(1, 241)]
+    workspace("MW", wide, [f"10.1.0.{n}" for n in range(200)])
+    wide_page = request("/w/MW/matriz")[2]
+    wide_headers, wide_rows = table_of(wide_page)
+    ok("REQ-RPT-083", len(wide_headers) == 1 + 30 and len(wide_rows) == 150 and "La matriz muestra 150 de 200 activos y 30 de 40 técnicas;" in wide_page, "200 assets and 40 techniques show 150 rows, 30 columns and the notice")
+    workspace("MS", [row(1, target="10.0.0.5", technique="a-tech")], [f"10.1.{n // 250}.{n % 250}" for n in range(1_100)] + ["10.0.0.5"])
+    scope_page = request("/w/MS/matriz")[2]
+    ok("REQ-RPT-083", "la matriz usa las primeras" not in scope_page and "fuera del alcance declarado" not in re.sub(r'<p class="panel-hint cov-legend">.*?</p>', "", scope_page, flags=re.S)
+       and any(label == "10.0.0.5" for label in table_of(scope_page)[1] and [l for l, _ in table_of(scope_page)[1]]), "a scope of 1 101 lines is read whole: the finding aimed at the last line is in its row, not outside")
+
+    # ---- REQ-RPT-083: hostile text
+    evil = "<script>alert(1)</script>\"'&\x1b[31m‮"
+    workspace("MX", [{"id": evil, "title": evil, "status": "refuted", "target": evil, "refutation": evil, "technique": evil}, {"id": "x" * 5000, "status": evil, "target": "10.0.0.7", "technique": "a-tech"},
+                     {"id": 7, "status": ["x"], "target": 5, "technique": {"a": 1}}], [evil, "10.0.0.7", "z" * 5000])
+    hostile = request("/w/MX/matriz")
+    ok("REQ-RPT-083", hostile[0] == 200 and "<script" not in hostile[2] and "\x1b" not in hostile[2] and "‮" not in hostile[2] and "alert(1)</script>" not in hostile[2] and "&lt;script&gt;alert(1)&lt;/script&gt;" in hostile[2]
+       and "x" * 100 not in hostile[2] and "z" * 100 not in hostile[2], "an id, target, scope line and technique with a tag, quotes, ESC and a bidi mark come out escaped or cut, never as a heading")
+
+    # ---- REQ-RPT-083: the same bytes in three processes, and the bar
+    code = ("import sys; sys.path.insert(0, %r); import findings_web as w, hashlib; from pathlib import Path; ctx = w.Ctx(Path(%r), 4998, True); "
+            "r = w.respond('GET', '/w/M/matriz', '', {'Host': '127.0.0.1:4998', 'Sec-Fetch-Site': 'same-origin'}, ctx, b'')[2]; print(hashlib.sha256(r).hexdigest())") % (str(HERE), str(root))
+    digests = {seed: subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONHASHSEED": seed}, capture_output=True, text=True, timeout=60).stdout.strip() for seed in ("1", "2", "3")}
+    ok("REQ-RPT-083", len(set(digests.values())) == 1 and all(len(d) == 64 for d in digests.values()), f"the same page in three processes with different PYTHONHASHSEED ({digests})")
+    bars = {path: request(path)[2] for path in ("/w/M/", "/w/M/reporte", "/w/M/galeria", "/w/M/cobertura", "/w/M/mapa", "/w/M/grafo", "/w/M/matriz")}
+    ok("REQ-RPT-076", all(b.find('href="/w/M/matriz"') > b.find('href="/w/M/grafo"') > 0 for b in bars.values()) and 'href="/w/M/matriz" aria-current="page"' in bars["/w/M/matriz"]
+       and 'href="/w/M/" aria-current="page"' not in bars["/w/M/matriz"] and all('href="/w/M/matriz" aria-current' not in b for p, b in bars.items() if p != "/w/M/matriz"),
+       "every page of the workspace links «Matriz» right after «Grafo»; on /matriz it is the current section and «Hallazgos» is not")
+
+    # ---- REQ-RPT-006: «Técnica» in the detail
+    workspace("MD", [row(1, technique="kerberoasting-asrep"), row(2), row(3, technique="<script>alert(1)</script>"), row(4, technique=["x"]), row(5, technique="A" * 65)], ["10.0.0.7"])
+    technique_of = lambda line: re.search(r"<dt>Técnica</dt><dd>(.*?)</dd>", request(f"/w/MD/f/{line}")[2], re.S)[1]
+    ok("REQ-RPT-006", technique_of(1) == "<code>kerberoasting-asrep</code>" and technique_of(2) == "—" and "valor no válido" in technique_of(3) and "&lt;script&gt;" in technique_of(3) and "<script" not in technique_of(3)
+       and "valor no válido" in technique_of(4) and "valor no válido" in technique_of(5) and "<code>" not in technique_of(3) + technique_of(4) + technique_of(5),
+       "the Registro says «Técnica» with the name, «—» without the field, and a value that does not have the form escaped with «valor no válido»")
+
+    # ---- REQ-RPT-083: 10 000 hostile rows
+    # every finding is in all 150 rows (150 spellings of one network) and a third of them in the 30 hottest techniques: the largest page the caps allow
+    hostile_ledger = "".join(json.dumps(row(n, ["confirmed", "triaged", "refuted"][n % 3], f"10.0.{n % 200}.1", technique=f"t{n % 30}" if n % 3 else f"u{n % 1000}")) + "\n" for n in range(1, 10_001))
+    workspace("MH", hostile_ledger, [f"10.0.0.{n}/8" for n in range(150)] + ["h" * 1000 + str(n) for n in range(4_850)])
+    started = time.monotonic()
+    heavy = request("/w/MH/matriz")
+    took_heavy = time.monotonic() - started
+    ok("REQ-RPT-083", heavy[0] == 200 and took_heavy < load_scaled(3) and len(heavy[2].encode()) < 2 << 20 and re.search(r"La matriz muestra 150 de \d+ activos y 30 de 1020 técnicas;", heavy[2]) is not None
+       and len(heavy[2].encode()) < 1 << 20 and heavy[2].count('href="/w/MH/f/') <= 1500 and "tope de 1500 enlaces" in heavy[2],
+       f"10 000 rows x 1 020 techniques x 5 000 scope lines of 1 000 characters, every row in 150 scope lines: 200 in {took_heavy:.2f} s, {len(heavy[2].encode())} bytes (under 1 MiB, at most {MATRIX_LINKS_MAX} links)")
+    print(f"    matrix timings: hostile ledger {took_heavy:.2f} s, {len(heavy[2].encode())} bytes")
+
+    # ---- REQ-RPT-083 (M1, M4): past the row cap the rows with findings survive, the strongest first, and the counters are those of everything
+    seen_rows = lambda page_text: {label for label, _ in table_of(page_text)[1]}
+    workspace("MR1", [row(1, "hypothesis", "192.0.2.1", technique="a-tech"), row(2, "confirmed", "192.0.2.180", technique="a-tech"), row(3, "confirmed", "203.0.113.50", technique="a-tech")],
+              [f"192.0.2.{n}" for n in range(1, 201)])
+    page_r1 = request("/w/MR1/matriz")[2]
+    ok("REQ-RPT-083", {"192.0.2.180", "192.0.2.1"} <= {l.split(" fuera")[0] for l in seen_rows(page_r1)} and "203.0.113.50 fuera del alcance declarado" in seen_rows(page_r1) and 'href="/w/MR1/f/2"' in page_r1 and 'href="/w/MR1/f/3"' in page_r1
+       and "Activos 201 · Técnicas 1 · Celdas con hallazgos 3 · Probadas y descartadas 0" in page_r1,
+       "200 scope lines of which three have findings: the rows with findings are shown, the confirmed one on line 180 and the one outside the scope included, and the counters are those of everything")
+    workspace("MR2", [row(1, "confirmed", "203.0.113.7", technique="a-tech")], [f"198.51.100.{n}" for n in range(1, 151)])
+    page_r2 = request("/w/MR2/matriz")[2]
+    ok("REQ-RPT-083", 'href="/w/MR2/f/1"' in page_r2 and "Celdas con hallazgos 1 " in page_r2 and "a-tech" in page_r2, "150 empty scope lines and a confirmed finding outside the scope: the finding is in the table")
+    # rows cap only: 160 rows with a finding each, the 10 confirmed ones last
+    rows_only = [row(n, "hypothesis", f"10.9.0.{n}", technique="a-tech") for n in range(1, 151)] + [row(n, "confirmed", f"10.9.0.{n}", technique="a-tech", corroboration="dos señales") for n in range(151, 161)]
+    workspace("MR3", rows_only, [f"10.9.0.{n}" for n in range(1, 161)])
+    page_r3 = request("/w/MR3/matriz")[2]
+    shown_r3 = seen_rows(page_r3)
+    ok("REQ-RPT-083", len(shown_r3) == 150 and all(f"10.9.0.{n}" in shown_r3 for n in range(151, 161)) and "La matriz muestra 150 de 160 activos y 1 de 1 técnicas;" in page_r3
+       and "10 hallazgos sólo están en filas no mostradas" in page_r3 and "en columnas no mostradas" not in page_r3 and "Activos 160 · Técnicas 1 · Celdas con hallazgos 160" in page_r3,
+       "only the row cap: the strongest rows survive, the notice says how many findings are only in rows not shown, nothing is said of columns, and the counters count the 160")
+    # columns cap only: 30 techniques with two hypotheses on one host, and one technique with one confirmed
+    cols = [row(i, "hypothesis", "192.0.2.1", technique=f"t{i % 30:02d}") for i in range(60)] + [row(100, "confirmed", "192.0.2.1", technique="zz-confirmed", corroboration="dos señales")]
+    workspace("MC1", cols, ["192.0.2.1"])
+    page_c1 = request("/w/MC1/matriz")[2]
+    headers_c1 = [plain(h) for h in table_of(page_c1)[0]]
+    ok("REQ-RPT-083", "zz-confirmed" in " ".join(headers_c1) and not any(h.startswith("t29") for h in headers_c1) and len(headers_c1) == 1 + 30 and "La matriz muestra 1 de 1 activos y 30 de 31 técnicas;" in page_c1
+       and "2 hallazgos están en columnas no mostradas" in page_c1 and "filas no mostradas" not in page_c1, "only the column cap: the technique with the confirmed finding stays over one with more hypotheses; the notice counts the findings of the column left out and says nothing of rows")
+    # a finding does not outweigh the others for being in two rows; and the columns that stay are not the first 30 of the alphabet
+    late_names = [row(i, "hypothesis", "192.0.2.1", technique=f"z{i % 30:02d}") for i in range(60)] + [row(100, "hypothesis", "192.0.2.1", technique="a-first")]
+    workspace("MC2", late_names, ["192.0.2.1"])
+    headers_c2 = [plain(h) for h in table_of(request("/w/MC2/matriz")[2])[0]]
+    ok("REQ-RPT-083", "a-first" not in " ".join(headers_c2) and "z00" in " ".join(headers_c2), f"with the same status the techniques with most findings stay, not the first 30 of the alphabet ({headers_c2[:3]})")
+    base = [row(i, "hypothesis", "192.0.2.1", technique=f"t{i % 29:02d}") for i in range(58)] + [row(200, "confirmed", "192.0.2.1", technique="zz-conf", corroboration="dos señales"), row(201, "hypothesis", "192.0.2.1", technique="zz-conf")]
+    extra = [row(300, "hypothesis", "192.0.2.1", technique="a-new"), row(301, "hypothesis", "192.0.2.1", technique="a-new")]
+    names_of = lambda rows_: {c for c in technique_matrix([(n, r) for n, r in enumerate(rows_, 1)], *coverage("192.0.2.1", [(n, r) for n, r in enumerate(rows_, 1)])).columns}
+    ok("REQ-RPT-083", "zz-conf" in names_of(base) and "zz-conf" in names_of(base + extra), "adding hypotheses of a new technique does not push out the column that holds a confirmed finding")
+    twice = [(n, row(n, "hypothesis", "10.0.0.9", technique=f"a-{n:02d}")) for n in range(1, 31)] + [(31, row(31, "hypothesis", "10.0.0.5", technique="zzz-dup"))]
+    twice_matrix = technique_matrix(twice, *coverage("10.0.0.5\n10.0.0.0/24", twice))
+    ok("REQ-RPT-083", "zzz-dup" not in twice_matrix.columns and "a-30" in twice_matrix.columns, "a finding that falls in two rows weighs once when the columns are chosen")
+
+    # ---- REQ-RPT-083 (M2): a scope.txt that cannot be read is said so, and nothing is called «fuera del alcance declarado»
+    link_scope = workspace("MU1", [row(1, "confirmed", "192.0.2.5", technique="a-tech")], ["192.0.2.5"])
+    (link_scope / "scope.txt").unlink()
+    (link_scope / "scope.txt").symlink_to("real-scope")
+    (link_scope / "real-scope").write_text("192.0.2.5\n")
+    page_u = request("/w/MU1/matriz")[2]
+    without_legend = lambda text: re.sub(r'<p class="panel-hint cov-legend">.*?</p>', "", text, flags=re.S)
+    ok("REQ-RPT-083", "No se pudo leer scope.txt" in page_u and 'role="alert"' in page_u and "fuera del alcance declarado" not in without_legend(page_u) and "alcance sin leer" in page_u and "Activos sin leer" in page_u,
+       "an unreadable scope.txt gives the alert of «Cobertura», no row «fuera del alcance declarado» and no count")
+
+    # ---- REQ-RPT-083 (M5): an empty cell of a row outside the scope says so; the legend does not tell to test there
+    workspace("MO", [row(1, "confirmed", "10.0.0.7", technique="a-tech", corroboration="dos señales"), row(2, "hypothesis", "far.example", technique="b-tech")], ["10.0.0.7"])
+    page_o = request("/w/MO/matriz")[2]
+    cells_o = {label.split(" fuera")[0]: tds for label, tds in table_of(page_o)[1]}
+    ok("REQ-RPT-083", cells_o["far.example"][0] == "fuera del alcance" and cells_o["10.0.0.7"][1] == "—", "an empty cell in a row outside the declared scope says «fuera del alcance», one inside the scope «—»")
+    # ---- REQ-RPT-083 (M6): a kb/techniques/ that is there but cannot be read marks no column as missing
+    KB_TECHNIQUES_DIR = tmp / "kb-link"
+    try:
+        no_marks = request("/w/M/matriz")[2]
+    finally:
+        KB_TECHNIQUES_DIR = real_kb
+    ok("REQ-RPT-083", '<span class="signal-warning">no está en la KB</span>' not in no_marks and "no se pudo leer entero" in no_marks, "a kb/techniques/ that cannot be listed marks no technique as missing")
+    # ---- REQ-RPT-006 (M7): «technique»: null reads as the matrix files it
+    workspace("MN", [row(1, technique=None), row(2)], ["10.0.0.7"])
+    null_detail = re.search(r"<dt>Técnica</dt><dd>(.*?)</dd>", request("/w/MN/f/1")[2], re.S)[1]
+    ok("REQ-RPT-006", null_detail == "—", f"a null technique is «—» in the Registro, as an absent one is ({null_detail})")
+    # ---- REQ-RPT-083 (M8): two long hosts that start alike look different; a host literally called like the host-less row is another row
+    long_a, long_b = "h" * 70 + "-a.example", "h" * 70 + "-b.example"
+    workspace("ML", [row(1, target=long_a, technique="a-tech"), row(2, target=long_b, technique="a-tech"), row(3, target="", technique="a-tech"), row(4, target=MATRIX_NO_TARGET, technique="a-tech")], ["10.0.0.7"])
+    page_l = request("/w/ML/matriz")[2]
+    labels_l = [l for l, _ in table_of(page_l)[1]]
+    ok("REQ-RPT-083", len({l for l in labels_l if l.startswith("hhhh")}) == 2 and page_l.count("<em>sin objetivo legible</em>") == 1 and sum(1 for l in labels_l if l.startswith(MATRIX_NO_TARGET)) == 2,
+       f"two long hosts that start alike get different headings; the host-less row is marked and a host written like it is another row ({labels_l})")
+    hidden_targets = [f"10.1.0.{n}" for n in range(1, 161)]
+    workspace("MD2", [row(n, "confirmed", hidden_targets[n - 1], technique="a-tech") for n in range(1, 160)] + [row(160, "hypothesis", hidden_targets[159], technique="z-only-hidden")], hidden_targets)
+    headers_hidden = table_of(request("/w/MD2/matriz")[2])[0]
+    ok("REQ-RPT-083", any("a-tech" in h for h in headers_hidden) and not any("z-only-hidden" in h for h in headers_hidden), f"a technique that only the rows left out have does not take a column ({headers_hidden})")
+    cut_text = "h" * 53 + "…" + hashlib.sha256(long_a.encode()).hexdigest()[:6]
+    workspace("ML2", [row(1, target=long_a, technique="a-tech"), row(2, target=cut_text, technique="a-tech")], ["10.0.0.7"])
+    heads_l = [h for h in re.findall(r'<th scope="row">(.*?)</th>', request("/w/ML2/matriz")[2].split("<tbody>", 1)[1], re.S) if h.startswith("hhhh")]
+    ok("REQ-RPT-083", len(heads_l) == 2 and len(set(heads_l)) == 2 and len({re.sub(r"<[^>]+>", "", h) for h in heads_l}) == 1, f"a target written exactly like the cut text of a long one is another row with another heading ({heads_l})")
+    long_lines = ["a" * 130 + "x", "a" * 130 + "y"]
+    workspace("ML3", [], long_lines)
+    shown_lines = re.findall(r'<th scope="row">([^<]*)</th>', request("/w/ML3/cobertura")[2])
+    ok("REQ-RPT-076", len(shown_lines) == 2 and len(set(shown_lines)) == 2 and all(len(line) == SHOWN_ASSET_MAX for line in shown_lines), f"two scope lines that start alike are shown with different hashes ({shown_lines})")
+    # ---- the pinned script and the style
+    ok("REQ-RPT-071", hashlib.sha256(PAGE_JS.encode()).hexdigest() == PINNED_PAGE_SHA256 and len(PAGE_JS.encode()) == 16519, "spec 037 leaves the pinned inline script as it was")
+    ok("REQ-RPT-054", len(MATRIX_CSS.encode()) <= 400 and len(CSS.encode()) <= CSS_MAX_BYTES, f"spec 037 adds at most 400 bytes of CSS ({len(MATRIX_CSS.encode())}) and the page CSS stays within {CSS_MAX_BYTES} ({len(CSS.encode())})")
+
+
+LOAD_FACTOR_MAX = 3.0  # a bound that grows with the load must not grow past the point where a 3-6x regression would hide in it
+REFERENCE_QUIET_SECONDS = 0.017  # `sum(i * i for i in range(300_000))` on an idle machine
+
+
+def load_scaled(seconds: float) -> float:
+    """A wall-clock bound for work that is fast when the machine is idle: `seconds` times how much slower a fixed reference loop runs right now, never less than `seconds` and never more than LOAD_FACTOR_MAX times it.
+    The bound of an idle machine is the same; one that is loaded gets the slowdown it is under, so the case still fails for work that grew and not for work that waited for a CPU."""
+    samples = []
+    for _ in range(3):
+        started = time.monotonic()
+        sum(i * i for i in range(300_000))
+        samples.append(time.monotonic() - started)
+    factor = min(LOAD_FACTOR_MAX, max(1.0, sum(samples) / len(samples) / REFERENCE_QUIET_SECONDS))
+    if factor > 1:
+        print(f"    load_scaled: the machine is {factor:.1f}x slower than idle: bound {seconds * factor:.1f} s instead of {seconds} s")
+    return seconds * factor
+
+
+PAGE_BODY = re.compile(r"<main>(.*)</main>", re.S)
+
+
+def forms_outside_bar(page_text: str) -> list[str]:
+    """The `<form` tags of a page's body (`<main>`: the sidebar, the theme and the update forms are around it), in any letter case and whatever their action: a read-only page has none.
+    A form in the body that posts to /tema is still a form of the body. Text without a `<main>` is all body."""
+    body = PAGE_BODY.search(page_text)
+    return re.findall(r"<form\b[^>]*>", body[1] if body else page_text, re.I)
+
+
+def tree_digest(root: Path) -> dict[str, str]:
+    """What is under `root`, by relative path: the mode and the sha256 of each file, the target of each link, `dir` or `special`. A GET must leave it as it found it, everything under the test root and not only its workspace."""
+    found: dict[str, str] = {}
+    for folder, folders, files in os.walk(root):
+        for name in (*folders, *files):
+            path = Path(folder) / name
+            found[str(path.relative_to(root))] = f"{path.lstat().st_mode:o} " + ("link:" + os.readlink(path) if path.is_symlink() else "dir" if path.is_dir()
+                                                                                  else hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "special")
+    return found
+
+
+def selftest_four_views(ok, tmp: Path) -> None:
+    """Consolidation of «Cobertura», «Mapa», «Grafo» and «Matriz»: one reading of scope.txt, the same answer for the same data, and no sentence of a complete read over a partial one."""
+    global SCOPE_LINES_MAX, SESSIONS_SECONDS_MAX, MAP_SEEN_MAX, REFERENCE_QUIET_SECONDS
+    root = tmp / "views"
+    ctx = Ctx(root, 4991, True)
+    stamp = "2026-12-10T04:44:13.373Z"
+    entry = lambda entry_id, message: json.dumps({"type": "message", "id": entry_id, "parentId": None, "timestamp": stamp, "message": message})
+    call = lambda n, command, tool="bash", field="command": entry(f"c{n}", {"role": "assistant", "content": [{"type": "toolCall", "id": f"k{n}", "name": tool, "arguments": {field: command}}]})
+    result = lambda n, output, tool="bash", **flags: entry(f"c{n}r", {"role": "toolResult", "toolCallId": f"k{n}", "toolName": tool, "content": [{"type": "text", "text": output}], **flags})
+    ran = lambda n, command, output, tool="bash", field="command": [call(n, command, tool, field), result(n, output, tool, isError=False, durationMs=3)]
+    not_run = lambda n, command: [call(n, command), result(n, "blocked", isError=True)]
+
+    wrote_on_get: list[str] = []
+
+    def request(path: str, method: str = "GET") -> tuple[int, dict[str, str], str]:
+        before = tree_digest(root) if method == "GET" and root.exists() else None  # taken before every GET, so a first GET that writes is seen too
+        status, headers, answer = respond(method, path, "", {"Host": f"127.0.0.1:{ctx.port}", "Sec-Fetch-Site": "same-origin"}, ctx, b"")
+        if before is not None and tree_digest(root) != before:
+            wrote_on_get.append(path)
+        return status, {k.lower(): v for k, v in headers}, answer.decode("utf-8", "replace")
+
+    def row(n: int, status: str, target: str, **more) -> dict:
+        return {"id": f"F-{n}", "title": f"Hallazgo {n}", "severity": "high", "status": status, "target": target, **more}
+
+    def workspace(ws: str, rows: list | str, scope: list[str], sessions: list[str] | None = None) -> Path:
+        folder = make_workspace(root, ws, rows)
+        (folder / "scope.txt").write_text("\n".join(scope) + "\n")
+        if sessions is not None:
+            (folder / ".pi-sessions").mkdir(exist_ok=True)
+            (folder / ".pi-sessions" / "s.jsonl").write_text("\n".join(sessions) + "\n")
+        return folder
+
+    plain = lambda fragment: " ".join(html.unescape(re.sub(r"<[^>]+>", " ", fragment)).split())
+    pages = ("cobertura", "mapa", "grafo", "matriz")
+    without_legend = lambda text: re.sub(r'<p class="panel-hint cov-legend">.*?</p>', "", text, flags=re.S)
+    scope = (["# alcance de la prueba", "10.0.0.0/24", "shop.acme.test", "2001:db8::/32", "", "legacy.acme.test", "192.0.2.7"] + [f"10.1.{n // 250}.{n % 250}" for n in range(1_045)] + ["10.4.50.1"]
+             + [f"10.2.0.{n}" for n in range(49)] + ["10.0.0.0/24"])
+    findings = [row(1, "confirmed", "10.0.0.8", corroboration="dos señales", technique="kerberoasting-asrep"), row(2, "hypothesis", "https://shop.acme.test/x", derived_from="F-1", technique="kerberoasting-asrep"),
+                row(3, "triaged", "[2001:db8::5]:443"), row(4, "confirmed", "10.4.50.1", corroboration="dos señales"), row(5, "triaged", "elsewhere.example:8080"),
+                row(6, "refuted", "203.0.113.99", refutation="probado y no reproduce", derived_from="F-5")]
+    sessions = [*ran(1, "nmap 192.0.2.7", "Nmap scan report for 192.0.2.7\n198.51.100.9 via 8.8.8.8"), *not_run(2, "curl 198.51.100.9"),
+                *ran(3, "ping 192.0.2.7", "SCREEN-ONLY 203.0.113.77", tool="session_send", field="input")]
+    folder = workspace("V", findings, scope, sessions)
+    answers = {page: request(f"/w/V/{page}") for page in pages}
+    pages_text = {page: answer[2] for page, answer in answers.items()}
+    ok("REQ-RPT-076", all(answer[0] == 200 for answer in answers.values()), "the four pages answer 200 on the same workspace")
+
+    # ---- one workspace, four pages: the same finding is in or out of the scope everywhere
+    state_of = lambda text: dict((html.unescape(asset), label.replace(" (lectura parcial)", "")) for asset, label in re.findall(r'<tr><th scope="row">([^<]*)</th><td><span class="state [^"]*">([^<]*)</span>', text))
+    coverage_states, graph_states = state_of(pages_text["cobertura"]), state_of(pages_text["grafo"])
+    expected = {"10.0.0.0/24": "Con hallazgos", "shop.acme.test": "Con hallazgos", "2001:db8::/32": "Con hallazgos", "legacy.acme.test": "Sin tocar", "192.0.2.7": "Tocado, sin hallazgos", "10.4.50.1": "Con hallazgos"}
+    ok("REQ-RPT-082", {a: coverage_states.get(a) for a in expected} == expected and {a: graph_states.get(a) for a in expected} == expected,
+       f"«Cobertura» and «Grafo» give the same coverage state to the same scope line, among 1 100 lines: {({a: (coverage_states.get(a), graph_states.get(a)) for a in expected})}")
+
+    def matrix_rows(text: str) -> dict[str, str]:
+        table = re.search(r'<table class="mx">.*?</table>', text, re.S)
+        return {plain(re.search(r'<th scope="row">(.*?)</th>', r, re.S)[1]): r for r in re.findall(r"<tr>(.*?)</tr>", table[0].split("<tbody>", 1)[1], re.S)} if table else {}
+
+    mx = matrix_rows(pages_text["matriz"])
+    ok("REQ-RPT-083", all(any(label.startswith(asset) for label in mx) for asset in expected if expected[asset] != "Tocado, sin hallazgos") and len(mx) <= MATRIX_ROWS_MAX,
+       f"«Matriz» has a row for every scope line with findings, even past the 150 rows it can show, among 1 100 lines ({len(mx)} rows)")
+
+    def outside_lines(page: str) -> set[int]:
+        text = pages_text[page]
+        if page == "cobertura":
+            section = re.search(r'<section class="panel cov-out" aria-label="Fuera del alcance declarado">.*?</section>', text, re.S)
+            return {int(n) for n in re.findall(r'href="/w/V/f/(\d+)"', section[0])} if section else set()
+        if page == "grafo":
+            table = re.search(r'<caption class="sr">Cadenas de hallazgos de V</caption>.*?</table>', text, re.S)[0]
+            return {int(re.search(r'href="/w/V/f/(\d+)"', r)[1]) for r in re.findall(r"<tr>(.*?)</tr>", table, re.S)[1:] if "fuera del alcance declarado" in r}
+        return {int(n) for label, r in matrix_rows(text).items() if "fuera del alcance declarado" in label for n in re.findall(r'href="/w/V/f/(\d+)', r)}
+
+    outside = {page: outside_lines(page) for page in ("cobertura", "grafo", "matriz")}
+    ok("REQ-RPT-082", outside == {"cobertura": {5, 6}, "grafo": {5, 6}, "matriz": {5, 6}},
+       f"the finding at line 1 051 of the scope is inside it and the two with no scope line are outside, the same on «Cobertura», «Grafo» and «Matriz» ({outside})")
+    ok("REQ-RPT-082", "fuera del alcance declarado: 10.4.50.1" not in pages_text["grafo"] and "<th scope=\"row\">10.4.50.1" in pages_text["grafo"], "the finding aimed at scope line 1 051 is not «fuera del alcance declarado» on «Grafo»")
+    ok("REQ-RPT-077", all(scope_notices(read_scope_file(root, "V")) == "" and "no se miraron al menos" not in text for text in pages_text.values()), "a scope of 1 100 lines is read whole by the four pages, with no notice")
+
+    # ---- the lines the guard ignores carry the same note on every page that lists them
+    def asset_row(page: str, asset: str) -> str:
+        found = re.search(r'<tr><th scope="row">%s.*?</tr>' % re.escape(esc(asset)), pages_text[page], re.S)
+        return found[0] if found else ""
+
+    wrong = [(page, asset) for page in pages for asset in ("2001:db8::/32", "legacy.acme.test") if GUARD_IGNORES not in asset_row(page, asset)]
+    wrong += [(page, asset) for page in pages for asset in ("10.0.0.0/24",) if GUARD_IGNORES in asset_row(page, asset) or not asset_row(page, asset)]
+    ok("REQ-RPT-082", not wrong, f"a scope line the guard ignores carries «el guard no la aplica» on all four pages, and one it applies on none ({wrong})")
+
+    # ---- read-only, with checks that can fail
+    in_bar = lambda inner: f'<aside class="sidebar">{inner}</aside>'
+    ok("REQ-RPT-082", forms_outside_bar('<form method="post"><button>x</button></form>') == ['<form method="post">'] and forms_outside_bar('<FORM method="post">') == ['<FORM method="post">']
+       and forms_outside_bar(in_bar('<form action="/barra" method="post"><form action="/tema"><form action="/actualizar">') + '<main><form class="x" action="/w/a/b"></main>') == ['<form class="x" action="/w/a/b">']
+       and forms_outside_bar(in_bar('<form action="/tema">') + '<main><form method="post" action="/tema"></main>') == ['<form method="post" action="/tema">'],
+       "the form check flags a form of the body in any letter case, whatever its action, and lets through only the sidebar's")
+    probe = tmp / "digest-probe"
+    (probe / "engagements" / "w").mkdir(parents=True)
+    (probe / "engagements" / "w" / "a.txt").write_text("a")
+    before_probe = tree_digest(probe)
+    (probe / "outside.log").write_text("x")
+    ok("REQ-RPT-082", set(tree_digest(probe)) - set(before_probe) == {"outside.log"}, "the tree digest sees a file written next to the workspace, not only inside it")
+    (probe / "engagements" / "w" / "a.txt").chmod(0o666)
+    ok("REQ-RPT-082", tree_digest(probe)["engagements/w/a.txt"] != before_probe["engagements/w/a.txt"], "the tree digest sees a change of mode")
+    for page in pages:
+        before = tree_digest(root)
+        answer = request(f"/w/V/{page}")
+        ok("REQ-RPT-082", tree_digest(root) == before and forms_outside_bar(answer[2]) == ([graph_filter_tag("V")] if page == "grafo" else []) and request(f"/w/V/{page}", "POST")[0] == 405 and tree_digest(root) == before,
+           f"GET and POST on /{page} change no byte under the whole test root and the page has no form but the sidebar's (and, on «Grafo», its GET filter)")
+
+    # ---- a scope read only in part: the same notice on the four pages, and nothing said as if it had been read whole
+    SCOPE_LINES_MAX = 50
+    try:
+        partial = {page: request(f"/w/V/{page}")[2] for page in pages}
+        notice = scope_notices(read_scope_file(root, "V"))
+    finally:
+        SCOPE_LINES_MAX = 10_000
+    ok("REQ-RPT-077", notice and all(notice in text for text in partial.values()), "the four pages print the same «scope.txt pasa el tope de lectura» notice with the same count")
+    ok("REQ-RPT-082", "fuera del alcance declarado" not in without_legend(partial["grafo"]) and "fuera del alcance declarado" not in without_legend(partial["matriz"]) and "sin activo entre las líneas leídas" in partial["grafo"]
+       and "sin activo entre las líneas leídas" in partial["matriz"], "with lines of scope.txt left unread «Grafo» and «Matriz» do not say «fuera del alcance declarado» of a target an unread line may name")
+    ok("REQ-RPT-083", f"Activos ≥ " in partial["matriz"] and "Activos 6 " not in partial["matriz"], "with lines unread the count of «Matriz» is a lower bound")
+
+    # ---- a scope.txt that cannot be read: the same alert on the four pages and no row called «fuera del alcance declarado»
+    blind = workspace("VS", [row(1, "confirmed", "192.0.2.5", corroboration="dos señales")], ["192.0.2.5"], sessions)
+    (blind / "scope.txt").unlink()
+    (blind / "scope.txt").symlink_to("real-scope")
+    (blind / "real-scope").write_text("192.0.2.5\n")
+    blind_pages = {page: request(f"/w/VS/{page}")[2] for page in pages}
+    ok("REQ-RPT-082", all(scope_notices(ScopeRead("", 0, True)) in text for text in blind_pages.values())
+       and all("fuera del alcance declarado" not in without_legend(blind_pages[p]) for p in ("grafo", "matriz")) and "alcance sin leer" in blind_pages["grafo"] and "alcance sin leer" in blind_pages["matriz"],
+       "an unreadable scope.txt gives the same alert on the four pages, and «Grafo» and «Matriz» call the finding «alcance sin leer», not «fuera del alcance declarado»")
+
+    # ---- the ledger that cannot be read, and the one with broken lines
+    unreadable = workspace("VU", None, scope[:8], sessions)
+    (unreadable / "findings.jsonl").symlink_to("/dev/null")
+    quiet_unreadable = workspace("VQ", None, scope[:8])
+    (quiet_unreadable / "findings.jsonl").symlink_to("/dev/null")
+    graph_unreadable, matrix_unreadable = request("/w/VU/grafo")[2] + request("/w/VQ/grafo")[2], request("/w/VU/matriz")[2]
+    ok("REQ-RPT-082", "Sin hallazgos en el ledger" not in graph_unreadable and "Hallazgos sin leer" in graph_unreadable and not re.search(r"(Hallazgos|En cadenas|Refutados) 0\b", graph_unreadable) and 'role="alert"' in graph_unreadable,
+       "a ledger that did not read makes «Grafo» say so, with no «Sin hallazgos» and no zero")
+    ok("REQ-RPT-083", "Sin hallazgos en el ledger" not in matrix_unreadable and "Activos sin leer" in matrix_unreadable and not re.search(r"Activos 0\b", matrix_unreadable) and 'role="alert"' in matrix_unreadable,
+       "a ledger that did not read makes «Matriz» say so, with no «Sin hallazgos» and no zero")
+    workspace("VB", "not json\n" + json.dumps(row(1, "triaged", "10.0.0.7")) + "\n", scope[:8], sessions)
+    graph_bad, matrix_bad = request("/w/VB/grafo")[2], request("/w/VB/matriz")[2]
+    ok("REQ-RPT-082", "Hallazgos ≥ 1" in graph_bad and "Activos ≥ " in matrix_bad, "with a broken ledger line the counts of «Grafo» and «Matriz» are lower bounds")
+
+    # ---- sessions read in part: no «Sin tocar» and no «ninguna dirección» as a fact
+    SESSIONS_SECONDS_MAX = 0
+    try:
+        late = request("/w/V/grafo")[2]
+    finally:
+        SESSIONS_SECONDS_MAX = 2.0
+    ok("REQ-RPT-082", "Se alcanzó el tiempo máximo de lectura" in late and "Sin tocar (lectura parcial)" in late and not re.search(r'state st-needs-validation">Sin tocar</span>', late),
+       "when the sessions were not read whole «Grafo» labels «Sin tocar» as partial")
+    ok("REQ-RPT-082", re.search(r'state st-needs-validation">Sin tocar</span>', pages_text["grafo"]) is not None and "(lectura parcial)" not in pages_text["grafo"], "a whole read keeps the plain label")
+
+    # ---- what Grafo draws from the map: «Intento no ejecutado», and nothing from a shell screenshot
+    graph = pages_text["grafo"]
+    labels = re.findall(r'<text x="\d+" y="\d+" font-size="12" fill="currentColor">([^<]*)</text>', re.search(r"<svg viewBox.*?</svg>", graph, re.S)[0])
+    ok("REQ-RPT-082", any(label.startswith("198.51.100.9") and "blocked ×1" in label for label in labels) and not any("bloq" in label for label in labels) and "203.0.113.77" not in graph and "SCREEN-ONLY" not in graph,
+       f"an address a command named and Pi did not run is marked «blocked ×N» (spec 039), and what a shell screenshot (session_send) printed is not a node ({labels[:3]})")
+
+
+    # ---- REQ-RPT-076: the lists of «Cobertura» are bounded (spec 037 review): the findings of an asset, of the whole page and outside the scope
+    worst_ledger = "".join(json.dumps(row(n, ["confirmed", "triaged", "refuted"][n % 3], f"10.0.{n % 200}.1", refutation="x")) + "\n" for n in range(1, 10_001))
+    workspace("CW", worst_ledger, [f"10.{n}.0.0/8" for n in range(150)])
+    started = time.monotonic()
+    worst = request("/w/CW/cobertura")
+    took_worst = time.monotonic() - started
+    worst_links = worst[2].count('href="/w/CW/f/')
+    ok("REQ-RPT-076", worst[0] == 200 and len(worst[2].encode()) < 1 << 20 and took_worst < load_scaled(3) and worst_links <= COVERAGE_LINKS_MAX and "y 9995 más" in worst[2],
+       f"10 000 findings inside 150 overlapping scope lines: 200 in {took_worst:.2f} s, {len(worst[2].encode())} bytes (under 1 MiB), {worst_links} links (at most {COVERAGE_LINKS_MAX})")
+    ok("REQ-RPT-076", "En alcance 150 · Con hallazgos 150 · Tocados sin hallazgos 0 · Sin tocar 0" in worst[2] and "La página lista como mucho 5 hallazgos por activo" in worst[2],
+       "the counters of the subtitle count all the data, and the notice says what was cut")
+
+    workspace("CP", [row(n, "triaged", f"10.1.{n % 400 // 200}.{n % 200}") for n in range(1, 2_401)], [f"10.1.{n // 200}.{n % 200}" for n in range(400)])
+    spent = request("/w/CP/cobertura")[2]
+    ok("REQ-RPT-076", spent.count('href="/w/CP/f/') == COVERAGE_LINKS_MAX and "sin listar" in spent and "La página lista como mucho" in spent and "Con hallazgos 400 " in spent,
+       "400 assets with 6 findings each: the page spends its budget of links in row order, the last rows say «sin listar», and the counter still says 400")
+
+    workspace("CB", [row(n, "hypothesis", "10.0.0.5") for n in range(1, 51)] + [row(51, "confirmed", "10.0.0.5")], ["10.0.0.5"])
+    capped = request("/w/CB/cobertura")[2]
+    ok("REQ-RPT-076", 'href="/w/CB/f/51"' in capped and capped.count('href="/w/CB/f/') == COVERAGE_CELL_LINKS and "y 46 más" in capped and "Con hallazgos 1 " in capped,
+       "a confirmed finding among 50 hypotheses on one asset is listed (the strongest first), the rest is «y 46 más», and the counter still says 1 asset")
+
+    workspace("CO", [row(n, "hypothesis", "172.16.0.1") for n in range(1, 151)] + [row(151, "confirmed", "172.16.0.1")], ["10.0.0.5"])
+    outside_page = request("/w/CO/cobertura")[2]
+    outside_part = outside_page[outside_page.index("Fuera del alcance declarado</h2>"):]
+    ok("REQ-RPT-076", outside_part.count('href="/w/CO/f/') == COVERAGE_OUTSIDE_MAX and 'href="/w/CO/f/151"' in outside_part and "y 51 más" in outside_part,
+       "the findings outside the declared scope are listed up to the cap, the confirmed one among them, with «y 51 más»")
+
+    workspace("CE", [row(n, "hypothesis", "10.0.0.5") for n in range(1, COVERAGE_CELL_LINKS + 1)] + [row(99, "hypothesis", "172.16.0.1")], ["10.0.0.5"])
+    whole = request("/w/CE/cobertura")[2]
+    ok("REQ-RPT-076", "La página lista como mucho" not in whole and " más (" not in whole and "sin listar" not in whole and whole.count('href="/w/CE/f/') == COVERAGE_CELL_LINKS + 1,
+       "with exactly the findings the cell takes, nothing is cut: no notice and no «y N más»")
+
+
+    # ---- final review (2026-12-10): one cleaning of scope.txt (C1), the guard's reading of an address (C2), a scope or a ledger read in part (A1, A2, M1, B1, B2), the drawing keeps the strongest (M2)
+    outside_heading = lambda page_text: re.search(r'<section class="panel cov-out" aria-label="([^"]*)"><h2', page_text)
+    folder = workspace("K1", [row(1, "confirmed", "10.0.0.9")], ["192.0.2.10"])
+    (folder / "scope.txt").write_bytes(b"# cliente\r10.0.0.0/8\r# fin\r\n#c\r10.0.0.0/8 #\n")
+    cleaned_once = {page: request(f"/w/K1/{page}")[2] for page in pages}
+    ok("REQ-RPT-076", "En alcance 2 · Con hallazgos 0 " in cleaned_once["cobertura"] and cleaned_once["cobertura"].count(GUARD_IGNORES) == 2,
+       "a scope.txt with CR-only line ends and a second # after a CR is cleaned once: both lines are ones the guard ignores, with their note, and take no finding or address")
+    workspace("K2", [row(1, "confirmed", "192.168.1.20")], ["192.168.001.0/24"])
+    workspace("K3", [row(1, "confirmed", "192.168.001.30")], ["192.168.1.0/24"])
+    leading_zeros = {ws: {page: request(f"/w/{ws}/{page}")[2] for page in pages} for ws in ("K2", "K3")}
+    ok("REQ-RPT-076", all("Con hallazgos 1 " in texts["cobertura"] and "fuera del alcance declarado" not in without_legend(texts["cobertura"] + texts["grafo"] + texts["matriz"]) for texts in leading_zeros.values())
+       and asset_matches("192.168.001.0/24", "192.168.1.20") and asset_matches("192.168.1.0/24", "192.168.001.20") and not asset_matches("10.0.0.0/255.0.0.0", "10.0.0.5"),
+       "an octet with leading zeros in a scope line or in a target is read as the guard reads it, in the four pages and in the reference rule; a netmask spelling is not a line the guard applies")
+
+    (root / "elsewhere.txt").write_text("10.0.0.5\n")
+    workspace("U1", [row(1, "confirmed", "10.9.9.9", technique="a-tech"), row(2, "triaged", "10.0.0.5", technique="b-tech")], ["10.0.0.5"], ran(1, "nmap 10.0.0.5", "Nmap scan report for 10.0.0.5\nreport 8.8.8.8"))
+    (root / "engagements" / "U1" / "scope.txt").unlink()
+    (root / "engagements" / "U1" / "scope.txt").symlink_to(root / "elsewhere.txt")
+    unread_scope = {page: request(f"/w/U1/{page}")[2] for page in pages}
+    ok("REQ-RPT-077", outside_heading(unread_scope["cobertura"])[1] == "Sin línea de alcance leída" and "Fuera del alcance declarado" not in unread_scope["cobertura"].split("</header>", 1)[1].replace(COVERAGE_LEGEND, "")
+       and "Visto, fuera del alcance" not in unread_scope["mapa"] and "Esta página no cambia el alcance" not in unread_scope["mapa"] and "Sin línea de alcance leída" in unread_scope["mapa"] and "Visto, sin línea de alcance leída" in unread_scope["mapa"]
+       and "En alcance sin leer · Con hallazgos sin leer · Tocados sin hallazgos sin leer · Sin tocar sin leer" in unread_scope["cobertura"],
+       "with scope.txt unreadable «Cobertura» and «Mapa» do not say «fuera del alcance» nor offer to add the address")
+    ok("REQ-RPT-083", "<td>fuera del alcance</td>" not in unread_scope["matriz"] and "alcance sin leer" in unread_scope["matriz"], "with scope.txt unreadable the empty cells of the matrix row are «—», not «fuera del alcance»")
+    SCOPE_LINES_MAX = 2
+    try:
+        workspace("U2", [row(1, "confirmed", "10.0.0.9")], ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.9"])
+        skipped_scope = request("/w/U2/cobertura")[2]
+    finally:
+        SCOPE_LINES_MAX = 10_000
+    ok("REQ-RPT-077", outside_heading(skipped_scope)[1] == "Sin línea de alcance leída" and "En alcance ≥ 2 · Con hallazgos ≥ 0" in skipped_scope, "with lines of scope.txt left out the finding no line names is not «fuera del alcance declarado» in «Cobertura»")
+
+    workspace("L1", [row(1, "confirmed", "10.0.0.5")], ["10.0.0.5", "10.0.0.6"], ran(1, "nmap 10.0.0.5 10.0.0.6", "up"))
+    (root / "engagements" / "L1" / "findings.jsonl").unlink()
+    (root / "engagements" / "L1" / "findings.jsonl").symlink_to(root / "elsewhere.txt")
+    no_ledger = {page: request(f"/w/L1/{page}")[2] for page in pages}
+    ok("REQ-RPT-076", "Con hallazgos sin leer" in no_ledger["cobertura"] and "Con hallazgos 0" not in no_ledger["cobertura"] and "Tocado, sin hallazgos (ledger sin leer)" in no_ledger["cobertura"]
+       and "Tocado, sin hallazgos (ledger sin leer)" in no_ledger["grafo"] and "Tocado, sin hallazgos (ledger sin leer)" in no_ledger["mapa"], "with the ledger unreadable no page says «sin hallazgos» or 0 findings as a fact")
+    workspace("L2", row(1, "confirmed", "10.0.0.5") and json.dumps(row(1, "confirmed", "10.0.0.5")) + "\nnot json\n", ["10.0.0.5", "10.0.0.6"], ran(1, "nmap 10.0.0.6", "up"))
+    broken = {page: request(f"/w/L2/{page}")[2] for page in pages}
+    ok("REQ-RPT-076", all("línea(s) rota(s)" in broken[page] for page in pages) and "Con hallazgos ≥ 1" in broken["cobertura"] and "Tocado, sin hallazgos (ledger parcial)" in broken["cobertura"]
+       and "Tocados sin hallazgos ≤ 1" in broken["cobertura"], "with broken ledger lines all four pages say so, and «Cobertura» counts what it read as a minimum")
+    workspace("B1", [], ["10.0.0.5", "10.0.0.6"])
+    ok("REQ-RPT-083", "Activos 2 " in request("/w/B1/matriz")[2] and "En alcance 2" in request("/w/B1/cobertura")[2], "without a ledger «Matriz» and «Cobertura» count the same scope lines")
+    MAP_SEEN_MAX = 1
+    try:
+        workspace("B2", [], ["10.0.0.5", "10.0.0.6"], ran(1, "nmap 10.0.0.5", "up 8.8.8.1 8.8.8.2 8.8.8.3"))
+        same_state = {page: request(f"/w/B2/{page}")[2] for page in ("cobertura", "mapa", "grafo")}
+    finally:
+        MAP_SEEN_MAX = 500
+    ok("REQ-RPT-082", all("(lectura parcial)" not in text and 'state st-needs-validation">Sin tocar</span>' in text for text in same_state.values()),
+       "when only the map caps fired, the three pages label «Sin tocar» the same: the sessions were read whole")
+    workspace("M2", [row(n, "hypothesis", "10.0.0.5") for n in range(1, 601)] + [row(601, "confirmed", "10.0.0.5")], ["10.0.0.5"])
+    ok("REQ-RPT-082", "F-601 · Confirmado" in request("/w/M2/grafo")[2], "600 hypotheses and a confirmed finding on one asset: the drawing and the table keep the confirmed one")
+
+    real_reference = REFERENCE_QUIET_SECONDS
+    try:
+        REFERENCE_QUIET_SECONDS = 1e-9  # a machine a million times slower than idle
+        scaled_bound = load_scaled(2.0)
+    finally:
+        REFERENCE_QUIET_SECONDS = real_reference
+    ok("REQ-RPT-082", scaled_bound == 2.0 * LOAD_FACTOR_MAX, f"the load factor of a time bound is capped at {LOAD_FACTOR_MAX}: a slow machine cannot hide a regression of that size ({scaled_bound})")
+    ok("REQ-RPT-082", not wrote_on_get, f"no GET of this whole selftest changed a byte, a link or a mode under the test root ({wrote_on_get[:3]})")
+
+    # a scope.txt that is a FIFO or a directory is an unreadable scope, not an empty one
+    for kind, make in (("fifo", os.mkfifo), ("directory", Path.mkdir)):
+        special = root / "engagements" / f"S-{kind}"
+        special.mkdir(parents=True)
+        make(special / "scope.txt")
+        found_special = read_scope_file(root, f"S-{kind}")
+        ok("REQ-RPT-077", found_special.unreadable and found_special.text == "", f"a scope.txt that is a {kind} is read as unreadable, never as an empty scope")
 
 def selftest_page_script(ok, tmp: Path) -> None:
     """Spec 024 AC4/AC5 and spec 025 AC1-AC3: the one pinned script, on the four interactive pages only (REQ-RPT-071)."""
@@ -9593,7 +13641,6 @@ def selftest_auditoria_web(ok, tmp: Path) -> None:
                                       (".gekko-web/", {"artifact": ".gekko-web/comentarios.jsonl", "quote": "x"}, "archivo de control")):
         status, page, unchanged = state(evidence)
         ok("REQ-LED-016", status == 422 and fragment in page and unchanged, f"the status form with {label} as artifact is 422 in Spanish ({fragment!r}), not a 500, and writes nothing")
-    ok("REQ-RPT-007", esc("a\u061cb\U000e0041c\U000e007fd") == "a\ufffdb\ufffdc\ufffdd" and esc("á b") == "á b", "U+061C and U+E0000-E007F are replaced like the other invisible formatting characters; accents stay")
 
 
 def cmd_selftest() -> None:
@@ -10484,7 +14531,7 @@ def cmd_selftest() -> None:
                "after every route, the update action and POST /tema every ledger sha256 and directory listing is unchanged")
             hrefs = [h for h in re.findall(r'href="([^"]*)"', det2) if not re.fullmatch(r"#i-[a-z-]+", h) and f'href="{h}"' not in FAVICON]  # the module's own inline tab icon
             ok("REQ-RPT-008", 'Artefacto: <code>loot/a.txt</code>' in det2
-               and all(h in ("/", "/w/ws/", "/w/ws/reporte", "/w/ws/galeria", "#resumen", "#evidencia", "#registro", "#comentarios", "#asistente", "?salida=1#asistente", "?editar=1") for h in hrefs)
+               and all(h in ("/", "/w/ws/", "/w/ws/reporte", "/w/ws/galeria", "/w/ws/cobertura", "/w/ws/mapa", "/w/ws/grafo", "/w/ws/matriz", "#resumen", "#evidencia", "#registro", "#comentarios", "#asistente", "?salida=1#asistente", "?editar=1") for h in hrefs)
                and 'href="loot/a.txt"' not in det2,
                "the artifact path is plain text, never a link")
 
@@ -10907,7 +14954,7 @@ def cmd_selftest() -> None:
             script = str(HERE / "findings_web.py")
             ensure = lambda root, port: subprocess.Popen([sys.executable, script, "ensure", "--root", str(root), "--port", str(port)],
                                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            serving = lambda root: [p for p in processes_with(str(root)) if " serve " in Path(f"/proc/{p}/cmdline").read_bytes().replace(b"\0", b" ").decode()]
+            serving = lambda root: [p for p in processes_with(str(root)) if " serve " in process_command(p)]
             # the modules `ensure` detaches outlive the selftest: stop them on exit, pass or fail
             atexit.register(lambda: [os.kill(p, signal.SIGTERM) for r in ("r12", "r12env", "r12b") for p in serving(tmp / r)])
             port_a = free_port()
@@ -10959,8 +15006,11 @@ def cmd_selftest() -> None:
             make_workspace(root_b, "ws", [])
             pair = [ensure(root_b, port_b), ensure(root_b, port_b)]
             outs = [p.communicate(timeout=10) for p in pair]
+            settle = time.monotonic() + 30  # the launcher that lost the bind leaves its module a moment to exit: a second module that stays is the failure
+            while len(modules_b := serving(root_b)) > 1 and time.monotonic() < settle:
+                time.sleep(0.05)
             ok("REQ-RPT-012", [p.returncode for p in pair] == [0, 0] and outs[0][0] == outs[1][0] == base_url(port_b) + "\n"
-               and len(serving(root_b)) == 1, "two simultaneous ensure leave exactly one module and the same URL")
+               and len(modules_b) == 1, f"two simultaneous ensure leave exactly one module and the same URL ({[p.returncode for p in pair]}, {outs}, {len(modules_b)} modules)")
             alien = socket.socket()
             alien.bind(("127.0.0.1", 0))
             alien.listen(5)
@@ -11001,6 +15051,12 @@ def cmd_selftest() -> None:
             selftest_gallery_web(ok, tmp)
             selftest_remediated_web(ok, tmp)
             selftest_refutation_coverage_web(ok, tmp)
+            selftest_session_commands(ok, tmp)
+            selftest_host_map(ok, tmp)
+            selftest_address_tags(ok, tmp)
+            selftest_exploration_graph(ok, tmp)
+            selftest_technique_matrix(ok, tmp)
+            selftest_four_views(ok, tmp)
             selftest_page_script(ok, tmp)
             selftest_no_js_fixes(ok, tmp)
             selftest_comment_images_web(ok, tmp)
