@@ -102,7 +102,7 @@ foreground (`run_in_background: false`; the parent waits, one shared GPU).
   --cwe --cve`, format-validated; `--cvss-vector` computes `cvss`, `--cvss-justification` — never guess a CVSS/CWE/CVE). `add` only mints hypotheses. Two more optional fields: `--derived-from <id>` (the id of the finding this one derives from; must exist once in the same ledger, no cycles) and `--technique <name>` (a `kb/techniques/` entry name, format-checked only).
 - **Report module** (`.claude/tools/findings_web.py`, spec 012): web view of every
   workspace's ledger (it can change a finding's status, spec 016; it asks the Provider about a finding and applies summary/impact/remediation only on click, spec 018) at `http://127.0.0.1:4355/` (loopback, same-user only). `tools/pi-hitl.sh`
-  starts or attaches to it; `docs/pi-hitl.md` §4c.
+  starts or attaches to it; `docs/pi-hitl.md` §4c. Its «KB» pages (spec 041, `/kb`) read `kb/` read-only, and «Agregar a la KB» drops a source for `@agent-knowledge-curator` in the gitignored `docs/kb-inbox/` (never `kb/`), refusing text that looks like engagement data.
 
 ## Codebase — build, test, architecture
 Gekko is a **harness-agnostic workspace**: open it in Claude Code (`CLAUDE.md`),

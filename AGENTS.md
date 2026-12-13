@@ -144,7 +144,7 @@ request or exact script invocation, never a summary); a custom script lives unde
 --remediation --cvss --cwe --cve` (format-validated; `--cvss-vector` computes `cvss`, `--cvss-justification` — never guess a CVSS/CWE/CVE);
 `add` only mints hypotheses. Two more optional fields: `--derived-from <id>` (the id of the finding this one derives from; must exist once in the same ledger, no cycles) and `--technique <name>` (a `kb/techniques/` entry name, format-checked only). **Report module** (`.claude/tools/findings_web.py`,
 spec 012): web view of every workspace's ledger at `http://127.0.0.1:4355/`
-(loopback, same-user only; it can change a finding's status, spec 016, and ask the Provider about a finding and apply summary/impact/remediation on click, spec 018); `tools/pi-hitl.sh` starts or attaches to it (`docs/pi-hitl.md` §4c).
+(loopback, same-user only; it can change a finding's status, spec 016, and ask the Provider about a finding and apply summary/impact/remediation on click, spec 018); `tools/pi-hitl.sh` starts or attaches to it (`docs/pi-hitl.md` §4c). Its «KB» pages (spec 041, `/kb`) read `kb/` read-only, and «Agregar a la KB» drops a source for `@agent-knowledge-curator` in the gitignored `docs/kb-inbox/` (never `kb/`), refusing text that looks like engagement data.
 
 ## Agents, skills, KB
 - Role prompts: `.claude/agents/` (also `.codex/agents/*.toml` for Codex) —
