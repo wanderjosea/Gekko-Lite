@@ -46,7 +46,9 @@ UNRENDERABLE = "(valor anidado que no se puede mostrar)"
 DETACHED_ENV = ("PATH", "HOME", "XDG_CONFIG_HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
 
 # ---- the finding chat (spec 018): the only outbound connection the module makes is ask_provider, inside a "preguntar" POST
-CHAT_MODEL = "default"  # fixed placeholder id: the chat endpoint is a single-model server that ignores it
+CHAT_MODEL = "default"  # placeholder id, only when the Provider does not say which model it has loaded (loaded_model)
+CHAT_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}")
+CHAT_MODELS_MAX = 256 * 1024  # GET /models answer cap
 CHAT_FIELDS = frozenset({"summary", "impact", "remediation"})
 CHAT_CONNECT_S = 5
 CHAT_IDLE_S = 120    # no bytes from the Provider (covers a model load on the shared GPU)
@@ -427,7 +429,7 @@ pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--sunken
 .brand-mark,.iso{flex:none;background:var(--iso) center/contain no-repeat}.iso{display:block}.brand-mark{display:none;width:39px;height:36px}
 .brand-logo{display:block;flex:none;background:var(--logo) left center/contain no-repeat}.brand .brand-logo{width:150px;height:40px}
 .overline{display:block;font-family:"Michroma","Space Grotesk",system-ui,sans-serif;color:var(--faint);font-size:11px;line-height:1.4;letter-spacing:.12em;text-transform:uppercase;font-weight:700}
-.ws-switch{display:block;margin:0 4px;padding:10px 12px;border:1px solid var(--border);border-radius:11px;background:var(--surface);color:var(--text);text-decoration:none}.ws-switch:hover{border-color:var(--muted)}.ws-switch .overline{font-size:10px;letter-spacing:.06em;white-space:nowrap}
+.ws-switch{display:block;margin:0 4px;padding:10px 12px;border:1px solid var(--border);border-radius:11px;background:var(--surface);color:var(--text)}.ws-switch .overline{font-size:10px;letter-spacing:.06em;white-space:nowrap}
 .ws-name{display:block;font-weight:700;font-size:14px;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .nav{display:grid;gap:2px}.nav .overline{padding:0 12px 8px}
 .sprite{position:absolute}.ico{width:18px;height:18px;flex:none;stroke:currentColor;stroke-width:1.8;fill:none;stroke-linecap:round;stroke-linejoin:round}.ni{display:flex}.nav-item{display:flex;align-items:center;gap:12px;padding:11px 12px;border-radius:9px;color:var(--muted);text-decoration:none;font-weight:600}.nav-item:hover{background:var(--soft);color:var(--text)}
@@ -453,8 +455,8 @@ h1{font-size:30px;line-height:1.2;letter-spacing:-.035em;font-weight:700;margin:
 .subtitle{color:var(--muted);margin:0;overflow-wrap:anywhere}.result-count{color:var(--faint);font-weight:400}.result-count::before{content:"/ "}
 .head-actions{display:flex;gap:8px;flex:none}
 .metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin:0 0 24px}
-.metric,.workspace-card{position:relative;overflow:hidden;background:linear-gradient(140deg,var(--surface),var(--sunken));border:1px solid var(--border);border-radius:14px;padding:18px 20px}
-.metric::after,.workspace-card::before{content:"";position:absolute;right:-42px;top:-32px;width:70px;height:70px;border-radius:50%;border:23px solid color-mix(in srgb,var(--accent) 3%,transparent);pointer-events:none}
+.metric{position:relative;overflow:hidden;background:linear-gradient(140deg,var(--surface),var(--sunken));border:1px solid var(--border);border-radius:14px;padding:18px 20px}
+.metric::after{content:"";position:absolute;right:-42px;top:-32px;width:70px;height:70px;border-radius:50%;border:23px solid color-mix(in srgb,var(--accent) 3%,transparent);pointer-events:none}
 .metric-label{display:flex;align-items:center;gap:9px;color:var(--muted);font-size:13px;font-weight:600}.metric-label .ico{width:16px;height:16px}.metric-value{font-size:34px;line-height:1.1;font-weight:700;letter-spacing:-.05em;margin:14px 0 6px;font-variant-numeric:tabular-nums}.metric-foot{color:var(--faint);font-size:12px}
 .data-layout{display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:20px;align-items:start}
 .panel{background:var(--surface);border:1px solid var(--border);border-radius:14px;min-width:0}
@@ -489,13 +491,14 @@ progress::-webkit-progress-bar{background:var(--soft)}progress::-webkit-progress
 .notice strong{display:block;color:var(--warn-text);font-size:14px;margin-bottom:4px}.notice p{margin:0}
 .workspace-alert{color:var(--warn-text);font-size:13px}.empty-state{padding:40px 22px;text-align:center;color:var(--muted);border-top:1px solid var(--border);margin:0}
 .sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
-.workspace-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}.workspace-card{display:block;color:inherit}.workspace-card:hover{border-color:var(--muted)}
-.workspace-card:focus-within{outline:2px solid var(--focus);outline-offset:2px}
-.workspace-title{font-size:18px;line-height:1.4;font-weight:700;margin:0;overflow-wrap:anywhere}.workspace-title a{color:inherit;text-decoration:none}.workspace-title a:hover{text-decoration:underline}
-.workspace-title a::after{content:"";position:absolute;inset:0;z-index:1}
-.workspace-stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 16px;margin-top:14px}
-.tile{display:flex;justify-content:space-between;align-items:baseline;gap:8px;padding:8px 0;border-top:1px solid var(--border)}.tile-label{color:var(--muted);font-size:13px}.tile-value{font:700 14px/20px "JetBrains Mono",ui-monospace,monospace}
-.workspace-updated{display:flex;justify-content:space-between;gap:8px;margin:12px 0 0;padding-top:10px;border-top:1px solid var(--border);color:var(--faint);font-size:12px}.workspace-updated time{font-family:"JetBrains Mono",ui-monospace,monospace;text-align:right}
+.workspace-alert{display:block}.ws-filters{grid-template-columns:minmax(220px,1fr) auto auto auto;padding-top:18px}
+.ws-table{table-layout:fixed}.ws-table th,.ws-table td{padding:12px 16px;border-bottom:1px solid var(--border);text-align:left;vertical-align:middle;overflow-wrap:anywhere}
+.ws-table th{color:var(--faint);background:var(--soft);font-size:11px;letter-spacing:.09em;text-transform:uppercase;font-weight:700;border-top:1px solid var(--border)}
+.ws-table tbody tr{position:relative}.ws-table tbody tr:hover{background:var(--soft)}.ws-table tbody tr:focus-within{outline:2px solid var(--focus);outline-offset:-2px}.ws-table tbody tr:last-child td{border-bottom:0}
+.ws-table tr:hover .finding-title{text-decoration:underline}.ws-table tr:hover .go{color:var(--focus)}.ws-table th:first-child,.ws-table td:first-child{padding-left:22px}
+.ws-table th:nth-child(n+2){width:100px}.ws-table th:nth-child(4){width:126px}.ws-table th:nth-child(5){width:170px}.ws-table th:nth-child(6){width:144px}.ws-table th:nth-child(7){width:40px}
+.ws-table :is(th,td):is(:nth-child(2),:nth-child(3),:nth-child(4)){text-align:right}.ws-n{font:700 14px/20px "JetBrains Mono",ui-monospace,monospace}.ws-zero{color:var(--faint);font-weight:400}
+.ws-table progress{display:inline-block;width:64px;margin:0 10px 0 0;vertical-align:middle}
 .detail-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(330px,32%);gap:18px;align-items:start}
 .button{display:inline-flex;align-items:center;justify-content:center;gap:9px;min-height:40px;padding:0 16px;border-radius:9px;background:var(--btn-bg);color:var(--btn-fg);font-size:14px;font-weight:700;text-decoration:none;white-space:nowrap}.button:hover{filter:brightness(1.08)}
 .button-secondary{background:var(--btn2-bg);color:var(--btn2-fg);border:1px solid var(--border)}
@@ -553,12 +556,13 @@ progress::-webkit-progress-bar{background:var(--soft)}progress::-webkit-progress
 @media(min-width:1280px){.detail-layout.con-asistente{grid-template-columns:minmax(0,1fr) minmax(330px,32%)}.assistant{position:sticky;top:16px;max-height:calc(100vh - 32px);overflow:hidden}.chat-log{flex:1 1 auto;min-height:0;max-height:none;overflow:auto}.chat-log>*,.composer{flex:none}}
 @media(max-width:1279px){#asistente{display:none}#asistente:target,#asistente.abierto{display:block;position:fixed;inset:0;z-index:30;overflow:auto;border-radius:0;background:var(--bg)}.assistant-back{display:inline-block}.chat-log{max-height:none}}
 .literal{margin-top:10px}.literal summary{display:inline-block;cursor:pointer;padding:8px 12px;margin-bottom:10px;border:1px solid var(--border);border-radius:9px;background:var(--btn2-bg);color:var(--btn2-fg);font-size:13px;font-weight:700}.literal pre{max-height:320px;overflow:auto}
-@media(max-width:1279px){main{padding:24px 28px 44px}.detail-layout{grid-template-columns:1fr}.data-layout{grid-template-columns:1fr}.rail{grid-template-columns:repeat(2,minmax(0,1fr))}.workspace-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.finding-table th:nth-child(4),.target-cell{display:none}.target-inline{display:block}}
-@media(max-width:959px){.sidebar{display:none}.top-brand{display:block}.top{padding:0 24px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.filters{grid-template-columns:1fr 1fr}.filters .search-field{grid-column:1/-1}.change-cell,.finding-table th:nth-child(5){display:none}}
+@media(max-width:1279px){main{padding:24px 28px 44px}.detail-layout{grid-template-columns:1fr}.data-layout{grid-template-columns:1fr}.rail{grid-template-columns:repeat(2,minmax(0,1fr))}.finding-table th:nth-child(4),.target-cell{display:none}.target-inline{display:block}}
+@media(max-width:959px){.sidebar{display:none}.top-brand{display:block}.top{padding:0 24px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.filters{grid-template-columns:1fr 1fr}.filters .search-field{grid-column:1/-1}.change-cell,.finding-table th:nth-child(5),.ws-table th:nth-child(6){display:none}}
 @media(max-width:639px){.top{height:auto;min-height:60px;flex-wrap:wrap;padding:10px 16px;gap:12px}.crumbs{order:3;flex-basis:100%}.top-end{margin-left:auto}main{padding:24px 16px 44px}h1,.detail-heading h1{font-size:26px}
-.page-head,.detail-heading{flex-direction:column;align-items:stretch}.metrics{gap:9px}.metric{padding:16px}.metric-value{font-size:28px}.workspace-grid,.rail,.fields{grid-template-columns:1fr}
+.page-head,.detail-heading{flex-direction:column;align-items:stretch}.metrics{gap:9px}.metric{padding:16px}.metric-value{font-size:28px}.rail,.fields{grid-template-columns:1fr}
 .panel-head{padding:18px 16px 14px}.filters{grid-template-columns:1fr;padding:0 16px 16px}.filters input,.filters select,.filters button{min-height:44px}.settings summary{width:44px;height:44px}
 .finding-table th:nth-child(2),.severity-cell{display:none}.finding-table th:nth-child(3){width:156px}.finding-table td{padding:14px 10px}.finding-table th:first-child,.finding-table td:first-child{padding-left:16px}.finding-table th:last-child,.finding-table td:last-child{padding-right:12px}.finding-table th:nth-child(6){width:30px}
+.ws-table th,.ws-table td{padding:12px 6px}.ws-table th{font-size:10px;letter-spacing:0;overflow-wrap:normal}.ws-table th:nth-child(n+2){width:66px}.ws-table th:nth-child(7){width:30px}.ws-table :is(th,td):nth-child(5){display:none}
 .mobile-severity{display:block}.detail-nav{gap:16px;padding:0 16px}.detail-panels{padding:20px 16px}.detail-panels dl{grid-template-columns:1fr}.detail-panels dt{border:0;padding-bottom:0}}
 @media print{.report-left,.divisor,.report-right>:not(.preview):not(.paper){display:none!important}.report-grid{display:block}.sidebar,.top,.detail-nav,#asistente{display:none!important}.detail-panels section{display:block!important}.literal pre{max-height:none;overflow:visible}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition:none!important}}
@@ -609,6 +613,12 @@ LIVE_SIZE_CSS = (".fig:has(+.tam [value^=peque]:checked){width:40%}.fig:has(+.ta
 CSS += LIVE_SIZE_CSS
 CLIENT_CSS = ".dcliente{display:block;max-width:170px;max-height:48px;width:auto;height:auto;margin-bottom:6px}"
 CSS += CLIENT_CSS
+# UI fixes of 2026-12 (REQ-RPT-053 back control): their own constant so the older growth checks still measure theirs.
+UI_CSS = (".ws-back{display:flex;align-items:center;gap:8px;margin:-12px 4px 0;padding:5px 8px;border-radius:8px;color:var(--muted);font-size:13px;font-weight:600;text-decoration:none}"
+          ".ws-back .ico{width:16px;height:16px}.ws-back:hover{background:var(--soft);color:var(--text)}"
+          "@media(min-width:960px) and (max-width:1279px){:root:not(.barra-abierta) .ws-back{justify-content:center;margin:-12px 0 0;padding:8px 12px}}"
+          "@media(min-width:960px){:root.barra-plegada .ws-back{justify-content:center;margin:-12px 0 0;padding:8px 12px}}\n")
+CSS += UI_CSS
 CSS_MAX_BYTES = 115000  # REQ-RPT-054; 100 000 until spec 027 D9, 104 000 until spec 028 T5, 109 000 until the UI alignment review, 111 000 until spec 029 T2, 113 000 until spec 029 T3 (D12: measured 113 831 B, rounded up to the next thousand, plus 1 000)
 # Spec 027 D11 (T14): «Identidad del reporte» as the mockup draws it: two slots side by side (one column under 480px), the logo in a light framed box
 # with «Cambiar» / «Quitar», the open slot taking the whole width (:has; without it the slot just stays narrow and wraps). Existing variables only.
@@ -1080,8 +1090,9 @@ CSP_JS = CSP + f"; script-src 'sha256-{PAGE_JS_HASH}'"
 
 
 def response_headers(ctx: Ctx, identify: bool = True, csp: str = CSP) -> list[tuple[str, str]]:
+    # same-origin, not no-referrer: with no-referrer the browser sends `Origin: null` on the page's own form POSTs and REQ-RPT-084 refuses them
     headers = [("Content-Type", "text/html; charset=utf-8"), ("Content-Security-Policy", csp),
-               ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"), ("Cache-Control", "no-store")]
+               ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "same-origin"), ("Cache-Control", "no-store")]
     if identify:
         headers.append(("X-Gekko-Report", f"{root_id(ctx.root)}.{ctx.loaded_hash[:12]}"))
     return headers
@@ -1144,10 +1155,13 @@ def sidebar(workspace: str | None, nav: str = "", back: str = "/") -> str:
     here = ' aria-current="page"'
     link = lambda href, initial, label, current: (f'<a class="nav-item" href="{href}"{here if current else ""}>'
                                                  f'<span class="ni" aria-hidden="true">{ico(initial)}</span><span class="nl">{label}</span></a>')
-    switch = (f'<a class="ws-switch" href="/"><span class="overline">Workspace actual</span><span class="ws-name">{esc(workspace)}</span></a>'
+    # Inside a workspace the way back to the index is its own control above the box, not a nav item next to «Hallazgos» (it was clicked by mistake).
+    switch = (f'<a class="ws-back" href="/"><span class="ni" aria-hidden="true">{ico("left")}</span><span class="nl"><span class="sr">Volver a </span>Workspaces</span></a>'
+              f'<div class="ws-switch"><span class="overline">Workspace actual</span><span class="ws-name">{esc(workspace)}</span></div>'
               if workspace else "")
-    findings = (link(f"/w/{esc(workspace)}/", "shield", "Hallazgos", nav not in ("reporte", "galeria")) + link(f"/w/{esc(workspace)}/reporte", "file", "Reporte", nav == "reporte")
+    findings = (link(f"/w/{esc(workspace)}/", "shield", "Hallazgos", nav not in ("reporte", "galeria"))
                 + link(f"/w/{esc(workspace)}/galeria", "image", "Adjuntos", nav == "galeria")
+                + link(f"/w/{esc(workspace)}/reporte", "file", "Reporte", nav == "reporte")
                 if workspace else "")
     toggle = (f'<form class="bar-form" method="post" action="/barra"><input type="hidden" name="volver" value="{esc(back)}">'
               '<button class="bar-fold" type="submit" name="barra" value="plegada"><span aria-hidden="true">«</span> <span class="bar-t">Plegar barra</span></button>'
@@ -1155,8 +1169,12 @@ def sidebar(workspace: str | None, nav: str = "", back: str = "/") -> str:
     return ('<aside class="sidebar"><a class="brand" href="/"><span class="brand-logo" aria-hidden="true"></span><span class="brand-mark" aria-hidden="true"></span>'
             '<span class="sr">GEKKO · REPORTES</span></a>'
             f'{switch}<nav class="nav" aria-label="Secciones"><span class="overline">Navegación</span>'
-            f'{link("/", "grid", "Workspaces", not workspace)}{findings}</nav>'
+            f'{findings or link("/", "grid", "Workspaces", True)}</nav>'
             f'{toggle}<p class="side-foot">Ledger local · 127.0.0.1</p></aside>')
+
+
+# Inline so the tab icon costs no route and no request: `img-src data:` already allows it (REQ-RPT-007).
+FAVICON = f'<link rel="icon" type="image/png" href="data:image/png;base64,{BRAND_PNG["isotipo-oscuro"]}">'
 
 
 def page(ctx: Ctx, title: str, crumbs: list[tuple[str, str | None]], body: str, refresh: str = "",
@@ -1169,7 +1187,7 @@ def page(ctx: Ctx, title: str, crumbs: list[tuple[str, str | None]], body: str, 
     meta = f'<meta http-equiv="refresh" content="{refresh}">' if refresh else ""
     classes = [*([THEME_CLASS[ctx.theme]] if ctx.theme in THEME_CLASS else []), *([f"barra-{ctx.bar}"] if ctx.bar else [])]
     theme_class = f' class="{" ".join(classes)}"' if classes else ""
-    doc = (f'<!doctype html><html lang="es"{theme_class}><head><meta charset="utf-8"><title>{esc(title)} · Gekko reportes</title>{meta}'
+    doc = (f'<!doctype html><html lang="es"{theme_class}><head><meta charset="utf-8"><title>{esc(title)} · Gekko reportes</title>{FAVICON}{meta}'
            f'<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light">'
            f'<style>{CSS}</style></head><body>{SPRITE}<div class="app">{sidebar(workspace, nav, ctx.back)}<div class="shell">'
            f'<header class="top"><a class="top-brand" href="/" aria-label="GEKKO · reportes"><span class="brand-logo" aria-hidden="true"></span></a>'
@@ -1188,33 +1206,68 @@ def fmt_time(mtime: float | None) -> str:
         return "—"
 
 
-def tile(label: str, value: object) -> str:
-    return f'<div class="tile"><div class="tile-label">{label}</div><div class="tile-value">{value}</div></div>'
+def ago(mtime: float | None, now: float | None = None) -> str:
+    """Coarse age for the index; the exact UTC stays in the cell's `title`."""
+    if fmt_time(mtime) == "—":
+        return "—"
+    seconds = (time.time() if now is None else now) - mtime
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "min")):
+        if seconds >= size:
+            return f"hace {int(seconds // size)} {unit}"
+    return "recién"
 
 
-def index_page(ctx: Ctx) -> Response:
-    entries = [(name, read_ledger(ctx.root, name)) for name in discover(ctx.root)]
+def index_row(name: str, led: Ledger, pending: int) -> str:
+    def num(label: str, value: int, tone: str) -> str:
+        return f'<td class="ws-n {tone if value else "ws-zero"}" data-k="{label}">{value}</td>'
+    marks = ""
+    if led.error:
+        marks = f'<span class="workspace-alert">{esc(led.error)}</span>'
+    elif led.bad:
+        marks = f'<span class="workspace-alert">Ledger con {len(led.bad)} línea(s) rotas</span>'
+    pct = round(100 * led.confirmed / led.total) if led.total else 0
+    return (f'<tr><td><a class="finding-title" href="/w/{esc(name)}/">{esc(name)}</a>{marks}</td>'
+            + num("Críticos", led.count_severity("critical"), "sev-critical") + num("Altos", led.count_severity("high"), "sev-high")
+            + num("Por validar", pending, "st-needs-validation")
+            + f'<td><progress max="{max(led.total, 1)}" value="{led.confirmed}">{pct}%</progress>'
+            f'<span class="ws-n{"" if led.total else " ws-zero"}" data-k="Confirmados">{led.confirmed}/{led.total}</span></td>'
+            f'<td class="change-cell"><time title="{fmt_time(led.mtime)}">{ago(led.mtime)}</time></td>'
+            f'<td class="go" aria-hidden="true">{ico("arrow")}</td></tr>')
+
+
+def index_page(ctx: Ctx, query: dict[str, list[str]] | None = None) -> Response:
+    query = query or {}
+    q = query.get("q", [""])[0][:200]
+    only_pending = query.get("pendientes", [""])[0] == "1"
+    entries = [(name, led, sum(1 for _, r in led.rows if r.get("status") == "needs_validation"))
+               for name, led in ((name, read_ledger(ctx.root, name)) for name in discover(ctx.root))]
     entries.sort(key=lambda e: (e[1].mtime is None, -(e[1].mtime or 0), e[0]))
-    cards = []
-    for name, led in entries:
-        marks = ""
-        if led.error:
-            marks = f'<p class="workspace-alert">{esc(led.error)}</p>'
-        elif led.bad:
-            marks = f'<p class="workspace-alert">Ledger con {len(led.bad)} línea(s) rotas</p>'
-        stats = "".join([
-            tile("Hallazgos", led.total), tile("Críticos", led.count_severity("critical")),
-            tile("Altos", led.count_severity("high")), tile("Confirmados", f"{led.confirmed}/{led.total}"),
-        ])
-        cards.append(f'<article class="workspace-card"><h2 class="workspace-title">'
-                     f'<a href="/w/{esc(name)}/">{esc(name)}</a></h2>{marks}'
-                     f'<div class="workspace-stats">{stats}</div>'
-                     f'<p class="workspace-updated"><span>Último cambio</span><time>{fmt_time(led.mtime)}</time></p></article>')
-    content = (f'<div class="workspace-grid">{"".join(cards)}</div>' if cards
-               else '<p class="empty-state">No hay workspaces.</p>')
+    shown = [e for e in entries if q.casefold() in e[0].casefold() and (e[2] or not only_pending)]
+    with_pending = sum(1 for e in entries if e[2])
+    form = ('<form class="filters ws-filters" method="get" action="/"><div class="search-field">'
+            f'<label class="sr" for="q">Buscar workspace</label><div class="searchbox">{ico("search")}'
+            f'<input id="q" name="q" type="search" maxlength="200" placeholder="Nombre del workspace" value="{esc(q)}" autofocus></div></div>'
+            + ('<input type="hidden" name="pendientes" value="1">' if only_pending else "")
+            + '<button class="secondary" type="submit">Buscar</button>'
+            + ("" if only_pending or not with_pending else
+               f'<a class="filter-clear" href="/?{esc(urlencode({"q": q, "pendientes": "1"}))}">Solo con pendientes ({with_pending})</a>')
+            + ('<a class="filter-clear" href="/">Limpiar filtros</a>' if q or only_pending else "") + '</form>')
+    if not entries:
+        content = '<p class="empty-state">No hay workspaces.</p>'
+    elif not shown:
+        content = form + '<p class="empty-state">Ningún workspace coincide con ese filtro.</p>'
+    else:
+        content = (form + '<table class="ws-table"><caption class="sr">Workspaces</caption><thead><tr><th scope="col">Workspace</th>'
+                   '<th scope="col">Críticos</th><th scope="col">Altos</th><th scope="col">Por validar</th><th scope="col">Confirmados</th>'
+                   '<th scope="col">Último cambio</th><th scope="col"><span class="sr">Abrir</span></th></tr></thead><tbody>'
+                   + "".join(index_row(*e) for e in shown) + '</tbody></table>')
+    count = f"{len(shown)} de {len(entries)}" if q or only_pending else str(len(entries))
+    summary = f'{count} workspace{"" if len(entries) == 1 else "s"} · {sum(e[2] for e in entries)} hallazgos por validar'
+    # No auto-refresh while a search is active: reloading would wipe a query being refined (REQ-RPT-001).
     return page(ctx, "Workspaces", [("Workspaces", None)],
                 '<header class="page-head"><div><p class="eyebrow">Gekko · reportes</p><h1>Workspaces</h1>'
-                '<p class="subtitle">Elegí un workspace para revisar sus hallazgos.</p></div></header>' + content, refresh="15")
+                f'<p class="subtitle">{summary}</p></div></header><section class="panel" aria-label="Workspaces">{content}</section>',
+                refresh="" if q else "15")
 
 
 def filter_rows(rows: list[tuple[int, dict]], q: str, sev: str, status: str = "") -> list[tuple[int, dict]]:
@@ -1923,6 +1976,33 @@ def read_stream(response: http.client.HTTPResponse, chunks: list[str]) -> str:
                 return "grande"
 
 
+def loaded_model(conn: "PinnedConnection", provider: Provider) -> str:
+    """The model the Provider has loaded, from GET /models on the already pinned connection: asking for another could make a multi-model
+    server swap models or, if it does not serve that name, answer 404. CHAT_MODEL when it does not say."""
+    conn.sock.settimeout(CHAT_CONNECT_S)
+    try:
+        conn.request("GET", provider.base_path + "/models", headers={"Authorization": f"Bearer {provider.key}", "Accept": "application/json"})
+        response = conn.getresponse()
+        raw = response.read(CHAT_MODELS_MAX + 1)
+        if response.status != 200 or len(raw) > CHAT_MODELS_MAX or not response.isclosed():
+            conn.close()  # an unread or refused answer: the question goes on a fresh pinned connection
+            return CHAT_MODEL
+    except (OSError, http.client.HTTPException):
+        conn.close()
+        return CHAT_MODEL
+    finally:
+        if conn.sock is not None:
+            conn.sock.settimeout(CHAT_IDLE_S)
+    try:
+        listed = [m for m in json.loads(raw)["data"] if isinstance(m, dict) and isinstance(m.get("id"), str) and CHAT_MODEL_RE.fullmatch(m["id"])]
+    except (ValueError, RecursionError, KeyError, TypeError):
+        return CHAT_MODEL
+    loaded = [m["id"] for m in listed if isinstance(m.get("status"), dict) and m["status"].get("value") == "loaded"]
+    if loaded:
+        return CHAT_MODEL if CHAT_MODEL in loaded else loaded[0]
+    return listed[0]["id"] if len(listed) == 1 else CHAT_MODEL
+
+
 def ask_provider(provider: Provider, messages: list[dict], ctx: Ctx) -> tuple[str, str]:
     """The only outbound connection of the module. Returns (answer, estado) and never raises: every failure is an estado
     ("ok", "detenido", "fuera_de_rango", "ipv6", "sin_conexion", "clave", "http:<code>", "invalida", "vacia", "grande", "tiempo")."""
@@ -1936,8 +2016,11 @@ def ask_provider(provider: Provider, messages: list[dict], ctx: Ctx) -> tuple[st
     done, outcome = threading.Event(), []
     try:
         conn.connect()
+        model = loaded_model(conn, provider)
+        if conn.sock is None:
+            conn.connect()
         threading.Thread(target=watch_question, args=(conn.sock, ctx, time.monotonic() + CHAT_TOTAL_S, done, outcome), daemon=True).start()
-        body = json.dumps({"model": CHAT_MODEL, "stream": True, "max_tokens": 8192, "messages": messages}).encode("ascii")
+        body = json.dumps({"model": model, "stream": True, "max_tokens": 8192, "messages": messages}).encode("ascii")
         conn.request("POST", provider.base_path + "/chat/completions", body,
                      {"Authorization": f"Bearer {provider.key}", "Content-Type": "application/json", "Accept": "text/event-stream"})
         response = conn.getresponse()
@@ -2206,7 +2289,7 @@ def chat_section(ctx: Ctx, name: str, line: int, row: dict, ledger: Path, bad_li
     seen = fingerprint(row)
     toggle = (f'<a href="?salida=1#asistente">Incluir la salida de evidencia</a>' if not output
               else f'<a href="?#asistente">Quitar la salida de evidencia</a>')
-    provider_line = f"Provider <code>{esc(provider.label)}</code> ({esc(provider.scheme)}) · modelo <code>{CHAT_MODEL}</code>" if provider else esc(provider_reason)
+    provider_line = f"Provider <code>{esc(provider.label)}</code> ({esc(provider.scheme)}) · modelo: el que tenga cargado (si no lo dice, <code>{CHAT_MODEL}</code>)" if provider else esc(provider_reason)
     turns_note = f" y {len(turns)} turno{'s' if len(turns) != 1 else ''}" if turns else ""
     summary_line = f"Envía {len(names)} campos de este hallazgo{turns_note} a {provider_line}{" · con salida de evidencia" if output else ""}" if provider else provider_line
     context = (f'<div class="context"><p class="context-line">{summary_line}</p>'
@@ -3847,7 +3930,7 @@ def respond(method: str, path: str, query: str, headers: dict[str, str], ctx: Ct
     if method == "POST":
         return post_update(ctx)
     if path == "/":
-        return index_page(ctx)
+        return index_page(ctx, parse_qs(query))
     if gallery_page_path and gallery_page_path[1] in discover(ctx.root):
         return gallery_page(ctx, gallery_page_path[1])
     image_path = GALLERY_IMG.fullmatch(path)
@@ -4161,7 +4244,7 @@ def make_workspace(root: Path, name: str, ledger: list | str | None = None, scop
 
 
 def tiles_of(body: str) -> dict[str, str]:
-    return dict(re.findall(r'tile-label">([^<]+)</div><div class="tile-value">([^<]+)</div>', body))
+    return dict(re.findall(r'data-k="([^"]+)">([^<]+)<', body))
 
 
 def list_count_of(body: str) -> str:
@@ -4190,6 +4273,9 @@ class SelftestProvider:
     def __init__(self, mode: str = "normal", answer: str = "Respuesta de prueba.", redirect: str = ""):
         self.mode, self.answer, self.redirect = mode, answer, redirect
         self.requests: list[dict] = []
+        self.models: list | str = []  # what GET /models lists ("roto": not JSON); empty = says nothing, the module falls back to CHAT_MODEL
+        self.model_queries: list[dict] = []
+        self.models_close = False  # answer GET /models with Connection: close (the module reconnects, pinned, for the question)
         self.connections = 0
         self.closed_at: list[float] = []
         self.release = threading.Event()
@@ -4201,6 +4287,17 @@ class SelftestProvider:
 
             def do_POST(self) -> None:
                 provider.answer_request(self)
+
+            def do_GET(self) -> None:  # keep-alive like a typical OpenAI-compatible server, so the question rides the same connection
+                provider.model_queries.append({"path": self.path, "headers": dict(self.headers.items())})
+                data = b"{roto" if provider.models == "roto" else json.dumps({"object": "list", "data": provider.models}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Connection", "close" if provider.models_close else "keep-alive")
+                self.end_headers()
+                self.wfile.write(data)
+                self.close_connection = provider.models_close
 
         class Server(http.server.ThreadingHTTPServer):
             daemon_threads = True
@@ -4412,6 +4509,28 @@ def selftest_chat_cases(ok, tmp: Path, servers: list) -> None:
        and provider.requests[-1]["path"] == "/v1/chat/completions"
        and provider.requests[-1]["headers"]["Authorization"] == f"Bearer {key}" and sha("ws") == ledger_before,
        "the request is built on the server from the row: messages, system, findingId, summary, model and other browser fields are ignored")
+    # A Provider serving another model answered 404 to the fixed id: the question asks for the model the Provider has loaded.
+    hostile_id = 'x"}\n' + "a" * 200
+    cases = [([{"id": "model-a", "status": {"value": "loaded"}}, {"id": CHAT_MODEL, "status": {"value": "unloaded"}}], "model-a", "the loaded one, not CHAT_MODEL"),
+             ([{"id": "otro", "status": {"value": "loaded"}}, {"id": CHAT_MODEL, "status": {"value": "loaded"}}], CHAT_MODEL, "CHAT_MODEL when it is among the loaded"),
+             ([{"id": "solo-uno"}], "solo-uno", "the only one listed when none says loaded"),
+             ([{"id": "a"}, {"id": "b"}], CHAT_MODEL, "CHAT_MODEL when several are listed and none loaded"),
+             ([{"id": hostile_id, "status": {"value": "loaded"}}, {"id": 7, "status": {"value": "loaded"}}, "x"], CHAT_MODEL, "a name out of shape or not a string is ignored"),
+             ("roto", CHAT_MODEL, "an answer that is not JSON falls back to CHAT_MODEL")]
+    picked = []
+    for listed, expected, label in cases:
+        provider.models, queries, connections = listed, len(provider.model_queries), provider.connections
+        answered = post("ws2", 1, "preguntar", pregunta="¿Qué modelo?")
+        query = provider.model_queries[-1] if len(provider.model_queries) == queries + 1 else {}
+        picked.append((label, answered[0] == 303 and last_body()["model"] == expected and provider.connections == connections + 1
+                       and query.get("path") == "/v1/models" and query.get("headers", {}).get("Authorization") == f"Bearer {key}" and hostile_id not in json.dumps(last_body())))
+    provider.models, provider.models_close, connections = [{"id": "model-a", "status": {"value": "loaded"}}], True, provider.connections
+    reopened = post("ws2", 1, "preguntar", pregunta="¿Y si cierra?")
+    picked.append(("a Provider that closes after GET /models: the question goes on a second pinned connection",
+                   reopened[0] == 303 and last_body()["model"] == "model-a" and provider.connections == connections + 2))
+    provider.models, provider.models_close = [], False
+    ok("REQ-RPT-026", all(good for _, good in picked),
+       f"before each question GET /models on the same pinned connection, with the key only in Authorization, picks the model: {[label for label, good in picked if not good] or 'all cases'}")
     sent_raw = json.dumps(extras_request)
     sent_fields = list(json.loads(fence_of(user_content))["finding"])
     ok("REQ-RPT-026", all(canary not in sent_raw for canary in ("OTHER-ROW-CANARY", "OTHER-WS-CANARY", "SCOPE-CANARY", "ARTIFACT-FILE-CANARY",
@@ -4637,8 +4756,8 @@ def selftest_chat_cases(ok, tmp: Path, servers: list) -> None:
         stopped = wait_until(lambda: history_file("live", "F-1").exists(), 3)
         saved_turns = [json.loads(line) for line in history_file("live", "F-1").read_text().splitlines()] if stopped else []
         ok("REQ-RPT-029", closed and provider.closed_at[0] - left_at <= 2 and len(saved_turns) == 1 and saved_turns[0]["estado"] == "detenido"
-           and saved_turns[0]["propuestas"] == [] and all(r["body"] and json.loads(r["body"])["model"] == CHAT_MODEL for r in provider.requests),
-           "when the browser leaves the module closes the Provider connection within 2 s and keeps what it had as «detenido», with no proposal; every request names the fixed model")
+           and saved_turns[0]["propuestas"] == [] and all(r["body"] and json.loads(r["body"])["model"] in (CHAT_MODEL, "model-a", "solo-uno") for r in provider.requests),
+           "when the browser leaves the module closes the Provider connection within 2 s and keeps what it had as «detenido», with no proposal; every request names CHAT_MODEL or a model GET /models offered")
         provider.mode = "colgado"
         provider.closed_at.clear()
         restart_httpd = make_server(root, 0)
@@ -6982,6 +7101,19 @@ def selftest_reports(ok, tmp: Path) -> None:
        and form_with(cookie_pages["abierta"], "/barra")["fields"].get("volver") == "/w/wsname19b/"
        and "width:70px" in CSS and "@media(min-width:1280px)" in CSS and ":root.barra-plegada" in CSS and ":root:not(.barra-abierta)" in CSS,
        "every navigation link keeps an accessible name folded and open, the toggle is a form, and the CSS folds to 70px with the default of D10")
+    ws_bars = [re.search(r'<aside class="sidebar">.*?</aside>', request(p_)[2].decode(), re.S).group(0)
+               for p_ in ("/w/wsname19b/", "/w/wsname19b/f/1", "/w/wsname19b/reporte", "/w/wsname19b/galeria")]
+    index_bar = re.search(r'<aside class="sidebar">.*?</aside>', request("/")[2].decode(), re.S).group(0)
+    back_a = lambda b: re.search(r'<a class="ws-back" href="/">(.*?)</a>', b)
+    ok("REQ-RPT-053", all(back_a(b) and accessible(back_a(b).group(1)) == "Volver a Workspaces"
+                          and b.find('class="brand"') < b.find('class="ws-back"') < b.find('<div class="ws-switch">') < b.find('<nav class="nav"')
+                          and "Workspace actual" in b and 'href="/"' not in b.split('<nav class="nav"', 1)[1] and '<a class="ws-switch"' not in b
+                          and 'href="/w/wsname19b/"' in b.split('<nav class="nav"', 1)[1] for b in ws_bars)
+       and all(b.find('href="/w/wsname19b/"') < b.find('href="/w/wsname19b/galeria"') < b.find('href="/w/wsname19b/reporte"') for b in ws_bars)
+       and 'class="ws-back"' not in index_bar and "ws-switch" not in index_bar
+       and re.search(r'<a class="nav-item" href="/" aria-current="page">.*?Workspaces</span></a>', index_bar)
+       and ":root.barra-plegada .ws-back{justify-content:center" in CSS and ":root.barra-plegada .ws-switch" in CSS and len(UI_CSS.encode()) <= 1200 and len(CSS.encode()) <= CSS_MAX_BYTES,
+       "inside a workspace «Workspaces» is not a nav item: a separate «← Workspaces» control sits above the «Workspace actual» box (no longer a link) and the nav starts at «Hallazgos»; the index keeps «Workspaces» as its current nav item; folded, the back control is its arrow")
 
     # ---- REQ-RPT-054 / 017: the brand and the fonts in every page
     pages = [request(p, q)[2].decode() for p, q in (("/", ""), ("/w/wsname19b/", ""), ("/w/wsname19b/f/1", ""), ("/w/wsname19b/f/1", "editar=1"),
@@ -9317,7 +9449,7 @@ def selftest_gallery_web(ok, tmp: Path) -> None:
     shown = request(f"/w/G1/galeria/{sha(jpg_big)}.jpg")
     ok("REQ-RPT-061", shown[0] == 200 and shown[1]["content-type"] == "image/jpeg" and shown[1]["x-content-type-options"] == "nosniff"
        and shown[1]["content-security-policy"] == "default-src 'none'; sandbox" and shown[1]["cross-origin-resource-policy"] == "same-origin"
-       and shown[1]["cache-control"] == "no-store" and shown[1]["referrer-policy"] == "no-referrer", "the image comes with its validated type, nosniff, a sandbox CSP, same-origin CORP and no-store")
+       and shown[1]["cache-control"] == "no-store" and shown[1]["referrer-policy"] == "same-origin", "the image comes with its validated type, nosniff, a sandbox CSP, same-origin CORP and no-store")
     fetch = {site: request(f"/w/G1/galeria/{sha(jpg_big)}.jpg", extra={"Sec-Fetch-Site": site})[0] for site in ("cross-site", "same-site", "none", "same-origin")}
     paths = [request(p)[0] for p in (f"/w/G1/galeria/{sha(jpg_big).upper()}.jpg", f"/w/G1/galeria/{sha(jpg_big)}.PNG", f"/w/G1/galeria/{sha(jpg_big)}.jpeg",
                                      "/w/G1/galeria/galeria.jsonl", "/w/G1/galeria/%2e%2e/findings.jsonl", f"/w/G1/galeria/{sha(jpg_big)}.png")]
@@ -9448,6 +9580,10 @@ def selftest_auditoria_web(ok, tmp: Path) -> None:
         good = (all(r[0] == 403 and "set-cookie" not in r[1] for r in tokenless) and tokened[0] == 403 and tokened[2]) if rejected else \
                (all(r[0] != 403 for r in tokenless) and tokened[0] == 303)
         ok("REQ-RPT-084", good, f"POST with {label}: " + ("403 on /tema, /barra, /actualizar and the status route, nothing written" if rejected else "today's answer, not a 403"))
+    # a browser sends `Origin: null` on its own form POST when the page says no-referrer (seen in Chromium, 2026-12-11): every form would be 403
+    served = [{k.lower(): v for k, v in respond("GET", path, "", {"Host": f"127.0.0.1:{ctx.port}"}, ctx)[1]} for path in ("/", "/w/A/", "/w/A/f/1", "/nada")]
+    ok("REQ-RPT-084", all(h.get("referrer-policy") == "same-origin" for h in served),
+       f"every page says Referrer-Policy: same-origin, so the browser's own form POST carries the real Origin ({[h.get('referrer-policy') for h in served]})")
 
     for label, evidence, fragment in (("`.`", {"artifact": ".", "quote": "uid=0(root)"}, "No se pudo leer el artefacto"),
                                       ("`/`", {"artifact": "/", "quote": "uid=0(root)"}, "No se pudo leer el artefacto"),
@@ -9862,11 +9998,29 @@ def cmd_selftest() -> None:
                "index lists only workspaces with scope.txt, a valid name and a confined real path")
             ok("REQ-RPT-001", not any(c in body for c in ("CANARY-TITLE", "CANARY-TARGET", "CANARY-OUT")),
                "index shows no finding title, target or evidence")
-            beta_card = re.search(r'<article class="workspace-card">.*?href="/w/beta/".*?</article>', body, re.S)
-            ok("REQ-RPT-001", beta_card is not None and tiles_of(beta_card.group(0)) ==
-               {"Hallazgos": "0", "Críticos": "0", "Altos": "0", "Confirmados": "0/0"}
-               and "Último cambio" in beta_card.group(0) and "—" in beta_card.group(0),
-               "workspace without findings.jsonl appears as a card with authorized zero counts and no date")
+            index_rows = lambda text_: {m.group(1): r for r in re.findall(r"<tr>.*?</tr>", text_, re.S) if (m := re.search(r'href="/w/([^"/]+)/"', r))}
+            beta_row = index_rows(body).get("beta", "")
+            ok("REQ-RPT-001", tiles_of(beta_row) == {"Críticos": "0", "Altos": "0", "Por validar": "0", "Confirmados": "0/0"}
+               and "Último cambio" in body and '<time title="—">—</time>' in beta_row,
+               "workspace without findings.jsonl appears as a row with authorized zero counts and no date")
+            found = view(ctx1, "/", "q=ALP")
+            make_workspace(tmp / "rp", "pend", [{"id": "F-1", "title": "t", "severity": "high", "status": "needs_validation"}])
+            make_workspace(tmp / "rp", "calm", [{"id": "F-1", "title": "t", "severity": "high", "status": "hypothesis"}])
+            pending_only = view(Ctx(tmp / "rp", 4999, True), "/", "pendientes=1")
+            hostile_q = view(ctx1, "/", "q=" + "%22%3E%3Cscript%3Ex%3C/script%3E")
+            ok("REQ-RPT-001", list(index_rows(found[2])) == ["alpha"] and 'value="ALP"' in found[2] and "1 de 2 workspaces" in found[2]
+               and 'http-equiv="refresh"' not in found[2] and "script-src" not in found[1]["content-security-policy"],
+               "the index search keeps only the workspaces whose name contains the text (case-insensitive), with no auto-refresh and no script")
+            ok("REQ-RPT-001", list(index_rows(pending_only[2])) == ["pend"] and tiles_of(pending_only[2])["Por validar"] == "1"
+               and "1 de 2 workspaces" in pending_only[2] and 'content="15"' in pending_only[2],
+               "«Solo con pendientes» keeps only workspaces with a needs_validation finding")
+            ok("REQ-RPT-001", hostile_q[0] == 200 and "<script>x" not in hostile_q[2] and "&quot;&gt;&lt;script&gt;" in hostile_q[2]
+               and not index_rows(hostile_q[2]) and "Ningún workspace coincide" in hostile_q[2],
+               "a hostile search text is escaped and matches nothing")
+            ok("REQ-RPT-007", all(view(ctx1, p)[2].count('<link rel="icon" type="image/png" href="data:image/png;base64,') == 1 for p in ("/", "/w/alpha/", "/w/alpha/f/1"))
+               and view(ctx1, "/favicon.ico")[0] == 404, "every page carries the tab icon inline as a data: PNG; no icon route exists")
+            ok("REQ-RPT-001", [ago(1000, 1000 + d) for d in (5, 120, 7200, 3 * 86400)] == ["recién", "hace 2 min", "hace 2 h", "hace 3 d"]
+               and ago(None) == "—" and ago(4e11) == "—", "the age is coarse and an absent or absurd mtime shows a dash")
             make_workspace(root1, "gamma", [])
             ok("REQ-RPT-001", 'content="15"' in body, "the index (and only the index) refreshes itself every 15 s")
             ok("REQ-RPT-001", 'href="/w/gamma/"' in view(ctx1, "/")[2], "a workspace created while the module is up appears on the next load")
@@ -10328,7 +10482,7 @@ def cmd_selftest() -> None:
             ok("REQ-RPT-008", view(ctx3_disk, "/actualizar", method="POST", extra={"Sec-Fetch-Site": "same-origin"})[0] == 200
                and theme_post == [303] * 4 and (ledger_hash(), listing()) == before,
                "after every route, the update action and POST /tema every ledger sha256 and directory listing is unchanged")
-            hrefs = [h for h in re.findall(r'href="([^"]*)"', det2) if not re.fullmatch(r"#i-[a-z-]+", h)]
+            hrefs = [h for h in re.findall(r'href="([^"]*)"', det2) if not re.fullmatch(r"#i-[a-z-]+", h) and f'href="{h}"' not in FAVICON]  # the module's own inline tab icon
             ok("REQ-RPT-008", 'Artefacto: <code>loot/a.txt</code>' in det2
                and all(h in ("/", "/w/ws/", "/w/ws/reporte", "/w/ws/galeria", "#resumen", "#evidencia", "#registro", "#comentarios", "#asistente", "?salida=1#asistente", "?editar=1") for h in hrefs)
                and 'href="loot/a.txt"' not in det2,
@@ -10568,9 +10722,9 @@ def cmd_selftest() -> None:
                and THEMES["dark"]["text"] == "#F2F6F3" and THEMES["dark"]["accent"] == "#C0F425"
                and THEMES["light"]["bg"] == "#F6F8F5" and THEMES["light"]["surface"] == "#FFFFFF"
                and THEMES["light"]["text"] == "#17251D" and '"Space Grotesk"' in CSS and '"JetBrains Mono"' in CSS
-               and "grid-template-columns:repeat(3,minmax(0,1fr))" in CSS
+               and ".ws-table th:nth-child(6){display:none}" in CSS
                and "@media(max-width:1279px)" in CSS and "@media(max-width:639px)" in CSS,
-               "Atlas base colors and type stacks map into the two themes; workspace cards follow the three breakpoints")
+               "Atlas base colors and type stacks map into the two themes; the workspace list follows the breakpoints")
             # spec 029 (tema claro neutro): white fields with a 3:1 edge, a grey preview canvas, dark green (not lime) for
             # selection marks in light; the dark theme draws exactly the colours it drew before (the new tokens alias old ones)
             dk, lt = THEMES["dark"], THEMES["light"]
