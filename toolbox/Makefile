@@ -2,14 +2,21 @@
 # run here for local analysis on pulled-back artifacts; run on the operator's
 # box for live-target work. The target is never baked in — pass it at runtime.
 IMAGE      := gekko-toolbox
-TAG        := $(shell date -u +%Y%m%d)
-REPO_ROOT  := $(shell git rev-parse --show-toplevel)
-RUN        := docker run --rm -it -v $(REPO_ROOT):/work -w /work $(IMAGE):latest
+# PDF maintenance needs neither Git nor a toolbox image tag.
+TAG        = $(shell date -u +%Y%m%d)
+REPO_ROOT  = $(shell git rev-parse --show-toplevel)
+RUN        = docker run --rm -it -v $(REPO_ROOT):/work -w /work $(IMAGE):latest
 
-.PHONY: build shell run vpn versions save help
+.PHONY: build build-pdf recover-pdf shell run vpn versions save help
 
 build:     ## Build the image (tags :latest and :YYYYMMDD)
 	docker build -t $(IMAGE):latest -t $(IMAGE):$(TAG) .
+
+build-pdf: ## Import the approved offline PDF image into the local rootless store
+	/usr/bin/python3 -IB pdf/install.py install
+
+recover-pdf: ## Recover the PDF turn interactively with all report modules stopped
+	/usr/bin/python3 -IB pdf/install.py recover
 
 shell:     ## Interactive shell with the repo mounted at /work
 	$(RUN)

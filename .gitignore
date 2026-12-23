@@ -5,15 +5,14 @@ labs/
 .claude/agent-memory/
 .claude/scheduled_tasks.lock
 .claude/settings.local.json
+# memsearch plugin: per-project session memory (can hold engagement data)
+.memsearch/
 
 # VPN configs are PII / session secrets — never commit
 *.ovpn
 
 # Engagement working dirs hold live loot/creds/PII — never commit
 engagements/
-
-# Stray top-level recon output: keep it under engagements/
-/utu/
 
 # Deliverables & content drafts are built from engagement findings — never commit
 reports/
@@ -29,9 +28,7 @@ kb/payloads/bad-epoll-cve-2026-46242/
 control-plane.env
 cookies.txt
 
-# Toolbox build artifacts: transient KB + agent-roster staging for the saved image.
-toolbox/_kb/
-toolbox/_agents/
+# Toolbox build artifacts: the saved image.
 toolbox/*.tar.gz
 
 # gekko-guard per-engagement allowlist (holds target IPs)
@@ -51,8 +48,12 @@ scope.txt
 # ephemeral: symlinked to a Pi install only to run toolbox/tests/*.ts (typebox); never committed
 toolbox/node_modules
 
-# un `npm install` en la raíz tampoco se versiona: el repo no tiene paso de instalación
+# a root `npm install` is not versioned either: the repo has no install step
 /node_modules/
 
 # Spec 041: sources for @agent-knowledge-curator left from the report module; never published
 /docs/kb-inbox/
+
+# Spec 066: the OCI image is installed locally and never published.
+/toolbox/.pdf-release/
+/render.oci.tar

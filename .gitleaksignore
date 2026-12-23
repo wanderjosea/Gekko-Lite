@@ -1,0 +1,8 @@
+# Commit-qualified fingerprints of historical paths (shared history with the full edition).
+# False positives: example commands in KB with placeholder credentials (admin:admin, admin:PASS, TARGET, etc.)
+a5f3a13ab6414810ce8e886ea236931804ecec5c:.claude/kb/payloads/reverse-shells.md:curl-auth-user:90
+a5f3a13ab6414810ce8e886ea236931804ecec5c:.claude/kb/payloads/reverse-shells.md:curl-auth-user:93
+a5f3a13ab6414810ce8e886ea236931804ecec5c:.claude/kb/techniques/web-app-attacks.md:curl-auth-user:47
+a5f3a13ab6414810ce8e886ea236931804ecec5c:.claude/kb/tools/service-enumeration.md:curl-auth-user:128
+a5f3a13ab6414810ce8e886ea236931804ecec5c:.claude/kb/tools/service-enumeration.md:curl-auth-user:130
+a5f3a13ab6414810ce8e886ea236931804ecec5c:.claude/kb/tools/service-enumeration.md:curl-auth-user:54

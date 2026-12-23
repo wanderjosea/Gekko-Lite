@@ -52,6 +52,8 @@ pc_multi() { # <desc> <block|allow> <files...>   (env GEKKO_SPEC_UNCHANGED se he
   check "$desc" "$want" bash -c "cd '$pc' && '$HOOKS/pre-commit'"
 }
 pc_multi "boundary file alone blocked"            block "toolbox/gekko-guard.ts"
+pc_multi "web test module alone blocked"          block ".claude/tools/findings_web_ratings_selftest.py"
+pc_multi "web test package alone blocked"         block ".claude/tools/findings_web_tests/pdf.py"
 pc_multi "boundary + spec allowed"                allow "toolbox/gekko-guard.ts" "specs/SECURITY-GUARDRAILS-SPEC.md"
 GEKKO_SPEC_UNCHANGED=1 pc_multi "boundary alone + GEKKO_SPEC_UNCHANGED allowed" allow "toolbox/gekko-guard.ts"
 pc_multi "non-boundary file allowed"              allow "toolbox/other.ts"
@@ -80,7 +82,9 @@ pc_hist "rename adding a token blocked"            block "notes.md"             
 GEKKO_SPEC_UNCHANGED=0 pc_multi "override=0 blocked"   block "toolbox/gekko-guard.ts"
 GEKKO_SPEC_UNCHANGED=yes pc_multi "override=yes blocked" block "toolbox/gekko-guard.ts"
 for b in toolbox/gekko-panel-selftest.ts \
-         .claude/tools/findings_web.py tools/report-test.sh tools/toolbox-test.sh; do
+         .claude/tools/findings_web.py .claude/tools/findings_pkg/io_safe.py .claude/tools/findings_web_pkg/core.py \
+         tools/report-test.sh tools/toolbox-test.sh \
+         tools/gekko-op.sh tools/gekko-op-socks.py tools/gekko-op-socks-selftest.py; do
   pc_multi "boundary $b alone blocked" block "$b"
 done
 
@@ -100,6 +104,8 @@ echo "pre-commit (tools/report-test.sh al tocar ledger/módulo):"
 pc_rt "ledger + spec, stub ok allowed"        allow 0    yes .claude/tools/findings.py "$S"
 pc_rt "ledger + spec, stub falla blocked"     block 1    yes .claude/tools/findings.py "$S"
 pc_rt "módulo + spec, stub falla blocked"     block 1    yes .claude/tools/findings_web.py "$S"
+pc_rt "findings_pkg + spec, stub falla blocked"     block 1    yes .claude/tools/findings_pkg/io_safe.py "$S"
+pc_rt "findings_web_pkg + spec, stub falla blocked" block 1    yes .claude/tools/findings_web_pkg/core.py "$S"
 pc_rt "saneador + spec, stub falla blocked"   block 1    yes .claude/tools/sanitize_target_content.py "$S"
 pc_rt "ledger + spec, sin stub blocked"       block none no  .claude/tools/findings.py "$S"
 pc_rt "archivo ajeno, stub que falla allowed" allow 1    no  notes.md

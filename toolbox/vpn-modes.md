@@ -20,7 +20,9 @@ container shares the host network (`--net=host`), so its tools use the host's
 ## Restricted VPN mode  (agent-driven — host is NOT on the VPN)
 
 OpenVPN runs INSIDE the toolbox container (bridge net, its own network
-namespace). Only the container reaches the target; the operator's host has no
+namespace). Under Pi HITL toolbox mode (spec 030) it runs in the workspace's
+sidecar `gekko-net-<ws>`, which owns that namespace and its egress filter; the
+model's container `gekko-tb-<ws>` joins it without `NET_ADMIN`. Only the container reaches the target; the operator's host has no
 route to it. The agent runs recon/enum directly and reports back.
 
 ![Restricted VPN mode](vpn-restricted.png)

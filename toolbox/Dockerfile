@@ -20,6 +20,7 @@ RUN apt-get update \
       ffuf feroxbuster gobuster wpscan sqlmap hydra \
       nmap john hashcat smbclient ldap-utils \
       mosquitto-clients regripper \
+      apktool jadx \
       python3-pip pipx curl ca-certificates libcap2-bin iputils-ping openssh-server \
  && pip install --break-system-packages paho-mqtt \
  && apt-get clean && rm -rf /var/lib/apt/lists/*
@@ -60,6 +61,34 @@ RUN pip install --break-system-packages libfaketime
 # cryptography — no pyOpenSSL version dependency.
 COPY patches/fix-impacket-adcs-py314.py /tmp/fix-impacket-adcs-py314.py
 RUN python3 /tmp/fix-impacket-adcs-py314.py && rm /tmp/fix-impacket-adcs-py314.py
+
+# Egress filter (spec 030): the workspace sidecar gekko-net-<ws> loads an nftables
+# ruleset (deny by default, allow scope.txt) in the network the model's container
+# joins without NET_ADMIN. Kept as a late layer so earlier layers stay cached.
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends nftables \
+    && rm -rf /var/lib/apt/lists/*
+
+# Offline toolchain (the model's container has no internet at runtime): C/Go
+# compilers + libs to build kernel PoCs, zip for packaging, rockyou unpacked,
+# and windows-binaries (nc.exe) to serve over SMB. Late layer: earlier ones stay cached.
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+      gcc make golang-go libmnl-dev libnftnl-dev zip windows-binaries \
+ && gunzip -k /usr/share/wordlists/rockyou.txt.gz \
+ && rm -rf /var/lib/apt/lists/*
+
+# Public PoCs, source only, pinned by commit and read before pinning. Go modules
+# are vendored so `make` works with no network. Reviewed: no unrelated network
+# calls; the synacktiv exploit only talks to 127.0.0.1 and runs ip(8).
+ARG CVE_2023_35001_COMMIT=80ff412dc821617a4501bd206264106454cca9b1
+ARG CVE_2023_36664_COMMIT=1358b92f822a9c239d4876f3a37a7894dd37a411
+RUN mkdir -p /opt/pocs \
+ && git clone -q https://github.com/synacktiv/CVE-2023-35001 /opt/pocs/CVE-2023-35001 \
+ && git -C /opt/pocs/CVE-2023-35001 checkout -q ${CVE_2023_35001_COMMIT} \
+ && (cd /opt/pocs/CVE-2023-35001 && go mod vendor) \
+ && git clone -q https://github.com/jakabakos/CVE-2023-36664-Ghostscript-command-injection /opt/pocs/CVE-2023-36664 \
+ && git -C /opt/pocs/CVE-2023-36664 checkout -q ${CVE_2023_36664_COMMIT} \
+ && rm -rf /opt/pocs/*/.git /opt/pocs/CVE-2023-36664/*.png /opt/pocs/CVE-2023-36664/*.jpg \
+ && chmod -R a+rX /opt/pocs
 
 # Manifest of what actually shipped — auditable/reproducible engagements.
 RUN { echo "# built: $(date -u +%FT%TZ)"; \

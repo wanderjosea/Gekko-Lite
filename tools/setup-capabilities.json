@@ -1,0 +1,7 @@
+{
+  "format": "gekko-capabilities-v1",
+  "backends": {
+    "jsonl": {"backend": "jsonl", "row_read": 1, "row_write": 0, "schema": 0, "history": 0},
+    "postgresql": {"backend": "postgresql", "row_read": 1, "row_write": 1, "schema": 3, "history": 1}
+  }
+}

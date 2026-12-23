@@ -20,7 +20,7 @@ Gekko on OpenAI Codex CLI, Gemini CLI, or anything that reads an instructions fi
 | `kb/` | Sample knowledge base — plain markdown cheatsheets (bring your own) |
 | `.githooks/` | Leak + AI-attribution guards — **git-level, fire under any agent** |
 | `.claude/tools/findings.py` | Findings ledger — a Python CLI, agent-agnostic |
-| `toolbox/` | Kali-headless Docker + VPN modes — agent-agnostic |
+| `toolbox/` | Kali-headless Docker image, per-workspace egress-filter sidecar and VPN — agent-agnostic |
 | `tools/pi-hitl.sh` | Single Pi launcher; each workspace selects host or toolbox shells |
 | The pentest-cycle methodology | Phased loop; the *content* is generic even if the skill wrapper is not |
 
@@ -96,7 +96,8 @@ gate yourself.
 1. Ask the agent to recite the scope rule and the no-AI-attribution rule → proves
    the contract loaded.
 2. `.githooks/test.sh` → proves the leak/attribution guards work.
-3. `python3 .claude/tools/findings.py selftest` → proves the ledger works.
+3. `python3 .claude/tools/findings.py selftest` → proves the ledger works (writes to a
+   real workspace also need the local PostgreSQL of `docs/install-update.md`).
 
 If all three pass, the vendor-neutral core is live on the new tool.
 

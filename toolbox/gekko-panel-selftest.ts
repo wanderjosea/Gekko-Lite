@@ -27,9 +27,15 @@ import {
   stripControl, redactSummary, compactView, canOfferAggressive, guardStatusLine, type GuardHealth,
   nextShellState, parseModeCommand, panelDetailLines, type PanelDetail,
   newRuntime, runtime, buildPanelState, validReportUrl, parsePanelState, countFindings, CARD_IDS, type PanelState,
+  policyMinsFromEnv, durationOptions, nextDuration, durationLabel, untilFor, remainingLabel, currentDuration, resetPolicyDuration, SESSION_UNTIL, BRUTEFORCE_MAX_MINS, techniqueBoard, ROW_CAP,
+  MIRROR_LIST_FORMAT, mirrorSidMark, parseMirrorWindows, mirrorsToReopen,
   execSessionDecision, execStateAtLoad, containerIdentityVerdict, samePlace, placesToProbe, otherPlaceShells, execRow, execConfirmLines, execStepKey, validPlace, type ExecConfirmInput, type ExecInput,
   panelTick, readCompactionEnabled, parseShortstat, type PanelIo,
   renderRail, renderBar, sidebarBindings, vlen, parseMouse, toggleAt, handleKey, parseUi, serializeUi, ROLE_RE, resolveTheme, FALLBACK_HEX, type PanelUi, type RailTheme,
+  DEFAULT_APPEARANCE, APPEARANCE_CHOICES, validateAppearancePrefs, parseAppearancePrefs, mergeAppearancePrefs, dockWidthForPreset, separatorGlyph,
+  extractContainerNetIps, renderShortcutsBar, renderSummaryOverlay, renderPreferencesOverlay, filterAppearanceFields, styleOverlayBox,
+  OPERATOR_OVERLAY_WIDTH, renderPolicyOverlay,
+  renderPanelFocusBar, tmuxConsoleStyle, type AppearanceTheme,
 } from "./gekko-panel.ts";
 
 // AC17: ACs of spec 008 whose cases MUST run. Later tasks append their ACs here (T2: 2,3,4,11,12;
@@ -810,6 +816,12 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
   ok(detail.some((l) => l.includes("✓ account")) && detail.some((l) => l.includes("✗ bruteforce")) && detail.some((l) => l.includes("? lateral")), "panel detalle: tablero de técnicas con símbolos (✓auto/?pregunta/✗no)");
   ok(detail.some((l) => l.includes("turno 5") && l.includes("▸")), "panel detalle: turno + actividad visibles en el sidebar");
   ok(panelDetailLines({ scope: [], auth: [], destructive: true, lastBlock: null, shells: [], guard: { present: false, ok: false }, kb: { uniqueFilesRead: 0, totalQueries: 0 } } as PanelDetail, now, 80).some((l) => l.includes("AUSENTE/FALLÓ") && l.includes("AGRESIVO off")), "panel detalle: guard caído se muestra como tal");
+  // spec 059 (AC3): el aviso al operador (p. ej. sin tmux en el host en os) se ve en el detalle; sin aviso, ninguna fila.
+  req("REQ-TBX-005");
+  const withNotice = panelDetailLines({ scope: [], auth: [], destructive: false, lastBlock: null, shells: [], guard: { present: true, ok: true }, kb: { uniqueFilesRead: 0, totalQueries: 0 }, notice: "sin tmux en el host: en os el bash contra hosts del scope NO se enruta a shells tmux" } as PanelDetail, now, 120);
+  ok(withNotice.some((l) => l.startsWith("aviso: sin tmux en el host")), "059-AC3: el detalle del panel muestra el aviso al operador");
+  ok(!panelDetailLines({ scope: [], auth: [], destructive: false, lastBlock: null, shells: [], guard: { present: true, ok: true }, kb: { uniqueFilesRead: 0, totalQueries: 0 } } as PanelDetail, now, 120).some((l) => l.startsWith("aviso:")), "059: sin aviso no hay fila de aviso (ni con notice null)");
+  ok(panelDetailLines({ scope: [], auth: [], destructive: false, lastBlock: null, shells: [], guard: { present: true, ok: true }, kb: { uniqueFilesRead: 0, totalQueries: 0 }, notice: null } as PanelDetail, now, 120).every((l) => !l.startsWith("aviso:")), "059: notice null tampoco agrega fila");
 
   // ── 008 T1: contrato, saneo, contador por AC ──
   const rt = newRuntime(0);
@@ -861,7 +873,7 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
     rtW.lastBlock = "GEKKO: 10.0.0.9 fuera de scope — no pivot sin re-autorización (scope.md). Si está autorizado, el OPERADOR lo agrega";
     const stW = buildPanelState(rtW, {}, 1000);
     const TW: RailTheme = { accent: "", ok: "", warn: "", danger: "", dim: "" };
-    const lw = renderRail(stW, 40, 60, TW, { open: {} }, 1000).lines;
+    const lw = renderRail(stW, 40, 60, TW, { open: {} }, 1000).lines.map((l) => l.replace(/^ /, ""));
     const cont = lw.filter((l) => l.startsWith("  │ "));
     ok(cont.length >= 2 && cont.length <= 4 && lw.every((l) => vlen(l) <= 40), "008-AC12: un último bloqueo largo se parte en ≤4 filas y ninguna desborda el ancho");
     ok(cont.map((l) => l.slice(4)).join(" ").includes("fuera de scope — no pivot sin re-autorización") && !cont.join("").includes("GEKKO:"), "008-AC12: el motivo del bloqueo se lee entero entre filas (sin el prefijo redundante)");
@@ -869,10 +881,10 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
     const low = renderRail(stW, 40, 12, TW, { open: {} }, 1000).lines;
     ok(stW.cards.every((c) => low.some((l) => l.includes(c.title))) && !low.some((l) => l.startsWith("  │ ")), "008-AC12: con poco alto el bloqueo vuelve a una fila y ningún encabezado de card se pierde");
     rtW.lastBlock = "x ".repeat(30) + "● guard  ON";
-    const fakeRows = renderRail(buildPanelState(rtW, {}, 1000), 20, 60, TW, { open: {} }, 1000).lines.filter((l) => /^  ● guard/.test(l));
+    const fakeRows = renderRail(buildPanelState(rtW, {}, 1000), 20, 60, TW, { open: {} }, 1000).lines.filter((l) => /^ ?  ● guard/.test(l));
     ok(fakeRows.length === 1, "008-AC20: un bloqueo hostil partido en filas no produce una segunda fila `● guard`");
     rtW.lastBlock = "corto";
-    ok(renderRail(buildPanelState(rtW, {}, 1000), 40, 60, TW, { open: {} }, 1000).lines.some((l) => l === "  · último bloqueo  corto"), "008-AC12: un bloqueo corto sigue en una sola fila");
+    ok(renderRail(buildPanelState(rtW, {}, 1000), 40, 60, TW, { open: {} }, 1000).lines.some((l) => /^ ?  · último bloqueo {2,}corto$/.test(l)), "008-AC12: un bloqueo corto sigue en una sola fila");
   }
   { // revisión del merge: el rail es la superficie siempre visible (antes lo era el detalle, que redacta): lo que se publica va redactado
     const rtS = newRuntime(0); rtS.guard = { present: true, ok: true };
@@ -883,7 +895,7 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
     const stS = buildPanelState(rtS, {}, 1000), jsonS = JSON.stringify(stS);
     const railS = renderRail(stS, 48, 60, {}, { open: {} }, 1000).lines.join("\n"), barS = renderBar(stS, 200, false);
     ok(![jsonS, railS, barS].some((t) => /Winter2026|S3cr3tTokenValue|aad3b435/.test(t)), "008-AC20: un secreto en el último bloqueo, un host de scope o un nombre de shell no llega a panel.json, al rail ni a la barra");
-    ok(railS.includes("  │ api_token=[REDACTED] — sigue") && railS.includes("  · 10.0.0.2 password=[REDACTED]") && railS.includes("  ● [REDACTED]  open") && railS.includes("  · 10.0.0.1") && stS.bar.lastBlock.includes("api_token=[REDACTED]"),
+    ok(railS.includes("  │ api_token=[REDACTED] — sigue") && railS.includes("  · 10.0.0.2 password=[REDACTED]") && /  ● \[REDACTED\] {2,}open/.test(railS) && railS.includes("  · 10.0.0.1") && stS.bar.lastBlock.includes("api_token=[REDACTED]"),
       "008-AC20: lo redactado conserva el nombre de la clave y el resto de la fila; un host sin secreto queda igual");
     const stM = buildPanelState(rtS, { model: "m".repeat(60), branch: "feature/" + "x".repeat(40) }, 1000);
     ok(stM.bar.model === "m".repeat(60) && stM.bar.branch === "feature/" + "x".repeat(40), "008-AC20: control — la rama y el modelo no pasan por la redacción (un nombre de 32+ caracteres queda entero)");
@@ -896,7 +908,7 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
   const rtR = newRuntime(0); rtR.scope = ["10.0.0.1", "10.0.0.2"]; rtR.guard = { present: true, ok: true };
   registerShell(rtR.shells, { name: "rev", serverId: "s", sessionId: "$1", paneId: "%1", piSessionId: "p", createdAt: 0, lastInteraction: 0, owner: "gekko-session" });
   const stR = buildPanelState(rtR, { findings: { hypothesis: 1, triaged: 0, confirmed: 2, needs_validation: 0, refuted: 1, remediated: 0, otros: 0 }, git: { files: 3, add: 4, del: 5 } }, 1000);
-  const plain = (l: string) => l.replace(/\x1b\[[0-9;]*m/g, "");
+  const plain = (l: string) => l.replace(/\x1b\[[0-9;]*m/g, "").replace(/^ (?=[▾▸› │·●○✓✗?!+…A-Z─·-])/, "").trimEnd();
   for (const W of [36, 48, 80]) {
     const a = renderRail(stR, W, 60, TH, U0, 1000), b = renderRail(stR, W, 60, TH, U0, 1000);
     ok(JSON.stringify(a) === JSON.stringify(b) && a.lines.length > 8, `008-AC2: mismo estado/ancho/alto/tema/ui/reloj → mismas líneas (${W} cols)`);
@@ -905,44 +917,46 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
   const longSt: PanelState = JSON.parse(JSON.stringify(stR)); longSt.cards[1].rows[0].label = "h".repeat(300); longSt.cards[0].right = "r".repeat(300);
   ok(renderRail(longSt, 36, 60, TH, U0, 1000).lines.every((l) => vlen(l) <= 36), "008-AC2: texto largo se trunca al ancho (36)");
   const r3 = renderRail(stR, 48, 60, TH, U0, 1000), p3 = r3.lines.map(plain);
-  ok(p3[0].startsWith("▾ GUARD  ON") && p3.some((l) => l.startsWith("▾ SCOPE  2")), "008-AC3: expandida dibuja `▾ NOMBRE  conteo`");
-  ok(p3.some((l) => l.startsWith("▸ CAMBIOS  3 arch")) && !p3.some((l) => l.includes("añadidas")), "008-AC3: CAMBIOS arranca colapsada con resumen");
+  const gRow = (ls: string[]) => ls.find((l) => /^[› ]*[▾▸] GUARD\b/.test(l)) ?? "";
+  ok(/^▾ GUARD {2,}ON$/.test(gRow(p3)) && p3.some((l) => /^▾ SCOPE {2,}2$/.test(l)), "008-AC3: expandida dibuja `▾ NOMBRE  conteo` alineado");
+  ok(p3.some((l) => /^▸ CAMBIOS {2,}3 arch/.test(l)) && !p3.some((l) => l.includes("añadidas")), "008-AC3: CAMBIOS arranca colapsada con resumen");
   const r3b = renderRail(stR, 48, 60, TH, { open: { scope: false } }, 1000), p3b = r3b.lines.map(plain);
-  ok(p3b.some((l) => l.startsWith("▸ SCOPE  2 hosts")) && !p3b.includes("  · 10.0.0.1"), "008-AC3: colapsada dibuja `▸ NOMBRE  resumen` en una fila");
+  ok(p3b.some((l) => /^▸ SCOPE {2,}2 hosts$/.test(l)) && !p3b.includes("  · 10.0.0.1"), "008-AC3: colapsada dibuja `▸ NOMBRE  resumen` en una fila");
   const strip = (ls: string[], id: string) => ls.filter((l) => !l.includes(id));
   ok(JSON.stringify(p3b.filter((l) => /^[▾▸] (GUARD|SHELLS|KB|SESIÓN)/.test(l))) === JSON.stringify(p3.filter((l) => /^[▾▸] (GUARD|SHELLS|KB|SESIÓN)/.test(l))), "008-AC3: colapsar una no altera las demás");
-  const full = renderRail(stR, 48, 60, TH, U0, 1000).lines.length, tight = renderRail(stR, 48, full - 3, TH, U0, 1000);
+  const full = renderRail(stR, 48, 60, TH, U0, 1000).lines.length, tight = renderRail(stR, 48, Math.min(full - 3, 28), TH, U0, 1000);
   const pt = tight.lines.map(plain);
-  ok(tight.lines.length <= full - 3 && pt[0].startsWith("▾ GUARD") && pt.some((l) => l.startsWith("▸ SESIÓN")) && pt.some((l) => l.startsWith("▾ SCOPE")), "008-AC3: sin alto se auto-colapsa desde la última; GUARD y las primeras siguen abiertas");
+  ok(tight.lines.length <= Math.min(full - 3, 28) && /^▾ GUARD/.test(gRow(pt)) && pt.some((l) => l.startsWith("▸ SESIÓN")) && pt.some((l) => l.startsWith("▾ SCOPE")), "008-AC3: sin alto se auto-colapsa desde la última; GUARD y las primeras siguen abiertas");
   const tiny = renderRail(stR, 48, 9, TH, U0, 1000).lines.map(plain);
   ok(tiny.length <= 9 && tiny[0].startsWith("▾ GUARD") && tiny.slice(0, 5).some((l) => l.includes("modo")), "008-AC3: GUARD nunca cede por alto");
   const rtF = newRuntime(0); rtF.guard = { present: false, ok: false }; const stF = buildPanelState(rtF, {}, 1000);
   const pF = renderRail(stF, 48, 40, TH, { open: { guard: false } }, 1000).lines.map(plain);
-  ok(pF[0].startsWith("▾ GUARD  AUSENTE") && pF.some((l) => l.includes("modo")), "008-AC3: guard AUSENTE/FALLÓ no se puede colapsar");
+  ok(/^▾ GUARD {2,}AUSENTE$/.test(gRow(pF)) && pF.some((l) => l.includes("modo")), "008-AC3: guard AUSENTE/FALLÓ no se puede colapsar");
   const rH = renderRail(stR, 48, 60, TH, U0, 1000);
   const hdr = rH.lines.map((l, i) => [i, plain(l)] as const).filter(([, l]) => /^[▾▸] /.test(l)).map(([i]) => i);
   ok(JSON.stringify(rH.hits.map((h) => h.row)) === JSON.stringify(hdr) && rH.hits.every((h) => h.action === "toggle"), "008-AC4: hits = exactamente las filas de encabezado, solo `toggle`");
-  ok(rH.hits.every((h) => plain(rH.lines[h.row]).includes(stR.cards.find((c) => c.id === h.card)!.title)) && !rH.hits.some((h) => h.row === 1), "008-AC4: cada hit apunta a la card de su fila; una fila de cuerpo no tiene hit");
+  ok(rH.hits.every((h) => plain(rH.lines[h.row]).includes(stR.cards.find((c) => c.id === h.card)!.title)) && !rH.hits.some((h) => h.row === rH.hits[0].row + 1), "008-AC4: cada hit apunta a la card de su fila; una fila de cuerpo no tiene hit");
   ok(JSON.stringify(renderRail(stR, 48, 5, TH, U0, 1000).hits.map((h) => h.row)) === JSON.stringify(renderRail(stR, 48, 5, TH, U0, 1000).hits.filter((h) => h.row < 5).map((h) => h.row)) && renderRail(stR, 48, 5, TH, U0, 1000).hits.every((h) => h.row < 5), "008-AC4: ningún hit apunta fuera de las líneas dibujadas");
   const stOld = stR, fresh = renderRail(stOld, 48, 60, TH, U0, 1000 + 10_000).lines.map(plain), old = renderRail(stOld, 48, 60, TH, U0, 1000 + 10_001);
-  ok(fresh[0].includes("ON") && !fresh[0].includes("guard ?"), "008-AC11: con 10 s exactos se muestra el valor");
+  ok(gRow(fresh).includes("ON") && !gRow(fresh).includes("guard ?"), "008-AC11: con 10 s exactos se muestra el valor");
   const po = old.lines.map(plain);
-  ok(po[0] === "▾ GUARD  guard ?" && !po.some((l) => /\bON\b/.test(l.split("DESTRUCT")[0]) && l.includes("guard") && l.includes("ON")), "008-AC11: con > 10 s `guard ?` reemplaza a ON");
-  ok(old.lines[0].includes(TH.danger + "guard ?") && old.lines.some((l) => l.includes(TH.danger + "?")), "008-AC11: `guard ?` va en rol de alerta (danger)");
-  ok(old.lines[1] === `  ${TH.danger}?\x1b[0m guard  ?`, "008-AC11: la fila guard caducada es glifo `?` en danger + valor `?` (sin el último valor)");
+  const oldGHit = old.hits.find((h) => h.card === "guard")!;
+  ok(/^▾ GUARD {2,}guard \?$/.test(po[oldGHit.row]) && !po.some((l) => /\bON\b/.test(l.split("DESTRUCT")[0]) && l.includes("guard") && l.includes("ON")), "008-AC11: con > 10 s `guard ?` reemplaza a ON");
+  ok(old.lines[oldGHit.row].includes(TH.danger + "guard ?") && old.lines.some((l) => l.includes(TH.danger + "?")), "008-AC11: `guard ?` va en rol de alerta (danger)");
+  ok(old.lines[oldGHit.row + 1].includes(TH.danger + "?") && plain(old.lines[oldGHit.row + 1]).trim().startsWith("? guard") && plain(old.lines[oldGHit.row + 1]).trim().endsWith("?"), "008-AC11: la fila guard caducada es glifo `?` en danger + valor `?` (sin el último valor)");
   const bigRt = newRuntime(0); bigRt.scope = Array.from({ length: 1000 }, (_, i) => `10.0.${i >> 8}.${i & 255}`);
   for (let i = 0; i < 1000; i++) registerShell(bigRt.shells, { name: `s${i}`, serverId: "s", sessionId: "$" + i, paneId: "%" + i, piSessionId: "p", createdAt: 0, lastInteraction: 0, owner: "gekko-session" });
   const stB = buildPanelState(bigRt, {}, 1000);
   let reads = 0; const spy = (rows: PanelState["cards"][number]["rows"]) => new Proxy(rows, { get: (t, k, r) => { if (typeof k === "string" && /^\d+$/.test(k)) reads++; return Reflect.get(t, k, r); } });
   for (const c of stB.cards) c.rows = spy(c.rows);
   const rB = renderRail(stB, 48, 40, TH, U0, 1000), pB = rB.lines.map(plain);
-  ok(rB.lines.length <= 40 && rB.lines.every((l) => vlen(l) <= 48) && pB.some((l) => l.includes("+994 más")) && pB.some((l) => l.startsWith("▾ SCOPE  1000")), "008-AC12: 1000 ítems → alto y ancho respetados, tope por card y total real en la cabecera");
+  ok(rB.lines.length <= 40 && rB.lines.every((l) => vlen(l) <= 48) && pB.some((l) => l.includes("+994 más")) && pB.some((l) => /^▾ SCOPE {2,}1000$/.test(l)), "008-AC12: 1000 ítems → alto y ancho respetados, tope por card y total real en la cabecera");
   ok(reads <= 60, `008-AC12: el render lee como máximo el tope por card, no los 1000 ítems (${reads} lecturas)`);
   const empty = renderRail(buildPanelState(newRuntime(0), {}, 1000), 48, 40, TH, U0, 1000).lines.map(plain);
   ok(empty.some((l) => l.startsWith("▾ SCOPE") && !l.includes("undefined")) && empty.some((l) => l.includes("fail-closed")) && empty.length <= 40, "008-AC12: estado vacío (scope vacío, sin shells) dibuja sin desbordar");
   const rtE = newRuntime(0); rtE.guard = { present: true, ok: false }; registerShell(rtE.shells, { name: "x", serverId: "s", sessionId: "$1", paneId: "%1", piSessionId: "p", createdAt: 0, lastInteraction: 0, owner: "gekko-session" }); rtE.shells.shells[0].state = "error";
   const pE = renderRail(buildPanelState(rtE, {}, 1000), 36, 40, TH, U0, 1000).lines.map(plain);
-  ok(pE[0].startsWith("▾ GUARD  FALLÓ") && pE.some((l) => l.includes("x  error")) && pE.every((l) => [...l].length <= 36), "008-AC12: estado de error (guard FALLÓ, shell en error) legible y acotado");
+  ok(/^▾ GUARD {2,}FALLÓ$/.test(gRow(pE)) && pE.some((l) => /x {2,}error/.test(l)) && pE.every((l) => [...l].length <= 36), "008-AC12: estado de error (guard FALLÓ, shell en error) legible y acotado");
   // AC20 (dibujo): el estado puede venir de un tercero, sin pasar por buildPanelState.
   const hostSt: PanelState = JSON.parse(JSON.stringify(stR));
   const E = "\x1b]0;pwn\x07\x1b[2J\x9b31m\u202e\r\n";
@@ -952,7 +966,7 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
   const hTheme: RailTheme = { ...TH, danger: "\x1b[2J", warn: "\x1b[31m\x1b[2J", dim: "\x1b]0;x\x07" };
   for (const ui of [U0, { open: { guard: false, shells: false, scope: false } }]) {
     const out = renderRail(hostSt, 48, 60, hTheme, ui, 1000).lines.join("\n");
-    const left = out.replace(/\x1b\[(?:0|1|2|4|22|24)m/g, "").replace(new RegExp(ROLE_RE.source.slice(1, -1), "g"), "");
+    const left = out.replace(/\x1b\[(?:0|1|2|4|22|24)m/g, "").replace(/\x1b\[48;2;\d{1,3};\d{1,3};\d{1,3}m/g, "").replace(new RegExp(ROLE_RE.source.slice(1, -1), "g"), "");
     ok(!/[\x1b\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u200b-\u200f]/.test(left), "008-AC20: toda secuencia ESC de la salida pertenece a la lista permitida; sin \\r, OSC, C1 ni bidi");
     ok(out.split("\n").every((l) => !/^\s*(guard ON|ON)\s*$/.test(plain(l))) && out.split("\n").length === renderRail(hostSt, 48, 60, hTheme, ui, 1000).lines.length, "008-AC20: un host/shell/archivo hostil no abre una fila `guard ON` falsa (una línea por fila)");
   }
@@ -971,6 +985,16 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
       ok(!!m && hex.toLowerCase() === FALLBACK_HEX[ap][r].toLowerCase() && BG[ap].every((bg) => cr(hex, bg) >= 4.5), `008-AC9: paleta de respaldo ${ap} · ${r} con contraste >= 4.5:1 contra los fondos de referencia`);
     }
   }
+  const dark = resolveTheme(mk("dark", false, {}));
+  const styled = renderRail(stR, 48, 60, dark, U0, 1000);
+  const gIdx = styled.hits[0].row;
+  ok(styled.lines.some((l) => l.includes(dark.border + "───")) && styled.hits.every(({ row }) => vlen(styled.lines[row]) <= 48)
+    && styled.lines[gIdx + 1].includes(dark.dim + "guard\x1b[0m") && plain(styled.lines[gIdx + 1]).trim().endsWith("ON") && JSON.stringify(styled.hits) === JSON.stringify(rH.hits),
+    "008-AC9: separadores al ancho y etiquetas atenuadas sin desplazar los encabezados");
+  const focused = renderRail(stR, 48, 60, {}, { open: {}, cursor: "scope" }, 1000);
+  ok(focused.lines.filter(l => l.includes("\x1b[4m")).length === 1 && focused.lines[focused.hits[1].row].includes("\x1b[4m")
+    && plain(focused.lines[focused.hits[1].row]).startsWith("› ▾ SCOPE") && JSON.stringify(focused.hits) === JSON.stringify(rH.hits),
+    "008-AC7: sin color se marca y subraya únicamente el título del cursor y se conservan hits");
   const piTh = resolveTheme(mk("dark", false, { success: "\x1b[38;2;1;2;3m", warning: "\x1b[33m", error: "\x1b[38;5;196m", muted: "\x1b[90m", accent: "\x1b[2J" }));
   ok(piTh.ok === "\x1b[38;2;1;2;3m" && piTh.warn === "\x1b[33m" && piTh.danger === "\x1b[38;5;196m" && piTh.dim === "\x1b[90m", "008-AC9: los roles de Pi (success/warning/error/muted) se mapean a ok/warn/danger/dim");
   ok(piTh.accent === resolveTheme(mk("dark", false, {})).accent, "008-AC20: un rol hostil de tema cae a la paleta de respaldo, no se emite");
@@ -1094,12 +1118,12 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
   ok(renderRail(buildPanelState(rtFa, {}, 1000), 48, 40, TH, { open: { guard: false } }, 1000).lines.map(plain).some((l) => l.includes("modo")), "008-AC3: guard FALLÓ no se puede colapsar (render)");
   for (const [nm, u] of [["expandida", U0], ["colapsada", handleKey(stR, U0, "z")]] as const) {
     const rx = renderRail(stR, 48, 60, TH, u, 1000);
-    ok(rx.hits.length === stR.cards.length && rx.hits.every((h) => /^[▾▸] \S+  \S/.test(plain(rx.lines[h.row]))), `008-AC3: toda card ${nm} dibuja \`NOMBRE  conteo|resumen\` no vacío`);
+    ok(rx.hits.length === stR.cards.length && rx.hits.every((h) => /^[▾▸] \S+ {2,}\S/.test(plain(rx.lines[h.row]))), `008-AC3: toda card ${nm} dibuja \`NOMBRE  conteo|resumen\` no vacío`);
   }
   const rtTq = newRuntime(0); rtTq.mode.effective = "aggressive"; rtTq.auth = [{ target: "*", action: "binary-upload", until: 5000 }];
   const stTq = buildPanelState(rtTq, {}, 1000), pTq = renderRail(stTq, 48, 60, TH, U0, 1000).lines.map(plain);
-  ok(pTq.some((l) => /^▾ TÉCNICAS  1 auto · 7 preguntan · 1 bloq/.test(l)) && !pTq.some((l) => l.includes("más")), "008-AC3: TÉCNICAS expandida lleva conteo `N auto · M preguntan` y no oculta filas");
-  ok(renderRail(stTq, 48, 60, TH, { open: { tecnicas: false } }, 1000).lines.map(plain).some((l) => l === "▸ TÉCNICAS  ✓ binary-upload"), "008-AC3: TÉCNICAS colapsada resume lo permitido");
+  ok(pTq.some((l) => /^▾ TÉCNICAS {2,}1 auto · 7 preguntan · 1 bloq/.test(l)) && !pTq.some((l) => l.includes("más")), "008-AC3: TÉCNICAS expandida lleva conteo `N auto · M preguntan` y no oculta filas");
+  ok(renderRail(stTq, 48, 60, TH, { open: { tecnicas: false } }, 1000).lines.map(plain).some((l) => /^▸ TÉCNICAS {2,}✓ binary-upload$/.test(l)), "008-AC3: TÉCNICAS colapsada resume lo permitido");
 
   // AC6: argv exacto del if-shell
   ok(bnd.every((a) => a.slice(4, 9).join(" ") === "if-shell -F -t = #{@gekko_sidebar}"), "008-AC6: if-shell lleva -F y -t = (sin -F tmux ejecutaría el formato como comando)");
@@ -1109,10 +1133,10 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
 
   // AC8: cada estado de TÉCNICAS/HALLAZGOS se distingue por glifo Y palabra sin color
   const ncT = (st: PanelState) => renderRail({ ...st, theme: { ...st.theme, noColor: true } }, 48, 80, resolveTheme({ ...st, theme: { ...st.theme, noColor: true } }), U0, 1000).lines.map(plain);
-  const blk = (ls: string[], t: string) => { const i = ls.findIndex((l) => l.includes(t)); const j = ls.findIndex((l, k) => k > i && /^[▾▸] /.test(l)); return ls.slice(i + 1, j < 0 ? undefined : j); };
+  const blk = (ls: string[], t: string) => { const i = ls.findIndex((l) => /^[▾▸] /.test(l) && l.includes(t)); const j = ls.findIndex((l, k) => k > i && (/^[▾▸] /.test(l) || /^[─·]+$/.test(l) || l === "")); return ls.slice(i + 1, j < 0 ? undefined : j); };
   const tq = blk(ncT(stTq), "TÉCNICAS"), hz = blk(ncT(stR), "HALLAZGOS");
   ok(tq.length >= 3 && tq.every((l) => /^  [✓?✗] [a-z0-9]/.test(l)) && new Set(tq.map((l) => l[2])).size === 3, "008-AC8: TÉCNICAS sin color distingue permitido/pregunta/bloqueado por glifo y palabra");
-  ok(hz.length === 7 && hz.every((l) => /^  [✓?✗] [a-zñó ]+  \d+$/.test(l)) && new Set(hz.map((l) => l[2])).size === 3, "008-AC8: HALLAZGOS sin color distingue cada estado por glifo, palabra y número");
+  ok(hz.length === 7 && hz.every((l) => /^  [✓?✗] [a-zñó ]+ {2,}\d+$/.test(l)) && new Set(hz.map((l) => l[2])).size === 3, "008-AC8: HALLAZGOS sin color distingue cada estado por glifo, palabra y número");
 
   // AC9: roles de Pi accent/dim/border
   const rolesPi = resolveTheme(mk("dark", false, { accent: "\x1b[38;2;7;7;7m", dim: "\x1b[38;2;8;8;8m", border: "\x1b[38;2;9;9;9m" }));
@@ -1125,14 +1149,14 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
   ok(((): boolean => { try { return [[undefined, 5, null, {}], null, undefined].every((x) => typeof renderBar(stBar({}), 100, false, x as any) === "string"); } catch { return false; } })(), "008-AC13: estados de extensión no-string o nulos no tumban la barra");
 
   // AC11: caducidad también colapsada, con ts futuro, NaN y reloj ausente
-  const gOpen = (st: PanelState, u: PanelUi, now: number) => renderRail(st, 48, 60, TH, u, now).lines.map(plain)[0];
-  ok(gOpen(stR, { open: { guard: false } }, 1000 + 10_001) === "▸ GUARD  guard ?" && gOpen(stR, { open: { guard: false } }, 1000) === "▸ GUARD  guard ON · DEFAULT", "008-AC11: colapsada y caduca → `guard ?` (no `guard ON`); fresca conserva el resumen");
-  ok([{ ...stR, ts: 1e308 }, { ...stR, ts: 99999999999999999 }].every((s) => gOpen(s, U0, 1.7e12) === "▾ GUARD  guard ?") && gOpen(stR, U0, 1000 - 5000) === "▾ GUARD  guard ?", "008-AC11: un ts en el futuro cuenta como caducado");
-  ok(gOpen(stR, U0, NaN) === "▾ GUARD  guard ?" && gOpen(stR, U0, undefined as any) === "▾ GUARD  guard ?", "008-AC11: un reloj NaN/ausente cuenta como caducado");
+  const gOpen = (st: PanelState, u: PanelUi, now: number) => gRow(renderRail(st, 48, 60, TH, u, now).lines.map(plain));
+  ok(/^▸ GUARD {2,}guard \?$/.test(gOpen(stR, { open: { guard: false } }, 1000 + 10_001)) && /^▸ GUARD {2,}guard ON · DEFAULT$/.test(gOpen(stR, { open: { guard: false } }, 1000)), "008-AC11: colapsada y caduca → `guard ?` (no `guard ON`); fresca conserva el resumen");
+  ok([{ ...stR, ts: 1e308 }, { ...stR, ts: 99999999999999999 }].every((s) => /^▾ GUARD {2,}guard \?$/.test(gOpen(s, U0, 1.7e12))) && /^▾ GUARD {2,}guard \?$/.test(gOpen(stR, U0, 1000 - 5000)), "008-AC11: un ts en el futuro cuenta como caducado");
+  ok(/^▾ GUARD {2,}guard \?$/.test(gOpen(stR, U0, NaN)) && /^▾ GUARD {2,}guard \?$/.test(gOpen(stR, U0, undefined as any)), "008-AC11: un reloj NaN/ausente cuenta como caducado");
   // GAP-61: la ventana es un parámetro (el sidebar pasa el reloj real y GEKKO_STALE_MS, sin reescalar el ts)
-  const gWin = (ts: number, now: number, win: number) => renderRail({ ...stR, ts }, 48, 60, TH, U0, now, win).lines.map(plain)[0];
-  ok(gWin(1000, 4000, 1500) === "▾ GUARD  guard ?" && gWin(1000, 2500, 1500) === "▾ GUARD  ON", "008-AC11: una ventana más corta que 10 s acorta la caducidad (3 s con 1500 ms → `guard ?`)");
-  ok(gWin(1000, 61_000, 600_000) === "▾ GUARD  ON" && gWin(1000 + 3_600_000, 1000, 600_000) === "▾ GUARD  guard ?" && gWin(1000, 1000, NaN) === "▾ GUARD  guard ?",
+  const gWin = (ts: number, now: number, win: number) => gRow(renderRail({ ...stR, ts }, 48, 60, TH, U0, now, win).lines.map(plain));
+  ok(/^▾ GUARD {2,}guard \?$/.test(gWin(1000, 4000, 1500)) && /^▾ GUARD {2,}ON$/.test(gWin(1000, 2500, 1500)), "008-AC11: una ventana más corta que 10 s acorta la caducidad (3 s con 1500 ms → `guard ?`)");
+  ok(/^▾ GUARD {2,}ON$/.test(gWin(1000, 61_000, 600_000)) && /^▾ GUARD {2,}guard \?$/.test(gWin(1000 + 3_600_000, 1000, 600_000)) && /^▾ GUARD {2,}guard \?$/.test(gWin(1000, 1000, NaN)),
     "008-AC11: una ventana larga no vuelve vigente un ts futuro; una ventana NaN caduca");
   {
     const sb = readFileSync(join(import.meta.dirname, "gekko-sidebar.mjs"), "utf-8");
@@ -1143,11 +1167,11 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
     const rtI = newRuntime(0); rtI.guard = { present: true, ok: false }; rtI.scope = ["guard  ON", "10.0.0.1"];
     rtI.shells.shells.push({ name: "guard  ON", state: "open", lastValidCheck: 0 } as any);
     const stI = buildPanelState(rtI, {}, 1000), lnI = renderRail(stI, 48, 60, TH, U0, 1000).lines.map(plain);
-    ok(lnI.includes('  · "guard  ON"') && lnI.includes('  ● "guard  ON"  open') && lnI.includes("  · 10.0.0.1") && lnI.filter((l) => /^  \S guard\b/.test(l)).join() === "  ✗ guard  FALLÓ",
+    ok(lnI.includes('  · "guard  ON"') && lnI.some((l) => /^  ● "guard  ON" {2,}open$/.test(l)) && lnI.includes("  · 10.0.0.1") && lnI.filter((l) => /^  \S guard\b/.test(l)).every((l) => /^  ✗ guard {2,}FALLÓ$/.test(l)) && lnI.filter((l) => /^  \S guard\b/.test(l)).length === 1,
       "008-AC20: un host o una shell que se llama `guard  ON` se dibuja entre comillas; la única fila `guard` es la genuina");
     const stF = clone(stI); stF.cards.push({ id: "x", title: "GUARD", right: "ON", summary: "guard ON", pinned: false, rows: [{ glyph: "●", role: "ok", label: "\u00a0Guard", value: "ON" }, { glyph: "·", role: "dim", label: "guardian", value: "" }] });
     const lnF = renderRail(stF, 48, 60, TH, U0, 1000).lines.map(plain);
-    ok(lnF.includes('▾ "GUARD"  ON') && lnF.includes('  ● "\u00a0Guard"  ON') && lnF.includes("  · guardian") && lnF.filter((l) => /^[▾▸] GUARD\b/.test(l)).length === 1,
+    ok(lnF.some((l) => /^▾ "GUARD" {2,}ON$/.test(l)) && lnF.some((l) => /^  ● "\u00a0Guard" {2,}ON$/.test(l)) && lnF.includes("  · guardian") && lnF.filter((l) => /^[▾▸] GUARD\b/.test(l)).length === 1,
       "008-AC20: una card ajena titulada GUARD y su fila `guard` (con NBSP delante, otra caja) salen entre comillas; `guardian` no");
   }
   // GAP-68: parsePanelState exige la card GUARD primera, única, fijada y coherente con bar.guard
@@ -1162,7 +1186,7 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
 
   // AC12: tope por defecto en toda card, pliegue de TÉCNICAS, costo lineal en nº de cards, ids heredados
   const many = (n: number) => Array.from({ length: n }, (_, i) => ({ glyph: "·", role: "dim", label: `r${i}`, value: "" }));
-  for (const [id, cap] of [["guard", 8], ["tecnicas", 10], ["hallazgos", 8], ["kb", 3], ["sesion", 8]] as const) {
+  for (const [id, cap] of [["guard", 12], ["tecnicas", 10], ["hallazgos", 8], ["kb", 6], ["sesion", 8]] as const) {
     const sx: PanelState = clone(stR); sx.cards.find((c) => c.id === id)!.rows = many(1000);
     const bx = blk(renderRail(sx, 48, 400, TH, U0, 1000).lines.map(plain), id === "guard" ? "GUARD" : sx.cards.find((c) => c.id === id)!.title);
     ok(bx.length === cap + 1 && bx[cap].includes(`+${1000 - cap} más`), `008-AC12: la card ${id} con 1000 filas dibuja su tope (${cap}) y \`… +${1000 - cap} más\``);
@@ -1171,7 +1195,8 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
   const bAll = blk(renderRail(buildPanelState(rtAll, {}, 1000), 48, 60, TH, U0, 1000).lines.map(plain), "TÉCNICAS");
   ok(bAll.length === 9 && bAll.slice(0, 8).every((l) => l.startsWith("  ✓ ")) && bAll[8] === "  ? log-cleanup (obligatorio)" && !bAll.some((l) => l.includes("más")),
     "008-AC12: TÉCNICAS con las ocho tildadas en AGRESIVO dibuja las ocho y la fila `? log-cleanup (obligatorio)`, sin `… +1 más`");
-  ok(blk(renderRail(stR, 48, 400, TH, { open: { cambios: true } }, 1000).lines.map(plain), "CAMBIOS").join("|") === "  · archivos  3|  + añadidas  4|  - borradas  5",
+  const bCamb = blk(renderRail(stR, 48, 400, TH, { open: { cambios: true } }, 1000).lines.map(plain), "CAMBIOS");
+  ok(bCamb.length === 3 && /^  · archivos {2,}3$/.test(bCamb[0]) && /^  \+ añadidas {2,}4$/.test(bCamb[1]) && /^  - borradas {2,}5$/.test(bCamb[2]),
     "008-AC12: CAMBIOS desplegada dibuja sus tres filas (archivos, añadidas, borradas), sin `… +1 más`");
   const bNew = blk(renderRail(buildPanelState(newRuntime(0), {}, 1000), 48, 60, TH, U0, 1000).lines.map(plain), "TÉCNICAS");
   ok(bNew.join("|") === ["  ✗ bruteforce", ...POLICY_TECHNIQUES.slice(1).map((t) => `  ? ${t.key}`), "  ? log-cleanup (obligatorio)"].join("|"),
@@ -1197,7 +1222,7 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
 
   // AC20: glifos de control de un carácter, y bidi/separadores/tags que no estaban en la lista
   const stCtl: PanelState = clone(stR); stCtl.cards[1].rows = ["\x1b", "\r", "\x9b", "\x07"].map((g) => ({ glyph: g, role: "ok", label: "x", value: "" }));
-  const oCtl = renderRail(stCtl, 48, 60, TH, U0, 1000).lines.join("\n").replace(new RegExp(ROLE_RE.source.slice(1, -1), "g"), "").replace(/\x1b\[(?:0|1|2|4|22|24)m/g, "");
+  const oCtl = renderRail(stCtl, 48, 60, TH, U0, 1000).lines.join("\n").replace(new RegExp(ROLE_RE.source.slice(1, -1), "g"), "").replace(/\x1b\[48;2;\d{1,3};\d{1,3};\d{1,3}m/g, "").replace(/\x1b\[(?:0|1|2|4|22|24)m/g, "");
   ok(!/[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(oCtl), "008-AC20: un glifo de control de un carácter (ESC, CR, CSI 0x9b, BEL) no llega a la terminal");
   const EXO = "a\u2066b\u2069c\u061cd\u2060e\ufeffF\u2028g\u2029h\u{e0041}i\ufff9j\ufffak\ufffbl";
   const BADCH = /[\u061c\u2028\u2029\u2060-\u2069\ufeff\ufff9-\ufffb]|[\u{e0000}-\u{e007f}]/u;
@@ -1244,38 +1269,66 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
     const bin = join(tmp, "bin"); mkdirSync(bin);
     for (const [n, out] of [["node", "v22.19.0"], ["npm", "x"], ["git", "x"], ["tmux", "tmux 3.4"], ["pi", "1.10.0"]]) { writeFileSync(join(bin, n), `#!/bin/sh\necho "${out}"\n`); chmodSync(join(bin, n), 0o755); }
     for (const n of ["python3", "dirname", "grep", "head", "sed", "mkdir", "cat", "chmod"]) symlinkSync(spawnSync("sh", ["-c", `command -v ${n}`]).stdout.toString().trim(), join(bin, n));
-    const run = (name: string, keyLine: string, input: string, seed = "", model = "m-test") => {
+    const run = (name: string, keyLine: string, input: string, seed = "", modelsSeed = "", url = "http://127.0.0.1:9/v1", model = "m-test") => {
       const repo = join(tmp, name, "repo"), home = join(tmp, name, "home");
       mkdirSync(join(repo, "toolbox"), { recursive: true }); mkdirSync(join(repo, ".gekko-state")); mkdirSync(home);
+      mkdirSync(join(repo, "tools"));
+      mkdirSync(join(repo, ".claude", "tools", "findings_pkg"), { recursive: true });
       if (seed) { mkdirSync(join(home, ".pi", "agent"), { recursive: true }); writeFileSync(join(home, ".pi", "agent", "subagents.json"), seed); }
-      for (const f of ["setup.sh", "toolbox/models.json", "toolbox/scope.txt.example"]) copyFileSync(join(root, f), join(repo, f));
-      writeFileSync(join(repo, ".gekko-state", "env"), `export GEKKO_LLM_URL="http://127.0.0.1:9/v1"\nexport GEKKO_LLM_KEY="k"\n${model ? `export GEKKO_MODEL="${model}"\n` : ""}${keyLine}`);
+      if (modelsSeed) { mkdirSync(join(home, ".pi", "agent"), { recursive: true }); writeFileSync(join(home, ".pi", "agent", "models.json"), modelsSeed); }
+      for (const f of ["setup.sh", "toolbox/models.json", "toolbox/scope.txt.example", "tools/setup_profile.py", "tools/setup_compat.py", "tools/setup-capabilities.json",
+        ...["contract", "cut", "history", "io_safe", "postgres"].map((m) => `.claude/tools/findings_pkg/${m}.py`)]) {
+        copyFileSync(join(root, f), join(repo, f));
+      }
+      writeFileSync(join(repo, ".gekko-state", "env"), `export GEKKO_LLM_URL="${url}"\nexport GEKKO_LLM_KEY="k"\n${model ? `export GEKKO_MODEL="${model}"\n` : ""}${keyLine}`);
       const r = spawnSync("/bin/bash", [join(repo, "setup.sh")], { env: { PATH: bin, HOME: home }, input, encoding: "utf8" });
-      let target = "", providers: string[] = [], sub: any = {}, cw = 0, mt = 0, aliasCw = 0, aliasMt = 0, aliasEnforce: any = undefined, reserve = 0, provEnv = "", provKey = "";
+      let target = "", providers: string[] = [], sub: any = {}, cw = 0, mt = 0, aliasCw = 0, aliasMt = 0, aliasEnforce: any = undefined, reserve = 0, provEnv = "", provIds: string[] = [], urlEnv = "", provKey = "";
       try {
         const al = JSON.parse(readFileSync(join(home, ".pi", "agent", "modealias.json"), "utf8")).aliases[0];
         target = al.target; aliasCw = al.contextWindow; aliasMt = al.maxTokens; aliasEnforce = al.enforceContextWindow;
         const mj = JSON.parse(readFileSync(join(home, ".pi", "agent", "models.json"), "utf8")).providers;
         providers = Object.keys(mj);
+        provIds = mj.provider.models.map((m: any) => m.id);
         const fm = mj.provider.models.find((m: any) => m.id === "m-test"); cw = fm.contextWindow; mt = fm.maxTokens;
         sub = JSON.parse(readFileSync(join(home, ".pi", "agent", "subagents.json"), "utf8"));
         reserve = JSON.parse(readFileSync(join(home, ".pi", "agent", "settings.json"), "utf8")).compaction.reserveTokens;
       } catch {}
-      try { provEnv = /^export GEKKO_PROVIDER="(.*)"$/m.exec(readFileSync(join(repo, ".gekko-state", "env"), "utf8"))?.[1] ?? ""; provKey = /^export GEKKO_PROVIDER_KEY="(.*)"$/m.exec(readFileSync(join(repo, ".gekko-state", "env"), "utf8"))?.[1] ?? ""; } catch {}
-      return { code: r.status, target, providers, sub, cw, mt, aliasCw, aliasMt, aliasEnforce, reserve, provEnv, provKey };
+      try { provEnv = /^export GEKKO_PROVIDER="(.*)"$/m.exec(readFileSync(join(repo, ".gekko-state", "env"), "utf8"))?.[1] ?? ""; } catch {}
+      try { provKey = /^export GEKKO_PROVIDER_KEY="(.*)"$/m.exec(readFileSync(join(repo, ".gekko-state", "env"), "utf8"))?.[1] ?? ""; } catch {}
+      try { urlEnv = /^export GEKKO_LLM_URL="(.*)"$/m.exec(readFileSync(join(repo, ".gekko-state", "env"), "utf8"))?.[1] ?? ""; } catch {}
+      return { code: r.status, err: r.stderr + r.stdout, target, providers, sub, cw, mt, aliasCw, aliasMt, aliasEnforce, reserve, provEnv, provIds, urlEnv, provKey };
     };
     const pinned = (s: any) => s.maxConcurrent === 1 && s.maxConcurrentForeground === 1 && s.maxSubagentDepth === 0 && s.backgroundByDefault === false;
     const saved = run("a", `export GEKKO_PROVIDER_KEY="s"\n`, "n\n", `{"backgroundByDefault": true, "otro": 1}`);
     ok(saved.code === 0 && saved.target === "provider/m-test" && saved.providers.includes("provider") && saved.provKey === "s", "setup.sh: con el modelo y la key del provider guardados, el alias sub-128k apunta a provider/<modelo> y existe el provider `provider`");
     ok(saved.cw === 262144 && saved.mt === 32768 && saved.aliasCw === 262144 && saved.aliasMt === 32768 && saved.aliasEnforce === false && saved.reserve === 32768 && saved.provEnv === "provider",
       "setup.sh: el modelo elegido (GEKKO_MODEL) queda con contexto 256k, maxTokens 32k, y GEKKO_PROVIDER=provider para el launcher");
-    const none = run("b", "", "\n", "", "");
+    const none = run("b", "", "\n", "", "", "http://127.0.0.1:9/v1", "");
     ok(none.code === 1 && none.providers.length === 0 && none.target === "", "setup.sh: sin GEKKO_MODEL aborta con código 1 y no escribe la config de Pi");
     const fresh = run("c", "", "n\n");
     ok(fresh.code === 0 && fresh.provKey === "k", "setup.sh: sin GEKKO_PROVIDER_KEY propia, el provider usa la misma key que GEKKO_LLM_KEY");
     req("REQ-CFG-002");
     ok(pinned(fresh.sub), "setup.sh: sin subagents.json previo lo deja de a uno, sin anidar y sólo en foreground");
     ok(pinned(saved.sub) && saved.sub.otro === 1, "setup.sh: pisa un backgroundByDefault true previo y conserva las claves ajenas");
+    req("REQ-CFG-001");
+    const userModels = JSON.stringify({ providers: { provider: { baseUrl: "http://x/v1", apiKey: "${GEKKO_PROVIDER_KEY}", api: "openai-completions", compat: {}, models: [{ id: "modelo-mio", contextWindow: 262144, maxTokens: 32768, reasoning: true, input: ["text"] }] } } });
+    const seeded = run("d", `export GEKKO_PROVIDER_KEY="s"\n`, "n\n", "", userModels);
+    ok(seeded.code === 0 && seeded.provIds.includes("modelo-mio") && seeded.provIds.includes("m-test"), "setup.sh: conserva un modelo propio del usuario (modelo-mio) en provider y agrega los nuestros");
+    // una URL pegada con CRLF o con espacios alrededor se limpia antes de validar y de guardar; el esquema y el /v1 se siguen exigiendo
+    req("REQ-CFG-003");
+    const key = `export GEKKO_PROVIDER_KEY="s"\n`;
+    const padded = run("e", key, "n\n", "", "", " \thttps://127.0.0.1:9/v1 \r");
+    ok(padded.code === 0 && padded.urlEnv === "https://127.0.0.1:9/v1", `setup.sh: una URL con espacio, tab y CR alrededor se acepta y se guarda limpia (${JSON.stringify(padded.urlEnv)})`);
+    const scheme = run("f", key, "n\n", "", "", "ftp://127.0.0.1:9/v1 ");
+    ok(scheme.code === 1 && scheme.providers.length === 0 && /debe ser http\(s\)/.test(scheme.err)
+      && !scheme.err.includes("ftp://"), "setup.sh: limpiar no acepta otro esquema y el error no reproduce la URL");
+    const suffix = run("g", key, "n\n", "", "", "http://127.0.0.1:9/api\r");
+    ok(suffix.code === 1 && suffix.providers.length === 0, "setup.sh: limpiar no acepta una URL sin /v1 al final");
+    req("REQ-CFG-004");
+    for (const script of ["setup_profile_selftest.py", "setup_compat_selftest.py"]) {
+      const verified = spawnSync("python3", ["-B", join(root, "tools", script)], { encoding: "utf8" });
+      ok(verified.status === 0, `setup local: ${script} (${verified.stderr})`);
+    }
     rmSync(tmp, { recursive: true, force: true }); cur = prev;
   }
 
@@ -1364,7 +1417,7 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
       ok(buildPanelState(newRuntime(0), { workspace: "  acme  " }, 0).bar.workspace === "acme", "REQ-TUI-022: el nombre se recorta de espacios");
     }
     req("REQ-TUI-023");
-    const barState = (w: string | null) => buildPanelState(rtWs, { workspace: w, branch: "feature/spec-010-workspace", model: "qwen3-coder-30b-a3b-q5" }, 1000);
+    const barState = (w: string | null) => buildPanelState(rtWs, { workspace: w, branch: "feature/spec-010-workspace", model: "m-test" }, 1000);
     const bar = renderBar(barState(ws31), 80, false);
     ok(bar.includes(`ws ${ws31}`) && bar.includes("guard ON") && bar.includes("DEFAULT"), "a 80 columnas sin rail la barra lleva `ws <nombre>` completo junto a guard y modo");
     ok(!renderBar(barState(ws31), 80, true).includes("ws "), "con el rail visible la barra no repite el workspace");
@@ -1397,14 +1450,257 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
     ok(rtM.mirror === false, "REQ-TUI-024: alternar desde un runtime sin el campo (undefined = tildado) lo destilda");
 
     req("REQ-TUI-025");
-    const prevN = { "S-Right": "next-window -a", F2: undefined, F3: "send-keys F3" } as Partial<Record<(typeof NAV_KEYS)[number], string>>;
+    const prevN = { "S-Right": "next-window -a" } as Partial<Record<(typeof NAV_KEYS)[number], string>>;
     const nav = navBindings(prevN);
-    ok(NAV_KEYS.join() === "S-Right,S-Left,F3,F2" && nav.map((a) => a[3]).join() === NAV_KEYS.join(), "REQ-TUI-025: cuatro bindings, en el orden S-Right, S-Left, F3, F2");
+    ok(NAV_KEYS.join() === "S-Right,S-Left" && nav.map((a) => a[3]).join() === NAV_KEYS.join(), "REQ-TUI-025: dos bindings en el orden S-Right, S-Left (F2 y F3 quedan libres para Pi)");
     ok(nav.every((a) => a.slice(0, 3).join(" ") === "bind-key -T root" && a[4] === "if-shell" && a[5] === "-F" && a[6] === "#{@gekko_pi}"), "REQ-TUI-025: la condición es la marca de sesión #{@gekko_pi}, en root");
-    ok(nav.map((a) => a[7]).join() === "next-window,previous-window,next-window,previous-window", "REQ-TUI-025: derecha/F3 → siguiente, izquierda/F2 → anterior");
+    ok(nav.map((a) => a[7]).join() === "next-window,previous-window", "REQ-TUI-025: derecha → siguiente, izquierda → anterior");
     ok(nav[0][8] === "next-window -a", "REQ-TUI-025: un binding previo se conserva tal cual en la rama else");
-    ok(nav[1][8] === "send-keys S-Left" && nav[3][8] === "send-keys F2", "REQ-TUI-025: sin binding previo la rama else reenvía la misma tecla");
+    ok(nav[1][8] === "send-keys S-Left", "REQ-TUI-025: sin binding previo la rama else reenvía la misma tecla");
     ok(nav.every((a) => a.length === 9) && nav.every((a) => a.every((x) => typeof x === "string")), "REQ-TUI-025: ningún argumento es una cadena de shell unida (9 argumentos fijos por tecla)");
+
+    // ── Rework visual pi-b: preferencias de apariencia, 12 indicadores, barra de atajos y resumen ──
+    {
+      const p0 = validateAppearancePrefs(DEFAULT_APPEARANCE);
+      ok(!!p0 && p0.theme === "Oscuro" && p0.position === "Derecha" && p0.width === "Normal" && p0.separator === "Línea", "008-AC9: preferencias de apariencia válidas por defecto");
+      ok(validateAppearancePrefs({ ...DEFAULT_APPEARANCE, theme: "Invalido" }) === null && validateAppearancePrefs({ ...DEFAULT_APPEARANCE, extra: 1 }) === null && parseAppearancePrefs("{bad") === null, "008-AC1: preferencias inválidas o con claves extra se rechazan");
+      const merged = mergeAppearancePrefs({ ...DEFAULT_APPEARANCE, greeting: "Oculto" }, { ...DEFAULT_APPEARANCE, theme: "Violeta" }, DEFAULT_APPEARANCE);
+      ok(merged.theme === "Violeta" && merged.greeting === "Oculto", "008-AC9: mergeAppearancePrefs preserva cambios previos de otras sesiones");
+      ok(dockWidthForPreset(100, "Normal") === 0 && dockWidthForPreset(180, "Estrecho") < dockWidthForPreset(180, "Normal") && dockWidthForPreset(180, "Normal") <= dockWidthForPreset(180, "Amplio") && 180 - dockWidthForPreset(180, "Amplio") >= 72, "008-AC10: dockWidthForPreset respeta presets y deja >= 72 cols al editor");
+      ok(separatorGlyph("Línea") === "─" && separatorGlyph("Puntos") === "·" && separatorGlyph("Espacio") === " ", "008-AC9: separatorGlyph mapea los tres estilos");
+
+      const net = extractContainerNetIps([
+        { dev: "lo", ip: 0x7f000001 },
+        { dev: "eth0", ip: 0xac120002 },
+        { dev: "tun0", ip: 0x0a0a0e05 },
+      ]);
+      ok(net.toolboxIp === "172.18.0.2" && net.vpnIp === "10.10.14.5", "008-AC1: extractContainerNetIps separa IP interna de toolbox e IP de VPN");
+
+      const rtInd = newRuntime(0);
+      rtInd.guard = { present: true, ok: true };
+      rtInd.scope = ["10.10.10.5", "10.10.10.6"];
+      rtInd.exec = { state: "lista", reason: "" };
+      const stInd = buildPanelState(rtInd, {
+        workspace: "demo", execMode: "toolbox", egressMode: "scope", egressCount: 2,
+        prefs: { ...DEFAULT_APPEARANCE, theme: "Violeta", separator: "Puntos" },
+        indicators: { toolboxIp: "172.18.0.2", vpnIp: "10.10.14.5", vpnConfigured: true, socks5: "activo", socks5Port: 1080, pdf: "listo" },
+      }, 2000);
+      ok(parsePanelState(JSON.stringify(stInd)).ok, "008-AC1: PanelState con prefs e indicators valida en parsePanelState");
+      const railIndRaw = renderRail(stInd, 46, 55, resolveTheme(stInd), { open: {}, cursor: "guard" }, 2000).lines;
+      ok(railIndRaw[0].includes("\x1b[48;2;27;24;40m") && railIndRaw.some((l) => l.includes("\x1b[48;2;64;49;84m")), "008-AC9: el panel pinta fondo de superficie y resalte de cursor de la paleta elegida (pi-b)");
+      const railInd = railIndRaw.map(plain);
+      ok(railInd[0].startsWith("GEKKO  /  PANEL") && railInd[0].endsWith("F2"), "008-AC3: cabecera GEKKO / PANEL + F2 presente en rail");
+      ok(railInd.some((l) => l.includes("target") && l.includes("10.10.10.5 (+1)"))
+        && railInd.some((l) => l.includes("ip toolbox") && l.includes("172.18.0.2"))
+        && railInd.some((l) => l.includes("ip vpn") && l.includes("10.10.14.5"))
+        && railInd.some((l) => l.includes("socks5") && l.includes("activo:1080"))
+        && railInd.some((l) => l.includes("motor pdf") && l.includes("listo")),
+        "008-AC3: los 5 indicadores nuevos (target, ip toolbox, ip vpn, socks5, motor pdf) se renderizan en el rail");
+      ok(railInd.some((l) => /^·+$/.test(l)), "008-AC9: el separador Puntos dibuja líneas de puntos");
+      ok(railInd[railInd.length - 1].includes("Alt+P") && railInd[railInd.length - 1].includes("F3"), "008-AC3: el pie del panel muestra los hints de atajos");
+
+      const barS = renderShortcutsBar(stInd, 96, stInd.prefs);
+      const bar80 = renderShortcutsBar(stInd, 80, stInd.prefs);
+      ok(barS.buttons.length === 4 && plain(barS.line).includes("F2 Panel") && plain(barS.line).includes("Alt+P Política") && plain(barS.line).includes("Alt+R Resumen") && plain(barS.line).includes("F3 Preferencias") && !plain(bar80.line).includes("…"),
+        "008-AC10: barra de atajos inferior dibuja los 4 botones clicables sin truncar a 80 cols");
+      // Migración retrocompatible de appearance.json de 6 claves a 9 claves
+      const legacy6 = validateAppearancePrefs({ theme: "Claro", position: "Izquierda", width: "Estrecho", greeting: "Oculto", separator: "Puntos", footer: "Compacto" });
+      ok(!!legacy6 && legacy6.theme === "Claro" && legacy6.techniques === "Compacto" && legacy6.changes === "Colapsada" && legacy6.tmuxStatus === "Visible",
+        "008-AC1: validateAppearancePrefs migra archivos previos de 6 claves completando defaults");
+      // Fase 1 + 2 + 3: barra de contexto en cabecera, pie sin truncar a 36 cols, densidad Compacto y ocultar CAMBIOS
+      const rtCtx = newRuntime(0);
+      rtCtx.guard = { present: true, ok: true };
+      rtCtx.mode.effective = "aggressive";
+      rtCtx.auth = [{ target: "*", action: "bruteforce", until: 9e12 }];
+      const stComp = buildPanelState(rtCtx, {
+        workspace: "demo", ctxPct: 42, ctxWindow: 262144,
+        findings: { hypothesis: 1, triaged: 0, confirmed: 2, needs_validation: 0, refuted: 0, remediated: 0, otros: 0 },
+        git: { files: 3, add: 4, del: 5 },
+        prefs: { ...DEFAULT_APPEARANCE, techniques: "Compacto", changes: "Oculta" },
+      }, 2000);
+      const rComp = renderRail(stComp, 44, 48, resolveTheme(stComp), { open: {} }, 2000);
+      const pComp = rComp.lines.map(plain);
+      ok(pComp[1].includes("ctx 42%") && pComp[1].includes("█"), "008-AC3: cabecera muestra barra visual de contexto cuando ctxPct está disponible");
+      ok(pComp.some((l) => l.includes("controles") && l.includes("estrictos")) && !pComp.some((l) => l.includes("último bloqueo")), "008-AC3: modo Compacto resume controles nominales y omite último bloqueo vacío");
+      ok(pComp.some((l) => l.includes("preguntan · Alt+P")), "008-AC3: modo Compacto resume técnicas pasivas en una fila");
+      ok(!pComp.some((l) => l.includes("triaged")) && !pComp.some((l) => l.includes("CAMBIOS")), "008-AC3: modo Compacto oculta ceros en HALLAZGOS y changes=Oculta quita CAMBIOS de la vista");
+      const r36 = renderRail(stComp, 36, 39, resolveTheme(stComp), { open: {} }, 2000).lines.map(plain);
+      ok(!r36[r36.length - 1].includes("…") && r36[r36.length - 1].includes("F3 Vista"), "008-AC10: el pie del panel a 36 cols no se trunca");
+      const sum = renderSummaryOverlay(stInd, 74, 24, stInd.prefs).map(plain);
+      ok(sum.some((l) => l.includes("172.18.0.2")) && sum.some((l) => l.includes("10.10.14.5")) && sum.some((l) => l.includes("activo:1080")) && sum.some((l) => l.includes("listo")),
+        "008-AC3: overlay de Resumen incluye todos los indicadores operativos");
+      const prefOv = renderPreferencesOverlay(DEFAULT_APPEARANCE, { ...DEFAULT_APPEARANCE, theme: "Claro" }, { selected: 0, query: "", searching: false, reviewing: false }, 74, 24, true, false);
+      ok(prefOv.lines.map(plain).some((l) => l.includes("Preferencias de apariencia") && l.includes("1 cambio")) && prefOv.hits.length > 0 && filterAppearanceFields("tema").join() === "theme",
+        "008-AC9: overlay de Preferencias muestra cambios pendientes, filtro y zonas clicables");
+      const polBox = styleOverlayBox(["GEKKO · pre-autorización", "  › [x] modo AGRESIVO", "  ! aviso", "  q/esc cierra"], 60, DEFAULT_APPEARANCE, false);
+      const polNc = styleOverlayBox(["GEKKO · pre-autorización", "  › [x] modo AGRESIVO"], 60, DEFAULT_APPEARANCE, true);
+      ok(polBox.every((l) => vlen(l) === 60) && polBox[0].includes("\x1b[48;2;20;30;31m") && polBox[2].includes("\x1b[48;2;39;57;30m") && !polNc.join("").includes("\x1b"),
+        "008-AC9: styleOverlayBox unifica los modales operativos con la paleta de pi-b y respeta NO_COLOR");
+      // Click en tarjeta auto-colapsada (SESIÓN) abre al primer click y se mantiene abierta priorizando cursor
+      const rLow = renderRail(stR, 48, 28, TH, U0, 1000);
+      const sesHit = rLow.hits.find((h) => h.card === "sesion")!;
+      const uiAfterClick = toggleAt(stR, U0, rLow.hits, sesHit.row + 1);
+      const rAfter = renderRail(stR, 48, 28, TH, uiAfterClick, 1000);
+      ok(sesHit.open === false && uiAfterClick.open.sesion === true && rAfter.hits.find((h) => h.card === "sesion")?.open === true,
+        "008-AC6: click en una tarjeta auto-colapsada (SESIÓN) la abre al primer click y la prioriza");
+      // KB muestra los archivos leídos/usados recientes además de los totales
+      const rtKb = newRuntime(0);
+      recordKb(rtKb.kb, "/repo", (p) => p, "read", "/repo/kb/techniques/sqli.md", 1000, "main");
+      const kbRows = buildPanelState(rtKb, {}, 2000).cards.find((c) => c.id === "kb")!.rows;
+      ok(kbRows.some((r) => r.label === "techniques/sqli.md" && r.value === "×1"),
+        "008-AC3: la card KB muestra los archivos leídos y usados recientes además de los totales");
+    }
+  }
+
+  {
+    req("REQ-TUI-031");
+    const prefs = { ...DEFAULT_APPEARANCE, theme: "Claro" as const };
+    const roles = { accent: "\x1b[38;2;21;64;72m", border: "\x1b[38;2;44;66;69m" };
+    const state = buildPanelState(newRuntime(0), { prefs }, 0);
+    state.theme.roles = roles;
+    const ui = { selected: 0, query: "", searching: false, reviewing: false };
+    const body = policyOverlayBody(policyRows("default", [], 0), viewRows(true, 60), 0,
+      { label: "toolbox · lista", hint: "fixture", action: "none" },
+      { label: "salida: sólo scope", hint: "fixture", action: "none" });
+    for (const width of [54, OPERATOR_OVERLAY_WIDTH]) {
+      const policy = renderPolicyOverlay(body, width, prefs, false, roles);
+      const summary = renderSummaryOverlay(state, width, 24);
+      const settings = renderPreferencesOverlay(prefs, prefs, ui, width, 24, false, false, roles).lines;
+      const panels = [policy, summary, settings];
+      ok(panels.every((lines) => lines.length <= 24 && lines.every((line) => vlen(line) === width)
+        && lines[0] === policy[0] && lines[0].includes(roles.border)
+        && plain(lines[1]).startsWith("│ GEKKO  /  ") && lines[1].includes(roles.accent)
+        && plain(lines.at(-1)!).startsWith("└")), `REQ-TUI-031: borde, cabecera, paleta y ancho compartidos a ${width} columnas`);
+      ok(/q\/esc/i.test(plain(policy.at(-2)!)) && plain(summary.at(-2)!).includes("Esc Volver")
+        && plain(settings.at(-2)!).includes("Enter Guardar") && plain(settings.at(-2)!).includes("Esc Cancelar"),
+      `REQ-TUI-031: los tres pies permanecen visibles a ${width} × 24`);
+      ok(policy.some((line) => /lateral: fuera de scope (bloqueado|se bloquea siempre)[^…]*│$/.test(plain(line))),
+        `REQ-TUI-031: el aviso de bloqueo fuera de scope se lee completo a ${width} columnas`);
+    }
+    const monochrome = [renderPolicyOverlay(body, 76, prefs, true, roles),
+      renderSummaryOverlay({ ...state, theme: { ...state.theme, noColor: true } }, 76, 24),
+      renderPreferencesOverlay(prefs, prefs, ui, 76, 24, false, true, roles).lines];
+    ok(monochrome.every((lines) => lines[1].startsWith("│ GEKKO  /  ") && lines.every((line) => !line.includes("\x1b"))),
+      "REQ-TUI-031: NO_COLOR conserva la estructura y elimina los escapes ANSI del marco y el contenido");
+    const narrow = renderPreferencesOverlay(DEFAULT_APPEARANCE, prefs, ui, 46, 24, false, false, roles);
+    ok(!narrow.lines[1].includes(roles.accent) && narrow.lines[1].includes("\x1b[48;2;237;242;235m"),
+      "REQ-TUI-031: la vista previa usa la paleta completa del tema elegido");
+    const actions = narrow.hits.filter((h) => h.kind === "action");
+    ok(actions.map((h) => plain(narrow.lines[h.y]).slice(h.x, h.end)).join("|") === "R Revisar|Enter Guardar|Esc Cancelar"
+      && narrow.hits.filter((h) => h.kind === "field").every((field) => narrow.hits.filter((h) => h.y === field.y && h.kind === "choice").every((choice) => field.end <= choice.x)),
+      "REQ-TUI-031: a 46 columnas las zonas clicables coinciden con el pie y no solapan las opciones");
+  }
+
+  {
+    req("REQ-TUI-032");
+    const variants: Array<[AppearanceTheme, string, string]> = [
+      ["Oscuro", "fg=#e7efec,bg=#141e1f", "\x1b[48;2;20;30;31m"],
+      ["Claro", "fg=#14231f,bg=#edf2eb", "\x1b[48;2;237;242;235m"],
+      ["Violeta", "fg=#e7efec,bg=#1b1828", "\x1b[48;2;27;24;40m"],
+    ];
+    for (const [theme, style, bg] of variants) {
+      const state = buildPanelState(newRuntime(0), { prefs: { ...DEFAULT_APPEARANCE, theme } }, 0);
+      const line = renderPanelFocusBar(state, 80);
+      ok(tmuxConsoleStyle(theme) === style && line.startsWith(bg) && renderShortcutsBar(state, 80).line.startsWith(bg),
+        `REQ-TUI-032: consola, atajos y foco toman el fondo de ${theme}`);
+      ok(vlen(line) === 80 && plain(line).includes("Panel activo") && plain(line).includes("Esc Volver"),
+        `REQ-TUI-032: el foco de F2 se reconoce por texto y muestra sus atajos en ${theme}`);
+    }
+    const mono = buildPanelState(newRuntime(0), { prefs: { ...DEFAULT_APPEARANCE, theme: "Sin color" } }, 0);
+    ok(tmuxConsoleStyle("Sin color") === "" && !renderPanelFocusBar(mono, 80).includes("\x1b")
+      && plain(renderPanelFocusBar(mono, 80)).includes("Panel activo"), "REQ-TUI-032: Sin color conserva el foco y no propone una paleta de consola");
+  }
+
+  // ── spec 058: duración de las nuevas autorizaciones (REQ-ADM-015, REQ-ADM-006) y remanente por técnica (REQ-TUI-030) ──
+  {
+    const T0 = 1_700_000_000_000, MIN = 60000;
+    req("REQ-ADM-015");
+    ok(["", "0", "-5", "abc", "1.5", "60abc", " ", "+60", "1e3", "0x10", "99999999999", undefined].every((v) => policyMinsFromEnv(v) === 60), "REQ-ADM-015: GEKKO_POLICY_MINS ausente, 0, negativo, decimal o no numérico cae a 60 (nunca crea permisos ya vencidos)");
+    ok(policyMinsFromEnv("1") === 1 && policyMinsFromEnv("45") === 45 && policyMinsFromEnv(" 90 ") === 90 && policyMinsFromEnv("480") === 480, "REQ-ADM-015: un entero >= 1 se acepta tal cual");
+    ok(J0(durationOptions(60)) === J0([60, 240, 480, "sesion"]) && J0(durationOptions(240)) === J0([60, 240, 480, "sesion"]) && J0(durationOptions(480)) === J0([60, 240, 480, "sesion"]), "REQ-ADM-015: el ciclo base es 60m, 4h, 8h, sesión (un preset no se repite)");
+    ok(J0(durationOptions(90)) === J0([90, 60, 240, 480, "sesion"]), "REQ-ADM-015: un GEKKO_POLICY_MINS fuera de los presets entra como opción inicial propia");
+    const walk = (start: number | "sesion", env: number) => { const seen: (number | "sesion")[] = [start]; for (let i = 0; i < 5; i++) seen.push(nextDuration(seen[i], env)); return J0(seen); };
+    ok(walk(60, 60) === J0([60, 240, 480, "sesion", 60, 240]) && walk(90, 90) === J0([90, 60, 240, 480, "sesion", 90]), "REQ-ADM-015: el selector cicla y vuelve al principio (con y sin valor propio)");
+    ok(nextDuration(7, 60) === 60, "REQ-ADM-015: un valor ajeno al ciclo vuelve a la primera opción");
+    ok(durationLabel(60) === "60m" && durationLabel(240) === "4h" && durationLabel(480) === "8h" && durationLabel(90) === "90m" && durationLabel(120) === "2h" && durationLabel("sesion") === "sesión", "REQ-ADM-015: las etiquetas son 60m, 4h, 8h, sesión (y minutos propios)");
+    ok(untilFor("lateral", 60, T0) === T0 + 60 * MIN && untilFor("lateral", 240, T0) === T0 + 240 * MIN && untilFor("lateral", "sesion", T0) === Number.MAX_SAFE_INTEGER, "REQ-ADM-015: el `until` es now + minutos, y sesión = Number.MAX_SAFE_INTEGER");
+    ok(untilFor("bruteforce", "sesion", T0) === T0 + 480 * MIN && untilFor("bruteforce", "sesion", T0) < SESSION_UNTIL && BRUTEFORCE_MAX_MINS === 480, "REQ-ADM-015 (D1): con el selector en sesión, bruteforce se topea a now + 8 h, nunca MAX_SAFE_INTEGER");
+    ok(untilFor("bruteforce", 60, T0) === T0 + 60 * MIN && untilFor("bruteforce", 480, T0) === T0 + 480 * MIN, "REQ-ADM-015 (D1): con minutos el tope de bruteforce no cambia nada");
+    const onSes = toggleTechnique([], "lateral", T0, "sesion"), bfSes = toggleTechnique([], "bruteforce", T0, "sesion");
+    ok(onSes[0].until === SESSION_UNTIL && Number.isSafeInteger(onSes[0].until) && JSON.parse(JSON.stringify(onSes))[0].until === SESSION_UNTIL && Number.isFinite(onSes[0].until), "REQ-ADM-015: `sesión` es un entero seguro y finito que sobrevive JSON.stringify (nunca Infinity, que serializaría a null)");
+    ok(bfSes[0].until === T0 + 480 * MIN && policyChecked(bfSes, "bruteforce", T0 + 479 * MIN) && !policyChecked(bfSes, "bruteforce", T0 + 481 * MIN), "REQ-ADM-015 (D1): bruteforce tildado en sesión vence a las 8 h");
+    ok(policyChecked(onSes, "lateral", T0 + 1000 * 60 * 24 * MIN) && toggleTechnique([], "lateral", T0, 60)[0].until === T0 + 60 * MIN, "REQ-ADM-015: toggleTechnique con un número de minutos sigue dando now + mins");
+    const a60 = toggleTechnique([], "lateral", T0, 60), a60Json = J0(a60), withLong = toggleTechnique(a60, "persistence", T0 + MIN, "sesion");
+    ok(J0(a60) === a60Json && withLong.find((a) => a.action === "lateral")!.until === a60[0].until && withLong.find((a) => a.action === "persistence")!.until === SESSION_UNTIL, "REQ-ADM-015: cambiar la duración y tildar OTRA técnica no renueva ni extiende la ya tildada (su until queda igual; la lista no se muta)");
+    ok(toggleTechnique(a60, "lateral", T0 + MIN, "sesion").length === 0, "REQ-ADM-015: tildar de nuevo una técnica vigente la apaga: nunca la extiende");
+    ok(toggleTechnique(a60, "lateral", T0 + 61 * MIN, "sesion")[0].until === SESSION_UNTIL, "REQ-ADM-015: una técnica ya vencida se tilda como nueva, con la duración vigente");
+    // el selector es una fila de vista, nunca una PolicyKey
+    const noDur = viewRows(true), withDur = viewRows(true, 90);
+    ok(J0(noDur) === J0(viewRows(true, undefined)) && noDur.length === 1 && noDur[0].key === "mirror", "REQ-ADM-015: sin el argumento de duración viewRows es el de siempre (una fila: espejo)");
+    ok(withDur.length === 2 && withDur[0].key === "mirror" && withDur[1].key === "duration" && withDur[1].cycle === true && withDur[1].checked === false && withDur[1].label.includes("90m") && /tope 8 h/.test(withDur[1].hint) && /no renueva/.test(withDur[1].hint), "REQ-ADM-015: con duración viewRows suma la fila `duration` (de vista, sin casilla) cuya pista dice «no renueva» y «tope 8 h»");
+    req("REQ-ADM-006");
+    ok(!policyRows("default", [], 0).some((r) => /dura|duration|sesion/i.test(r.key + r.label)) && !POLICY_TECHNIQUES.some((t) => /dura|duration|sesion/i.test(t.key + t.label)), "REQ-ADM-006: el selector de duración no es una PolicyKey ni una técnica tildable (policyRows no lo tiene)");
+    const prD = policyRows("default", [], 0), nT = prD.length;
+    const bodyDur = policyOverlayBody(prD, viewRows(true, "sesion"), nT + 1);
+    ok(bodyDur.some((l) => l.includes("› ↻ duración de las nuevas autorizaciones: sesión")) && !bodyDur.some((l) => /\[[ x]\] duración/.test(l)) && bodyDur.some((l) => /tope 8 h/.test(l)), "REQ-ADM-006: el overlay dibuja el selector sin casilla (↻), seleccionable, con su pista");
+    ok(bodyDur.filter((l) => l.includes("›")).length === 1 && policyOverlayBody(prD, viewRows(true, 60), 1).some((l) => l.includes("↻ duración de las nuevas autorizaciones: 60m")), "REQ-ADM-006: una sola fila marcada y la etiqueta sigue al selector");
+    ok(policyOverlayBody(prD, viewRows(true), 1).length === 22 && !policyOverlayBody(prD, viewRows(true), 1).some((l) => /duración/.test(l)), "REQ-ADM-006: sin selector el cuerpo del overlay es el de siempre");
+    // piso duro: ninguna duración alcanza DoS, destructivo ni log-cleanup
+    ok(!POLICY_TECHNIQUES.some((t) => (t.key as string) === "dos" || (t.key as string) === "destructive" || t.key === "log-cleanup") && admitChange("aggressive", "wevtutil cl Security", toggleTechnique([], "log-cleanup", T0, "sesion"), T0, true).action === "confirm", "REQ-ADM-006: con duración sesión log-cleanup sigue siendo siempre-confirm y DoS/destructivo no son casillas");
+    // runtime: el selector vive en runtime y vuelve a GEKKO_POLICY_MINS
+    req("REQ-ADM-015");
+    const rtD = newRuntime(0);
+    ok(currentDuration(rtD, undefined) === 60 && currentDuration(rtD, "90") === 90 && currentDuration(rtD, "0") === 60, "REQ-ADM-015: sin elección el selector arranca en GEKKO_POLICY_MINS validado (>= 1)");
+    rtD.policyDuration = "sesion";
+    ok(currentDuration(rtD, "90") === "sesion", "REQ-ADM-015: una elección del operador manda sobre GEKKO_POLICY_MINS");
+    resetPolicyDuration(rtD, "90");
+    ok(rtD.policyDuration === 90, "REQ-ADM-015: resetPolicyDuration (session_start) vuelve a GEKKO_POLICY_MINS");
+    resetPolicyDuration(rtD, "0");
+    ok(rtD.policyDuration === 60, "REQ-ADM-015: GEKKO_POLICY_MINS=0 en el reinicio cae a 60");
+    // panel.json: un until de sesión sobrevive a JSON.stringify y a parsePanelState
+    const rtP = newRuntime(0);
+    rtP.auth = [{ target: "*", action: "lateral", until: SESSION_UNTIL }, { target: "*", action: "bruteforce", until: T0 + 480 * MIN }];
+    const stP = buildPanelState(rtP, {}, T0), parsedP = parsePanelState(JSON.stringify(stP));
+    ok(parsedP.ok && J0(parsedP.state) === J0(stP) && J0(rtP.auth).includes(String(SESSION_UNTIL)) && JSON.parse(J0(rtP.auth))[0].until === SESSION_UNTIL, "REQ-ADM-015: el estado con una autorización de sesión pasa por JSON.stringify y parsePanelState sin cambios");
+
+    req("REQ-TUI-030");
+    const authR: Authorization[] = [
+      { target: "*", action: "lateral", until: T0 + 37 * MIN }, { target: "*", action: "persistence", until: SESSION_UNTIL },
+      { target: "10.0.0.1", action: "account", until: T0 + 125 * MIN }, { target: "*", action: "cred-dump", until: T0 - 1 },
+      { target: "*", action: "binary-upload", until: T0 + 90 * 1000 }, { target: "*", action: "password", until: T0 + 4 * 60 * MIN },
+    ];
+    const boardA = techniqueBoard("aggressive", authR, T0), boardD = techniqueBoard("default", authR, T0);
+    ok(boardA.includes("  ✓ lateral · 37m") && boardA.includes("  ✓ persistence · sesión") && boardA.includes("  ✓ account (10.0.0.1) · 2h5m") && boardA.includes("  ✓ binary-upload · 2m") && boardA.includes("  ✓ password · 4h"),
+      "REQ-TUI-030: cada técnica con autorización vigente lleva su remanente (37m, sesión, 2h5m, redondeo hacia arriba, 4h)");
+    ok(boardA.includes("  ? cred-dump") && !boardA.some((l) => l.includes("cred-dump") && l.includes("·")) && boardD.includes("  ? lateral · 37m") && !boardA.some((l) => /bruteforce.*·/.test(l)), "REQ-TUI-030: una autorización vencida o ausente no muestra tiempo, y en DEFAULT la técnica tildada muestra su remanente con `?`");
+    ok(boardA.length === POLICY_TECHNIQUES.length + ALWAYS_CONFIRM.length && boardA.length <= ROW_CAP.tecnicas && ROW_CAP.tecnicas === 10, "REQ-TUI-030: el remanente no agrega filas: sigue una por técnica, dentro de ROW_CAP.tecnicas = 10");
+    ok(remainingLabel(T0 + 1, T0) === "1m" && remainingLabel(T0 + 59 * MIN, T0) === "59m" && remainingLabel(T0 + 59 * MIN + 1, T0) === "1h" && remainingLabel(T0 + 3 * 60 * MIN, T0) === "3h" && remainingLabel(T0 + 5000 * 60 * MIN, T0) === ">999h" && remainingLabel(SESSION_UNTIL, T0) === "sesión", "REQ-TUI-030: remainingLabel redondea hacia arriba, usa h/m y dice sesión para MAX_SAFE_INTEGER");
+    const prR = policyRows("default", authR, T0), latR = prR.find((r) => r.key === "lateral")!, cdR = prR.find((r) => r.key === "cred-dump")!;
+    ok(latR.remaining === "37m" && prR.find((r) => r.key === "persistence")!.remaining === "sesión" && cdR.remaining === undefined && !("remaining" in prR.find((r) => r.key === "bruteforce")!), "REQ-TUI-030: policyRows lleva `remaining` sólo en las tildadas y vigentes (la de target específico no es una casilla)");
+    const bodyR = policyOverlayBody(prR, viewRows(true, 60), 0);
+    ok(bodyR.some((l) => l.includes(`[x] ${latR.label} · 37m`)) && bodyR.some((l) => l.includes("· sesión")) && bodyR.some((l) => l.includes(`[ ] ${cdR.label}`) && !l.includes("·")), "REQ-TUI-030: el overlay /gekko-policy muestra `[x] técnica · 37m` / `· sesión` y nada en las destildadas");
+    const dl = panelDetailLines({ scope: [], auth: authR, destructive: false, lastBlock: null, shells: [], guard: { present: true, ok: true }, kb: { uniqueFilesRead: 0, totalQueries: 0 }, mode: "aggressive" }, T0, 80);
+    ok(dl.some((l) => l.includes("✓ lateral · 37m")) && dl.some((l) => l.includes("✓ persistence · sesión")), "REQ-TUI-030: /gekko-panel (panelDetailLines) muestra el remanente por técnica activa");
+    const rtR = newRuntime(0); rtR.auth = authR; rtR.mode.effective = "aggressive";
+    const stR = buildPanelState(rtR, {}, T0), cardT = stR.cards.find((c) => c.id === "tecnicas")!;
+    ok(cardT.rows.length === 9 && cardT.rows.some((r) => r.label === "lateral · 37m" && r.glyph === "✓") && cardT.rows.some((r) => r.label === "persistence · sesión") && cardT.summary.startsWith("✓ ") && !cardT.summary.includes("·"), "REQ-TUI-030: la tarjeta TÉCNICAS lleva el remanente en la etiqueta de la fila y el resumen sigue siendo sólo los nombres");
+    for (const w of [24, 36, 60]) {
+      const rail = renderRail(stR, w, 60, {}, { open: { tecnicas: true } }, T0).lines;
+      ok(rail.every((l) => vlen(l) <= w) && !rail.some((l) => /\+\d+ más/.test(l)) && rail.some((l) => l.includes("lateral · 37m")), `REQ-TUI-030: renderRail a ${w} columnas respeta el ancho, no corta filas y dibuja «lateral · 37m»`);
+    }
+  }
+
+  // ── spec 058: /gekko-mirrors — decisiones puras y recorrido completo con dobles (REQ-TMUX-019, REQ-TMUX-011) ──
+  {
+    req("REQ-TMUX-019");
+    ok(MIRROR_LIST_FORMAT === "#{window_id}\t#{@gekko_mirror}\t#{@gekko_mirror_sid}" && mirrorSidMark("/tmp/s/a", "$3") === "/tmp/s/a:$3", "REQ-TMUX-019: el formato de list-windows trae window_id, @gekko_mirror y @gekko_mirror_sid, y la marca de shell es `<serverId>:<sessionId>`");
+    const listing = ["@1\t4242\t/tmp/s/a:$3", "@2\t\t", "@3\t999\t/tmp/s/b:$4", "sin tabs", "@x\t1\t2", "@4\t4242\t/tmp/s/c:$5\textra", "@5\t4242\t/tmp/s/d:$6\r", "", "@6\tabc\t/tmp/s/e:$7"].join("\n");
+    const wins = parseMirrorWindows(listing);
+    ok(J0(wins.map((w) => w.windowId)) === J0(["@1", "@2", "@3", "@5", "@6"]) && wins[3].sid === "/tmp/s/d:$6", "REQ-TMUX-019: parseMirrorWindows sólo acepta líneas `@id<TAB>marca<TAB>sid` (ni sin tabs, ni id inválido, ni de más)");
+    const sh = [{ key: "a", sid: "/tmp/s/a:$3" }, { key: "b", sid: "/tmp/s/b:$4" }, { key: "c", sid: "/tmp/s/c:$5" }, { key: "e", sid: "/tmp/s/e:$7" }];
+    ok(J0(mirrorsToReopen(sh, wins, 4242)) === J0(["b", "c", "e"]), "REQ-TMUX-019: sólo una ventana con la marca de ESTE Pi cubre su shell; la de otro pid (999), la sin marca y la de marca no numérica no la cubren");
+    ok(J0(mirrorsToReopen(sh, wins, 4242, new Set(["/tmp/s/c:$5"]))) === J0(["b", "e"]) && J0(mirrorsToReopen(sh, [], 4242)) === J0(["a", "b", "c", "e"]) && mirrorsToReopen([], wins, 4242).length === 0, "REQ-TMUX-019: lo que ya se está abriendo no se duplica, sin ventanas se abren todas y sin shells no se abre nada");
+    ok(mirrorDecision({ created: true, inTmux: true, tui: true, enabled: true, socketPath: "/tmp/s/a", sessionId: "$3" }).open && !mirrorDecision({ created: true, inTmux: false, tui: true, enabled: true, socketPath: "/tmp/s/a", sessionId: "$3" }).open && !mirrorDecision({ created: true, inTmux: true, tui: true, enabled: true, socketPath: "?", sessionId: "$3" }).open, "REQ-TMUX-019: forzando enabled (acción del operador) se abre; sin tmux o con socket `?` no");
   }
 
   // ── spec 012: la URL del visor de informes en la card HALLAZGOS (REQ-TUI-027) ──
@@ -1553,6 +1849,10 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
     ok(ret.canConfirm && /Reintentar/.test(ret.lines[0]) && /sigue en toolbox/.test(ret.lines[0]) && ret.lines.join("\n").includes("gekko-tb-acme"), "REQ-TUI-028: reintentar usa la misma confirmación que hacia toolbox");
     const toOs = execConfirmLines(CI({ action: "to-os", plan: "unknown", realDir: null }));
     ok(toOs.canConfirm && /nacen en el host/.test(toOs.lines.join("\n")) && /bloqueo de `bash`/.test(toOs.lines.join("\n")) && /deja de aplicar/.test(toOs.lines.join("\n")) && !/VPN|CREAR|ADOPT/.test(toOs.lines.join("\n")), "REQ-TUI-028: hacia os dice que las shells nuevas nacen en el host y que el bloqueo de bash deja de aplicar, y acepta s sin esperar nada");
+    // spec 059: con el enrutamiento de os en pie (workspace + tmux u opt-in), la confirmación hacia os dice que el bloqueo SIGUE.
+    const toOsRouted = execConfirmLines(CI({ action: "to-os", plan: "unknown", realDir: null, osBashRouting: true }));
+    ok(toOsRouted.canConfirm && /nacen en el host/.test(toOsRouted.lines.join("\n")) && /bloqueo de `bash` sigue/.test(toOsRouted.lines.join("\n")) && /session_\*/.test(toOsRouted.lines.join("\n")) && !/deja de aplicar/.test(toOsRouted.lines.join("\n")), "059: hacia os, con el enrutamiento activo, dice que el bloqueo de bash sigue en pie y acepta s");
+    ok(execConfirmLines(CI({ action: "to-os", plan: "unknown", realDir: null, osBashRouting: false })).lines.join("\n").includes("deja de aplicar"), "059: sin enrutamiento (sin tmux ni opt-in) el texto viejo se mantiene");
     const hostWarn = (o: Partial<ExecConfirmInput>) => execConfirmLines(CI(o)).lines.filter((l) => /en el host/.test(l) && /siguen activas/.test(l));
     ok(hostWarn({ hostShells: 2 }).length === 1 && /2 shells en el host/.test(hostWarn({ hostShells: 2 })[0]) && /1 shell en el host/.test(hostWarn({ hostShells: 1 })[0] ?? "")
        && hostWarn({ action: "retry", plan: "adopt", hostShells: 3 }).length === 1 && hostWarn({}).length === 0
@@ -1581,6 +1881,15 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
     ok(sOs.cards[0].rows.length === noExec.cards[0].rows.length + 1 && sOs.cards[0].rows[0].label === "guard", "REQ-TUI-029: la fila se suma a GUARD sin quitar nada y la fila `guard` sigue primera");
     const segOf = (s: PanelState, rail: boolean, w = 160) => renderBar(s, w, rail).split(" · ").filter((x) => /^exec /.test(x));
     ok(J0(segOf(sOs, true)) === J0(["exec os"]) && J0(segOf(sLista, false)) === J0(["exec toolbox lista"]) && J0(segOf(sCae, true)) === J0(["exec toolbox caída"]) && J0(segOf(sLev, true)) === J0(["exec toolbox levantando"]), "REQ-TUI-029: la barra lleva un segmento `exec os` o `exec toolbox <estado>`, con y sin rail, sin el motivo");
+    // spec 030 (AC9): el operador ve si la salida del contenedor está filtrada, y con cuántas entradas del scope.
+    const withN = (n: unknown) => { rt.exec = { state: "lista", reason: "" }; return guardRows(buildPanelState(rt, { execMode: "toolbox", egressCount: n as number }, 1000)); };
+    ok(withN(3).includes("salida|filtrada · 3 en scope") && withN(0).includes("salida|filtrada · 0 en scope"), "030-AC9: toolbox lista → fila `salida filtrada · N en scope` con el conteo que publica el guard");
+    ok([undefined, null, -1, 1.5, "3; x", NaN].every((n) => withN(n).includes("salida|filtrada · ? en scope")), "030-AC9: sin conteo, o con uno que no es un entero ≥ 0, la fila dice `?`: no inventa un número ni copia texto");
+    ok(guardRows(sCae).includes("salida|sin confirmar") && !guardRows(sCae).some((r) => /filtrada/.test(r)) && guardRows(st("toolbox", { state: null })).includes("salida|sin confirmar"), "030-AC9: en caída (o sin estado) la fila dice `sin confirmar`, nunca `filtrada`");
+    ok(!guardRows(sOs).some((r) => r.startsWith("salida")) && !guardRows(sLev).some((r) => r.startsWith("salida")) && !guardRows(noExec).some((r) => r.startsWith("salida")), "030-AC9: en os, en levantando y sin modo no hay fila `salida`: no se afirma un filtro que no existe");
+    const outSeg = (s: PanelState, rail: boolean) => renderBar(s, 200, rail).split(" · ").filter((x) => /^salida /.test(x));
+    ok(J0(outSeg(sLista, true)) === J0(["salida filtrada"]) && J0(outSeg(sLista, false)) === J0(["salida filtrada"]) && J0(outSeg(sCae, false)) === J0(["salida sin confirmar"]) && outSeg(sOs, false).length === 0 && outSeg(sLev, false).length === 0, "030-AC9: la barra lleva `salida filtrada` o `salida sin confirmar` en toolbox, y nada en os ni en levantando");
+    ok([24, 30, 44, 52, 60, 80].every((w) => [true, false].every((rail) => { const bar = renderBar(sLista, w, rail); return vlen(bar) <= w && bar.includes("DEFAULT") && (rail || bar.includes("guard ON")); })) && renderBar(sLista, 80, false).includes("exec toolbox lista · salida filtrada"), "030-AC9: el segmento nunca desborda ni desplaza a guard y modo en una barra angosta; a 80 columnas entran `exec` y `salida`");
     const narrow = renderBar(sLista, 24, false);
     ok(narrow.includes("DEFAULT") && narrow.includes("guard") === renderBar(sLista, 24, false).includes("guard") && vlen(renderBar(sLista, 40, true)) <= 40, "REQ-TUI-029: el segmento cede ante guard y modo en una barra angosta");
     const hostile = "x\x1b[2J\x1b]0;pwn\x07\n#[bg=red]" + "k".repeat(300) + " password=Winter2026";
@@ -1640,6 +1949,8 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
     }
   }
 
+  egress052PanelCases(req, ok);
+
   const miss = missingAcs(acCounts, EXPECTED_008_ACS);
   if (miss.length) { console.error("FAIL [panel]: ACs 008 esperados sin casos:", miss.map((n) => `AC${n}`).join(",")); bad++; }
   console.log("gekko-panel 008 casos por AC: " + (EXPECTED_008_ACS.map((n) => `AC${n}=${acCounts.get(n) ?? 0}`).join(" ") || "(ninguno)"));
@@ -1650,3 +1961,73 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
 }
 
 if (process.env.GEKKO_PANEL_SELFTEST) process.exitCode = runPanelSelftest() ? 1 : 0;
+
+// Spec 052 (salida a internet en rail, barra y overlay /gekko-policy). Función propia al final.
+import { egressRow, egressConfirmLines } from "./gekko-panel.ts";
+function egress052PanelCases(req: (id: string) => void, ok: (c: boolean, m: string) => void): void {
+  const J = JSON.stringify;
+  req("REQ-TUI-029");
+  const rt = newRuntime(0);
+  rt.exec = { state: "lista", reason: "" };
+  const sInet = buildPanelState(rt, { execMode: "toolbox", egressCount: 2, egressMode: "internet" }, 1000);
+  const sScope = buildPanelState(rt, { execMode: "toolbox", egressCount: 2, egressMode: "scope" }, 1000);
+  const sLegacy = buildPanelState(rt, { execMode: "toolbox", egressCount: 2 }, 1000);
+  const gRow = (s: PanelState) => s.cards[0].rows.find((r) => r.label === "salida");
+  ok(sInet.exec?.egress === "internet" && gRow(sInet)?.role === "warn" && gRow(sInet)?.glyph === "!" && gRow(sInet)?.value === "internet (LAN bloq.)" && !gRow(sInet)!.value.includes("filtrada"), "052-AC9: toolbox lista + internet → fila salida en rol warn, glifo !, `internet (LAN bloq.)`, nunca filtrada");
+  ok(gRow(sScope)?.role === "accent" && gRow(sScope)?.value === "filtrada · 2 en scope" && J(gRow(sScope)) === J(gRow(sLegacy)), "052-AC1: toolbox lista + scope conserva fila filtrada idéntica a la spec 030");
+  ok(renderBar(sInet, 200, true).includes("salida internet") && renderBar(sInet, 200, false).includes("salida internet") && !renderBar(sInet, 200, false).includes("salida filtrada"), "052-AC9: la barra muestra `salida internet` en modo internet");
+  ok(renderBar(sScope, 200, false).includes("salida filtrada"), "052-AC1: la barra sigue mostrando `salida filtrada` en modo scope");
+  // En caída o levantando nunca afirma `internet`
+  rt.exec = { state: "caída", reason: "lateral detenido" };
+  const sDownInet = buildPanelState(rt, { execMode: "toolbox", egressMode: "internet" }, 1000);
+  ok(gRow(sDownInet)?.role === "danger" && gRow(sDownInet)?.value === "sin confirmar" && renderBar(sDownInet, 200, false).includes("salida sin confirmar") && !renderBar(sDownInet, 200, false).includes("salida internet"), "052-AC9: en caída con egressMode=internet sigue diciendo `sin confirmar`, nunca `internet`");
+  rt.exec = { state: "levantando", reason: "" };
+  const sLevInet = buildPanelState(rt, { execMode: "toolbox", egressMode: "internet" }, 1000);
+  ok(gRow(sLevInet) === undefined && !renderBar(sLevInet, 200, false).includes("salida"), "052-AC9: en levantando no muestra fila ni segmento de salida");
+  const sOsInet = buildPanelState(rt, { execMode: "os", egressMode: "internet" }, 1000);
+  ok(sOsInet.exec?.egress === undefined && gRow(sOsInet) === undefined, "052-AC9: en os no se publica exec.egress ni fila salida");
+  rt.exec = { state: "lista", reason: "" };
+  const sBadEgress = buildPanelState(rt, { execMode: "toolbox", egressMode: "invalid" }, 1000);
+  ok(sBadEgress.exec?.state === "caída" && sBadEgress.exec?.reason === "GEKKO_EGRESS inválido" && gRow(sBadEgress)?.value === "sin confirmar", "052-AC1/AC9: un egressMode inválido fuerza estado caída (fail-closed) y salida sin confirmar");
+  // parsePanelState acepta y rechaza exec.egress
+  ok(parsePanelState(J(sInet)).ok && parsePanelState(J(sScope)).ok && parsePanelState(J(sLegacy)).ok, "052-AC9: parsePanelState acepta exec.egress scope, internet y ausente");
+  const mut = (fn: (s: any) => void) => { const c = JSON.parse(J(sInet)); fn(c); return parsePanelState(J(c)).ok; };
+  ok([(s: any) => { s.exec.egress = "open"; }, (s: any) => { s.exec.egress = null; }, (s: any) => { s.exec.egress = 1; }, (s: any) => { s.exec = { mode: "os", state: null, reason: "", egress: "internet" }; }].every((f) => !mut(f)), "052-AC9: parsePanelState rechaza exec.egress inválido o en modo os");
+  // panelTick propaga io.egressMode
+  rt.exec = { state: "lista", reason: "" };
+  const io: PanelIo = { theme: () => ({ appearance: "dark", noColor: false, roles: {} }), ledger: () => null, gitRefresh: () => {}, git: () => null, compaction: () => false, workspace: () => null, reportUrl: () => null,
+    execMode: () => "toolbox", egressCount: () => 1, egressMode: () => "internet", usage: () => ({ pct: null, window: null, model: "m", branch: "b" }), write: () => {}, mountBar: () => {} };
+  ok(panelTick(true, io, rt, 1000)?.exec?.egress === "internet", "052-AC9: panelTick publica io.egressMode");
+
+  // Overlay /gekko-policy: egressRow, egressConfirmLines, execConfirmLines con egress y policyOverlayBody
+  req("REQ-TUI-028");
+  const erScope = egressRow({ mode: "toolbox", state: "lista", egress: "scope", workspace: "acme", vpn: false });
+  const erInet = egressRow({ mode: "toolbox", state: "lista", egress: "internet", workspace: "acme", vpn: false });
+  const erVpn = egressRow({ mode: "toolbox", state: "lista", egress: "scope", workspace: "acme", vpn: true });
+  ok(erScope.action === "to-internet" && /sólo scope/.test(erScope.label) && erInet.action === "to-scope" && /internet \(LAN bloq\.\)/.test(erInet.label), "052-AC5: egressRow alterna to-internet y to-scope en toolbox lista");
+  ok(erVpn.action === "to-internet" && /GEKKO_OVPN/.test(erVpn.hint), "052-AC3: egressRow avisa incompatibilidad con GEKKO_OVPN");
+  ok(egressRow({ mode: "os", state: null, egress: "scope", workspace: "acme", vpn: false }).action === "none" && egressRow({ mode: "toolbox", state: "caída", egress: "scope", workspace: "acme", vpn: false }).action === "none" && egressRow({ mode: "toolbox", state: "lista", egress: "scope", workspace: null, vpn: false }).action === "none" && egressRow({ mode: "toolbox", state: "lista", egress: "scope", workspace: "acme", vpn: false, switching: true }).action === "none", "052-AC5: egressRow no es accionable fuera de toolbox lista o sin workspace o cambiando");
+
+  const cInet = egressConfirmLines({ action: "to-internet", workspace: "acme", netContainer: "gekko-net-acme", vpn: false }, 90);
+  const cInetTxt = cInet.lines.join("\n");
+  ok(cInet.canConfirm === true && /internet público IPv4 y DNS/.test(cInetTxt) && /puente del operador/.test(cInetTxt) && /LAN\/privadas\/Tailscale/.test(cInetTxt) && /s confirma/.test(cInetTxt), "052-AC5/AC10: confirmación hacia internet advierte qué se abre, qué sigue bloqueado y que aplica al puente del operador (051)");
+  const cVpn = egressConfirmLines({ action: "to-internet", workspace: "acme", netContainer: "gekko-net-acme", vpn: true }, 90);
+  ok(cVpn.canConfirm === false && /GEKKO_OVPN/.test(cVpn.lines.join("\n")) && /s no disponible/.test(cVpn.lines.join("\n")), "052-AC3: con GEKKO_OVPN la confirmación hacia internet no ofrece `s`");
+  const cBack = egressConfirmLines({ action: "to-scope", workspace: "acme", netContainer: "gekko-net-acme", vpn: false }, 90);
+  ok(cBack.canConfirm === true && /corta internet público y DNS/.test(cBack.lines.join("\n")) && /puente del operador/.test(cBack.lines.join("\n")), "052-AC5/AC10: confirmación hacia scope indica corte inmediato para shells y puente del operador");
+
+  const ecPlain = execConfirmLines({ action: "to-toolbox", workspace: "acme", container: "gekko-tb-acme", realDir: "/work/acme", dirIsSymlink: false, vpn: false, plan: "create", hostShells: 0 });
+  const ecInetVpn = execConfirmLines({ action: "to-toolbox", workspace: "acme", container: "gekko-tb-acme", realDir: "/work/acme", dirIsSymlink: false, vpn: true, plan: "create", hostShells: 0, egress: "internet" });
+  const ecSavedVpn = execConfirmLines({ action: "to-toolbox", workspace: "acme", container: "gekko-tb-acme", realDir: "/work/acme", dirIsSymlink: false, vpn: true, vpnLabel: "lab.ovpn", plan: "create", hostShells: 0 });
+  const ecInetOk = execConfirmLines({ action: "to-toolbox", workspace: "acme", container: "gekko-tb-acme", realDir: "/work/acme", dirIsSymlink: false, vpn: false, plan: "create", hostShells: 0, egress: "internet" });
+  ok(ecPlain.canConfirm === true && !ecPlain.lines.join("\n").includes("salida"), "052-AC1: execConfirmLines sin egress es idéntico al de antes");
+  ok(ecSavedVpn.canConfirm === true && /sí \(lab\.ovpn\)/.test(ecSavedVpn.lines.join("\n")), "053-AC7: execConfirmLines muestra el nombre del .ovpn guardado del workspace");
+  ok(ecInetOk.canConfirm === true && /salida\s+internet/.test(ecInetOk.lines.join("\n")), "052-AC9: execConfirmLines con egress=internet muestra la salida");
+  ok(ecInetVpn.canConfirm === false && /GEKKO_OVPN/.test(ecInetVpn.lines.join("\n")), "052-AC3: execConfirmLines bloquea `s` si el workspace tiene salida internet y GEKKO_OVPN está definida");
+
+  const pRows = policyRows("default", [], 0), vRows = viewRows(true), eRow = execRow({ mode: "toolbox", state: "lista", reason: "", workspace: "acme" });
+  const bodyOld = policyOverlayBody(pRows, vRows, pRows.length + vRows.length, eRow);
+  const bodyNew = policyOverlayBody(pRows, vRows, pRows.length + vRows.length, eRow, erScope);
+  const bodyExecLast = policyOverlayBody(pRows, vRows, pRows.length + vRows.length + 1, eRow, erScope);
+  ok(bodyNew.length === bodyOld.length + 3 && bodyNew.some((l) => l.includes("› salida: sólo scope")) && bodyNew.some((l) => l.includes(erScope.hint)) && bodyExecLast.some((l) => l.includes("› toolbox · lista")), "052-AC5: policyOverlayBody muestra el bloque de salida antes de ejecución (dejando ejecución última) y su pista al seleccionarla");
+}

@@ -81,7 +81,7 @@ export type Authorization = { target: string; action: ChangeClass; until: number
 // merely an ARGUMENT or PATH from being misread as the mutating command - the read-FP fix (plan 6):
 // `cat /etc/passwd`, `grep useradd`, `less /var/log/useradd.log`, `curl .../upload.php` are reads/
 // args, not account/password/upload actions, and must NOT block (empirically confirmed in F2).
-const CMD = String.raw`(?:^|[;&|\n\r]\s*|\bsudo\s+|\bdoas\s+|\benv\s+\S+=\S+\s+|/(?:usr/)?(?:local/)?s?bin/)`;
+const CMD = String.raw`(?:^|[;&|\n\r][^\S\n\r]*|\bsudo\s+|\bdoas\s+|\benv\s+\S+=\S+\s+|/(?:usr/)?(?:local/)?s?bin/)`;
 const ACCOUNT_RE = new RegExp(
   CMD + String.raw`(?:useradd|userdel|adduser|deluser|usermod\b[^\n]*-aG|gpasswd\b[^\n]*-a|New-LocalUser|Remove-LocalUser|Add-LocalGroupMember|net\s+user\s+\S+(?:\s+\S+)?\s+(?:/add|/delete|/active)|net\s+localgroup\b[^\n]*/add|dscl\b[^\n]*-(?:create|delete)\b[^\n]*/Users)`,
   "i",
@@ -121,7 +121,7 @@ const BFR = "(?=$|[\\s;&|)<>'\"`])";        // right shell edge (lookahead); `<`
 // relativa, `~` o variable (tools/ · ~/ · $HOME/bin/) y por nombre variante (`thc-hydra`, `hydra.exe`).
 // Sólo ahí: como argumento sería un FP nuevo de lectura (`cat tools/hydra`, `cd thc-hydra`). La familia
 // cme/nxc queda fuera: ampliarla extendería a esas formas su FP de `-p <una contraseña>` (GAP-47).
-const BFC = String.raw`(?:^|[;&|\n\r]|\b(?:sudo|doas)\s)\s*(?:[\w.+~{}$/-]*/)?`;
+const BFC = String.raw`(?:^|[;&|\n\r]|\b(?:sudo|doas)\s)[^\S\n\r]*(?:[\w.+~{}$/-]*/)?`; // sin saltos de línea tras el separador: `\s*` era cuadrático con muchas líneas vacías (GAP-88); el salto ya es un separador
 const BRUTEFORCE_RE = new RegExp(
   BFL + BFP + String.raw`(?:hydra|medusa|ncrack|patator|kerbrute)` + BFR + "|" +
   BFC + String.raw`(?:thc-)?(?:hydra|medusa|ncrack|patator|kerbrute)(?:\.exe)?` + BFR + "|" +
@@ -213,10 +213,18 @@ const SCRIPT_WRAPPERS: Record<string, string[]> = {
 };
 const SCRIPT_NOT_A_FILE = /^(?:python[\d.]*|perl|ruby|node|php|java)$/;
 const baseName = (word: string) => word.slice(word.lastIndexOf("/") + 1);
+// Quita las marcas de comillas/paréntesis de los bordes de una palabra. En bucle y no con una regex de `^[marcas]+|[marcas]+$`:
+// esa es cuadrática con una palabra de comillas repetidas y colgaba el handler ~7 s con 100 kB (REQ-BRK-010, rendimiento).
+const stripEdgeMarks = (word: string): string => {
+  let start = 0, end = word.length;
+  while (start < end && "'\"`($".includes(word[start])) start++;
+  while (end > start && "'\"`)".includes(word[end - 1])) end--;
+  return word.slice(start, end);
+};
 export function scriptRefs(hay: string): string[] {
   const refs: string[] = [];
   for (const segment of hay.split(/[;&|\n\r]+/)) {
-    const words = segment.split(/\s+/).filter(Boolean).map((w) => w.replace(/^['"`($]+|['"`)]+$/g, ""));
+    const words = segment.split(/\s+/).filter(Boolean).map(stripEdgeMarks);
     let i = 0, valued: string[] = [];
     while (i < words.length) {
       if (Object.hasOwn(SCRIPT_WRAPPERS, baseName(words[i]))) valued = SCRIPT_WRAPPERS[baseName(words[i++])];
@@ -275,7 +283,7 @@ export function authorizedFor(auth: Authorization[], cmd: string, cls: ChangeCla
 //   · The guard's hard denies (scope / destructive / DoS) are untouched: ticking only governs the
 //     confirm-vs-proceed gate (Gate B), never the enforcement floor (Gate A).
 export type PolicyKey = "aggressive" | ChangeClass;
-export type PolicyRow = { key: PolicyKey; label: string; checked: boolean; hint: string };
+export type PolicyRow = { key: PolicyKey; label: string; checked: boolean; hint: string; remaining?: string };
 
 // Techniques offered as checkboxes = the AUTH-gated change classes (never "other", never DoS).
 export const POLICY_TECHNIQUES: { key: ChangeClass; label: string; hint: string }[] = [
@@ -298,23 +306,81 @@ export function policyChecked(auth: Authorization[], action: ChangeClass, now: n
   return auth.some((a) => a.action === action && a.target === "*" && a.until > now);
 }
 
+// ───────── DURACIÓN de las nuevas autorizaciones (spec 058) ─────────
+// El selector de /gekko-policy es una fila de VISTA (nunca un PolicyKey): sólo decide el `until` de los toggles NUEVOS.
+//   · `sesion` = Number.MAX_SAFE_INTEGER: finito (JSON.stringify(Infinity) es `null`), así `until > now` sigue valiendo sin tocar
+//     authorizedFor ni policyChecked; session_start vacía runtime.auth, que es lo que lo "vence".
+//   · D1: `bruteforce` NUNCA dura toda la sesión: con `sesion` se topa a 8 h.
+export type PolicyDuration = number | "sesion"; // minutos enteros ≥ 1, o la sesión
+export const POLICY_PRESET_MINS: readonly number[] = [60, 240, 480];
+export const SESSION_UNTIL = Number.MAX_SAFE_INTEGER;
+export const BRUTEFORCE_MAX_MINS = 480;
+// Sólo enteros ≥ 1 (el `intEnv` de los topes acepta 0 = apagado; acá 0 crearía permisos ya vencidos); cualquier otra cosa cae a 60.
+export function policyMinsFromEnv(raw: string | undefined): number {
+  const t = (raw ?? "").trim();
+  return /^\d{1,9}$/.test(t) && Number(t) >= 1 ? Number(t) : 60;
+}
+// El ciclo del selector: un valor propio de GEKKO_POLICY_MINS (si no es un preset) va primero.
+export function durationOptions(envMins: number): PolicyDuration[] {
+  return [...(POLICY_PRESET_MINS.includes(envMins) ? [] : [envMins]), ...POLICY_PRESET_MINS, "sesion"];
+}
+export function nextDuration(cur: PolicyDuration, envMins: number): PolicyDuration {
+  const opts = durationOptions(envMins);
+  return opts[(opts.indexOf(cur) + 1) % opts.length]; // un valor ajeno al ciclo vuelve al primero
+}
+export function durationLabel(d: PolicyDuration): string {
+  if (d === "sesion") return "sesión";
+  return d > 60 && d % 60 === 0 ? `${d / 60}h` : `${d}m`;
+}
+export function untilFor(action: ChangeClass, d: PolicyDuration, now: number): number {
+  if (d !== "sesion") return now + d * 60000;
+  return action === "bruteforce" ? now + BRUTEFORCE_MAX_MINS * 60000 : SESSION_UNTIL;
+}
+export function remainingLabel(until: number, now: number): string {
+  if (until >= SESSION_UNTIL) return "sesión";
+  const m = Math.max(1, Math.ceil((until - now) / 60000));
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60), r = m % 60;
+  return h > 999 ? ">999h" : r ? `${h}h${r}m` : `${h}h`;
+}
+// Duración vigente de ESTA sesión de Pi (un singleton viejo no trae el campo) y su reinicio en cada session_start.
+export function currentDuration(rt: { policyDuration?: PolicyDuration }, env: string | undefined): PolicyDuration {
+  return rt.policyDuration ?? policyMinsFromEnv(env);
+}
+export function resetPolicyDuration(rt: { policyDuration?: PolicyDuration }, env: string | undefined): void {
+  rt.policyDuration = policyMinsFromEnv(env);
+}
+// Lo que le queda a la autorización general (`*`) de una técnica: la que más dura de las vigentes.
+function blanketRemaining(auth: Authorization[], action: ChangeClass, now: number): string | undefined {
+  const cur = auth.filter((a) => a.action === action && a.target === "*" && a.until > now);
+  return cur.length ? remainingLabel(Math.max(...cur.map((a) => a.until)), now) : undefined;
+}
+
 export function policyRows(mode: Mode, auth: Authorization[], now: number): PolicyRow[] {
   return [
     { key: "aggressive", label: "modo AGRESIVO (auto-aprueba lo tildado)", checked: mode === "aggressive", hint: "sin esto, cada acción regulada pide confirmación al operador" },
-    ...POLICY_TECHNIQUES.map((t) => ({ key: t.key as PolicyKey, label: t.label, checked: policyChecked(auth, t.key, now), hint: t.hint })),
+    ...POLICY_TECHNIQUES.map((t) => {
+      const checked = policyChecked(auth, t.key, now), remaining = checked ? blanketRemaining(auth, t.key, now) : undefined;
+      return { key: t.key as PolicyKey, label: t.label, checked, hint: t.hint, ...(remaining ? { remaining } : {}) };
+    }),
   ];
 }
 
 // Spec 011: el check del espejo vive en el overlay pero NO es una autorización: fila propia, nunca un PolicyKey.
-export type ViewRow = { key: "mirror"; label: string; checked: boolean; hint: string };
-export function viewRows(mirror: boolean | undefined): ViewRow[] {
-  return [{ key: "mirror", label: "abrir una ventana por cada shell nueva", checked: mirror !== false, hint: "sólo afecta a las shells nuevas · no es una pre-autorización" }];
+// Spec 058: con `duration` suma la fila del selector de duración (también de vista; `cycle` = se dibuja sin casilla).
+export type ViewRow = { key: "mirror" | "duration"; label: string; checked: boolean; hint: string; cycle?: boolean };
+export function viewRows(mirror: boolean | undefined, duration?: PolicyDuration): ViewRow[] {
+  const rows: ViewRow[] = [{ key: "mirror", label: "abrir una ventana por cada shell nueva", checked: mirror !== false, hint: "sólo afecta a las shells nuevas · no es una pre-autorización" }];
+  if (duration !== undefined) rows.push({ key: "duration", cycle: true, checked: false, label: `duración de las nuevas autorizaciones: ${durationLabel(duration)}`,
+    hint: "espacio/enter alterna 60m · 4h · 8h · sesión · sólo toggles nuevos: no renueva lo ya tildado · fuerza bruta: tope 8 h · no es una autorización" });
+  return rows;
 }
 
 // ───────── MODO DE EJECUCIÓN (spec 014): decisiones puras; el cableado vive en gekko-guard.ts ─────────
 // Uniones declaradas aquí (no importadas de gekko-workspace.ts) para no crear un ciclo de módulos.
 export type ExecMode = "os" | "toolbox";
 export type ExecState = "levantando" | "lista" | "caída";
+export type EgressMode = "scope" | "internet";
 export type ExecRuntime = { state: ExecState | null; reason: string };
 // Dónde nació una shell; ausente = `os` (entradas viejas). El contenedor es el ID de 64 hex, nunca el nombre.
 export type ShellPlace = { mode: ExecMode; container?: string };
@@ -387,6 +453,9 @@ export type ExecConfirmInput = {
   action: Exclude<ExecAction, "none">; workspace: string; container: string;
   realDir: string | null; dirIsSymlink: boolean; vpn: boolean; plan: ContainerPlan;
   hostShells: number; // shells abiertas en el host: el cambio no las mueve ni las cierra
+  egress?: EgressMode; // spec 052: opcional; ausente = sin fila nueva (mismo texto que antes)
+  vpnLabel?: string; // spec 053: etiqueta opcional para VPN guardada del workspace (ej. nombre del .ovpn)
+  osBashRouting?: boolean; // spec 059: con workspace+tmux (u opt-in) el bloqueo de bash sigue en pie en os; ausente = el texto viejo
 };
 // Texto de la confirmación y si `s` se acepta. Hacia os no hay nada asíncrono; hacia toolbox `s` espera al plan,
 // a una ruta real resuelta y a que el directorio no sea un enlace.
@@ -398,7 +467,9 @@ export function execConfirmLines(i: ExecConfirmInput, width = 70): { lines: stri
     "  Volver a os (esta sesión de Pi)", "",
     row("workspace", i.workspace),
     "  las shells nuevas nacen en el host",
-    "  el bloqueo de `bash` contra hosts del scope deja de aplicar",
+    i.osBashRouting === true
+      ? "  el bloqueo de `bash` sigue: en os el objetivo va por `session_*`"
+      : "  el bloqueo de `bash` contra hosts del scope deja de aplicar",
     "  el contenedor sigue arriba; las shells que tiene siguen donde nacieron",
     ...foot(true)]);
   const blockers: string[] = [];
@@ -409,6 +480,7 @@ export function execConfirmLines(i: ExecConfirmInput, width = 70): { lines: stri
     const cap = 3 * (w - 11), full = plain(i.realDir, 4096), d = full.length > cap ? full.slice(0, cap - 1) + "…" : full;
     for (let o = 0; o < d.length; o += w - 11) dirLines.push(`  ${(o === 0 ? "se monta" : "").padEnd(11)}${d.slice(o, o + w - 11)}`);
   }
+  if (i.egress === "internet" && i.vpn) blockers.push("  ! GEKKO_OVPN está definida: salida 'internet' es incompatible con VPN");
   const planText: Record<ContainerPlan, string> = {
     unknown: "comprobando si el contenedor existe… (s no se acepta todavía)",
     create: "no existe: se CREARÁ", start: "existe detenido: se ARRANCARÁ", adopt: "ya está en marcha: se ADOPTARÁ (se comprueba que sea el esperado)",
@@ -419,10 +491,54 @@ export function execConfirmLines(i: ExecConfirmInput, width = 70): { lines: stri
     row("workspace", i.workspace),
     row("contenedor", i.container),
     ...dirLines,
-    row("VPN", i.vpn ? "sí (GEKKO_OVPN definida)" : "no (GEKKO_OVPN sin definir)"),
+    ...(i.egress !== undefined ? [row("salida", i.egress === "internet" ? "internet (público + DNS; LAN bloq.)" : "sólo scope")] : []),
+    row("VPN", i.vpn ? (i.vpnLabel ? `sí (${i.vpnLabel})` : "sí (GEKKO_OVPN definida)") : "no (GEKKO_OVPN sin definir)"),
     ...(i.vpn ? ["  ! no uses el mismo .ovpn en dos túneles a la vez: se pisan"] : []),
     row("estado", planText[i.plan]),
     ...(i.hostShells > 0 ? [`  ! quedan ${i.hostShells} shell${i.hostShells === 1 ? "" : "s"} en el host: siguen activas y pueden llegar al objetivo`] : []),
+    ...blockers,
+    ...foot(canConfirm)]);
+}
+
+// Spec 052: fila y confirmación pura para alternar salida `scope` ↔ `internet` desde /gekko-policy (sólo TUI).
+export type EgressAction = "to-internet" | "to-scope" | "none";
+export type EgressRowInput = { mode: ExecMode; state: ExecState | null; egress: EgressMode; workspace: string | null; vpn: boolean; switching?: boolean };
+export type EgressRow = { label: string; hint: string; action: EgressAction };
+export function egressRow(i: EgressRowInput, width = 70): EgressRow {
+  const label = `salida: ${i.egress === "internet" ? "internet (LAN bloq.)" : "sólo scope"}`;
+  const shown = fit(label, Math.max(10, width - 6));
+  if (!i.workspace) return { label: shown, action: "none", hint: "sin workspace: sal de Pi y elige o crea uno en el menú del lanzador" };
+  if (i.mode !== "toolbox") return { label: shown, action: "none", hint: "sólo aplica en modo toolbox (pasa primero a toolbox)" };
+  if (i.switching) return { label: shown, action: "none", hint: "cambiando la salida de red: espera a que termine" };
+  if (i.state !== "lista") return { label: shown, action: "none", hint: "la toolbox debe estar lista para cambiar la salida de red" };
+  if (i.egress === "internet") return { label: shown, action: "to-scope", hint: "enter/espacio: volver a salida sólo scope (corta internet y DNS)" };
+  return { label: shown, action: "to-internet", hint: i.vpn ? "GEKKO_OVPN definida: incompatible con salida 'internet'" : "enter/espacio: abrir salida a internet público + DNS (pide confirmación)" };
+}
+
+export type EgressConfirmInput = { action: Exclude<EgressAction, "none">; workspace: string; netContainer: string; vpn: boolean };
+export function egressConfirmLines(i: EgressConfirmInput, width = 70): { lines: string[]; canConfirm: boolean } {
+  const w = Math.max(20, width - 4), row = (k: string, v: string) => `  ${k.padEnd(11)}${fit(plain(v, 400), w - 11)}`;
+  const foot = (can: boolean) => ["", can ? "  s confirma · otra tecla cancela y no cambia nada" : "  s no disponible · otra tecla cancela"];
+  const done = (canConfirm: boolean, lines: string[]) => ({ canConfirm, lines: lines.map((l) => fit(l, width)) });
+  if (i.action === "to-scope") return done(true, [
+    "  Volver a salida sólo scope (spec 030)", "",
+    row("workspace", i.workspace),
+    row("lateral", i.netContainer),
+    "  corta internet público y DNS de inmediato para toda la red del lateral",
+    "  aplica a las shells del modelo y al puente del operador (051)",
+    "  las shells abiertas siguen vivas; sólo queda alcanzable scope.txt",
+    ...foot(true)]);
+  const blockers: string[] = [];
+  if (i.vpn) blockers.push("  ! GEKKO_OVPN está definida: salida 'internet' es incompatible con VPN");
+  const canConfirm = blockers.length === 0;
+  return done(canConfirm, [
+    "  Abrir salida a internet público en la toolbox (spec 052)", "",
+    row("workspace", i.workspace),
+    row("lateral", i.netContainer),
+    "  se abre: internet público IPv4 y DNS (sin filtro contra terceros)",
+    "  aplica a toda la red del lateral: shells del modelo y puente del operador (051)",
+    "  bloqueado: LAN/privadas/Tailscale/metadata/bridge (salvo scope.txt) e IPv6",
+    "  el guard sigue bloqueando IPv4 literales fuera de scope.txt; shells vivas",
     ...blockers,
     ...foot(canConfirm)]);
 }
@@ -432,12 +548,18 @@ export function execStepKey(key: string, canConfirm: boolean): "confirm" | "wait
   return canConfirm ? "confirm" : "wait";
 }
 
-// Cuerpo del overlay de /gekko-policy; `sel` indexa [...rows, ...view, (ejecución)] y la pista mostrada es la del seleccionado.
-// `exec` es la fila del bloque «ejecución» (spec 014): sin ella el cuerpo es el de siempre, byte a byte.
-export function policyOverlayBody(rows: PolicyRow[], view: ViewRow[], sel: number, exec?: ExecRow): string[] {
-  const items: { label: string; checked: boolean; hint: string }[] = [...rows, ...view, ...(exec ? [{ label: exec.label, checked: false, hint: exec.hint }] : [])];
-  const line = (r: { label: string; checked: boolean }, i: number) => `  ${i === sel ? "›" : " "} ${r.checked ? "[x]" : "[ ]"} ${r.label}`;
-  const execLines = exec ? ["", "  ejecución (dónde nacen las shells · no es una autorización)", `  ${sel === rows.length + view.length ? "›" : " "} ${exec.label}`] : [];
+// Cuerpo del overlay de /gekko-policy; `sel` indexa [...rows, ...view, (salida), (ejecución)] y la pista mostrada es la del seleccionado.
+// `exec` es la fila del bloque «ejecución» (spec 014) y `egress` la de salida (spec 052): sin ellas el cuerpo es el de siempre, byte a byte.
+export function policyOverlayBody(rows: PolicyRow[], view: ViewRow[], sel: number, exec?: ExecRow, egress?: EgressRow): string[] {
+  const extra = [...(exec && egress ? [{ label: egress.label, checked: false, hint: egress.hint }] : []), ...(exec ? [{ label: exec.label, checked: false, hint: exec.hint }] : [])];
+  const items: { label: string; checked: boolean; hint: string }[] = [...rows, ...view, ...extra];
+  const line = (r: { label: string; checked: boolean; remaining?: string; cycle?: boolean }, i: number) =>
+    (r.cycle ? `  ${i === sel ? "›" : " "} ↻ ${r.label}` : `  ${i === sel ? "›" : " "} ${r.checked ? "[x]" : "[ ]"} ${r.label}${r.remaining ? ` · ${r.remaining}` : ""}`);
+  const base = rows.length + view.length;
+  const egressIdx = exec && egress ? base : -1;
+  const execIdx = exec ? (egress ? base + 1 : base) : -1;
+  const egressLines = exec && egress ? ["", "  salida de red (sólo modo toolbox · no es una autorización)", `  ${sel === egressIdx ? "›" : " "} ${egress.label}`] : [];
+  const execLines = exec ? ["", "  ejecución (dónde nacen las shells · no es una autorización)", `  ${sel === execIdx ? "›" : " "} ${exec.label}`] : [];
   return [
     " GEKKO · pre-autorización de técnicas (modo AGRESIVO)",
     " tildar = pre-autorizar · el guard SIEMPRE bloquea lo no tildado",
@@ -446,6 +568,7 @@ export function policyOverlayBody(rows: PolicyRow[], view: ViewRow[], sel: numbe
     "",
     "  vista (no es una autorización)",
     ...view.map((r, i) => line(r, rows.length + i)),
+    ...egressLines,
     ...execLines,
     "",
     `   ${items[sel].hint}`,
@@ -458,11 +581,12 @@ export function policyOverlayBody(rows: PolicyRow[], view: ViewRow[], sel: numbe
 }
 
 // Pure toggle of a technique's blanket pre-authorization (target "*"). Enabling adds {action,"*",
-// now+mins}; disabling drops EVERY "*" auth for that action. Returns a NEW auth list — never mutates.
+// until}; disabling drops EVERY "*" auth for that action. Returns a NEW auth list — never mutates.
+// `mins` = minutos o la duración elegida (spec 058: `untilFor`, con el tope de 8 h de bruteforce en `sesion`).
 // DoS is unreachable (not a ChangeClass handled here); the guard's hard-deny floor is unaffected.
-export function toggleTechnique(auth: Authorization[], action: ChangeClass, now: number, mins: number): Authorization[] {
+export function toggleTechnique(auth: Authorization[], action: ChangeClass, now: number, mins: PolicyDuration): Authorization[] {
   const kept = auth.filter((a) => !(a.action === action && a.target === "*"));
-  return policyChecked(auth, action, now) ? kept : [...kept, { target: "*", action, until: now + mins * 60000 }];
+  return policyChecked(auth, action, now) ? kept : [...kept, { target: "*", action, until: untilFor(action, mins, now) }];
 }
 
 // Per-technique disposition board for the sidebar/detail (one line each, fills vertical space —
@@ -479,7 +603,8 @@ export function techniqueBoard(mode: Mode, auth: Authorization[], now: number): 
     const ok = cur.length > 0;
     const disp = t.key === "bruteforce" ? (ok ? "permit" : "block") : (mode === "aggressive" && ok) ? "permit" : "consult";
     const tgts = cur.some((a) => a.target === "*") ? "" : ok ? ` (${[...new Set(cur.map((a) => a.target))].slice(0, 2).join(",")})` : "";
-    return `  ${DISP_SYM[disp]} ${t.key}${tgts}`;
+    const left = ok ? ` · ${remainingLabel(Math.max(...cur.map((a) => a.until)), now)}` : ""; // spec 058: lo que le queda a la que más dura
+    return `  ${DISP_SYM[disp]} ${t.key}${tgts}${left}`;
   });
   // Las clases always-confirm no son tildables → siempre "?" (nunca auto), se listan al final.
   return [...tickable, ...ALWAYS_CONFIRM.map((k) => `  ${DISP_SYM.consult} ${k} (obligatorio)`)];
@@ -899,6 +1024,70 @@ export function mirrorDetachArgs(socketPath: string, sessionId: string, containe
 export function staleMirrors(windows: { windowId: string; mark: string }[], alive: (pid: number) => boolean): string[] {
   return windows.filter((w) => /^\d+$/.test(w.mark) && +w.mark > 0 && !alive(+w.mark)).map((w) => w.windowId);
 }
+// ───────── RE-ABRIR ESPEJOS (spec 058, /gekko-mirrors): decisiones puras; el cableado vive en shell-session.ts ─────────
+// Cada ventana espejo lleva DOS marcas: `@gekko_mirror` = pid de ESTE Pi y `@gekko_mirror_sid` = `<serverId>:<sessionId>` de su shell.
+// Una shell "tiene ventana" sólo si hay una con las dos marcas de este Pi: una ventana ajena (otra marca, sin marca) no cuenta ni se toca.
+export const MIRROR_LIST_FORMAT = "#{window_id}\t#{@gekko_mirror}\t#{@gekko_mirror_sid}";
+export function mirrorSidMark(serverId: string, sessionId: string): string {
+  return `${serverId}:${sessionId}`;
+}
+export type MirrorWindowRow = { windowId: string; mark: string; sid: string };
+// La salida de `list-windows -a -F MIRROR_LIST_FORMAT`: una línea por ventana, tres campos; lo que no encaja se ignora (nunca se adivina).
+export function parseMirrorWindows(stdout: string): MirrorWindowRow[] {
+  const out: MirrorWindowRow[] = [];
+  for (const line of stdout.split("\n")) {
+    const parts = line.replace(/\r$/, "").split("\t");
+    if (parts.length === 3 && /^@\d+$/.test(parts[0])) out.push({ windowId: parts[0], mark: parts[1], sid: parts[2] });
+  }
+  return out;
+}
+// Qué shells (por clave) necesitan ventana: las que ninguna ventana de este Pi cubre y que no se están abriendo ahora mismo.
+export function mirrorsToReopen(shells: { key: string; sid: string }[], windows: MirrorWindowRow[], pid: number, opening: ReadonlySet<string> = new Set()): string[] {
+  const covered = new Set(windows.filter((w) => w.mark === String(pid)).map((w) => w.sid));
+  return shells.filter((s) => !covered.has(s.sid) && !opening.has(s.sid)).map((s) => s.key);
+}
+// El recorrido completo de /gekko-mirrors con todo lo de afuera inyectado (tmux, ours(), docker), para probarlo sin tmux ni contenedor.
+// `verify` devuelve null si la shell sigue viva y es de esta corrida, o el motivo por el que no se toca; `switched` es switchVerdict(época al llamar, época ahora).
+export type MirrorReopenDeps<O> = {
+  inTmux: boolean; shells: O[]; pid: number; opening: ReadonlySet<string>;
+  key(o: O): string; name(o: O): string; sid(o: O): string;
+  verify(o: O): Promise<string | null>;
+  list(): Promise<string | null>; // stdout de `list-windows -a -F MIRROR_LIST_FORMAT`, o null si tmux falló
+  open(o: O): Promise<boolean>;
+  switched(): { ok: boolean; note: string };
+  present?(windowIds: ReadonlySet<string>): void; // las ventanas que existen: quien llama olvida las que el operador cerró
+};
+export type MirrorReopenResult = { opened: number; covered: number; failed: string[]; skipped: string[]; note?: string };
+export async function reopenMirrorsRun<O>(d: MirrorReopenDeps<O>): Promise<MirrorReopenResult> {
+  const r: MirrorReopenResult = { opened: 0, covered: 0, failed: [], skipped: [] };
+  if (!d.inTmux) return { ...r, note: "Pi no corre dentro de tmux: no hay dónde abrir ventanas espejo." };
+  if (d.shells.length === 0) return { ...r, note: "No hay shells propias abiertas por esta corrida." };
+  const listed = await d.list();
+  if (listed === null) return { ...r, note: "No se pudieron listar las ventanas de tmux; no se abrió nada." };
+  const windows = parseMirrorWindows(listed);
+  d.present?.(new Set(windows.map((w) => w.windowId)));
+  const alive: O[] = [];
+  for (const o of d.shells) {
+    const why = await d.verify(o);
+    if (why === null) alive.push(o); else r.skipped.push(`${d.name(o)} (${stripControl(why).slice(0, 120)})`);
+  }
+  const todo = new Set(mirrorsToReopen(alive.map((o) => ({ key: d.key(o), sid: d.sid(o) })), windows, d.pid, d.opening));
+  r.covered = alive.length - todo.size;
+  for (const o of alive) {
+    if (!todo.has(d.key(o))) continue;
+    const sw = d.switched();
+    if (!sw.ok) return { ...r, note: `${sw.note} Se abrieron ${r.opened} ventana(s).` };
+    if (await d.open(o)) r.opened++; else r.failed.push(d.name(o));
+  }
+  return r;
+}
+export function mirrorReopenText(r: MirrorReopenResult): string {
+  if (r.note) return r.note;
+  const parts = [`${r.opened} ventana(s) abierta(s)`, `${r.covered} ya tenían ventana`];
+  if (r.failed.length) parts.push(`no se pudo abrir: ${r.failed.join(", ")}`);
+  if (r.skipped.length) parts.push(`no se tocaron (no verificadas): ${r.skipped.join("; ")}`);
+  return parts.join(" · ") + ".";
+}
 // Un pane en copy-mode pierde el send-keys (probado) y, si el operador vuelve a entrar entre dos invocaciones de tmux, el
 // texto se pierde con código 0. Por eso TODO va en UNA invocación (el servidor la ejecuta sin intercalar): hasta 3
 // `if-shell` que cancelan sólo si el pane está en un modo (modos apilados: uno por cada uno), y luego el envío. Los únicos
@@ -1056,6 +1245,7 @@ export type PanelDetail = {
   scope: string[]; auth: Authorization[]; destructive: boolean; lastBlock: string | null;
   shells: Shell[]; guard: GuardHealth; kb: { uniqueFilesRead: number; totalQueries: number };
   mode?: Mode; activity?: { label: string; durationMs: number }; turns?: number;
+  notice?: string | null; // spec 059: aviso al operador; ausente o null = ninguna fila extra
 };
 // Layout compacto y agrupado (rediseño UX): encabezado (modo+guard) · estado · alcance · política
 // (tablero de técnicas con símbolos ✓/?/✗) · métricas · último bloqueo. Sin el header redundante
@@ -1072,6 +1262,7 @@ export function panelDetailLines(d: PanelDetail, now: number, width = 80): strin
     "técnicas · ✓auto ?pregunta ✗no:",
     ...techniqueBoard(mode, d.auth, now),
     `kb [${d.kb.uniqueFilesRead}] leídos · ${d.kb.totalQueries} consultas · alt+k detalle (subag. no instrum.)`,
+    ...(d.notice ? [`aviso: ${d.notice}`] : []), // spec 059: p. ej. «sin tmux en el host» cuando la regla de os no puede aplicar
     `bloqueo: ${d.lastBlock ?? "—"}`,
   ];
   // LF/TAB como espacio (una entrada = una línea legible) y como nada (así los lee `redactSummary` por defecto): la más estricta
@@ -1086,17 +1277,19 @@ export function panelDetailLines(d: PanelDetail, now: number, width = 80): strin
 export type PanelRuntime = {
   mode: ModeState; activity: Activity; kb: KbLog; shells: ShellRegistry;
   lastBlock: string | null; guard: GuardHealth;
-  scope: string[]; auth: Authorization[]; destructive: boolean; detailOpen: boolean; turns: number;
+  scope: string[]; auth: Authorization[]; destructive: boolean; subagents: boolean; detailOpen: boolean; turns: number;
   counts: { ok: number; blocked: number; error: number }; // tool outcomes + blocks, for the SESIÓN card (spec 008)
   mirror: boolean; // spec 011: abrir ventana espejo por shell nueva; leer `!== false` (un singleton viejo no trae el campo)
+  policyDuration?: PolicyDuration; // spec 058: duración de los toggles NUEVOS de /gekko-policy; leer con currentDuration() (un singleton viejo no trae el campo)
   exec: ExecRuntime; // spec 014: estado de la toolbox (null en os); un singleton viejo no trae el campo: leer con `rt.exec?.`
+  notice?: string | null; // spec 059: aviso al operador (p. ej. sin tmux en el host en os); un singleton viejo no trae el campo
 };
 export function newRuntime(now: number): PanelRuntime {
   return {
     mode: newMode(), activity: newActivity(now), kb: newKbLog(now), shells: newRegistry(),
     lastBlock: null, guard: { present: true, ok: true },
-    scope: [], auth: [], destructive: false, detailOpen: false, turns: 0,
-    counts: { ok: 0, blocked: 0, error: 0 }, mirror: true, exec: { state: null, reason: "" },
+    scope: [], auth: [], destructive: false, subagents: false, detailOpen: false, turns: 0,
+    counts: { ok: 0, blocked: 0, error: 0 }, mirror: true, exec: { state: null, reason: "" }, notice: null,
   };
 }
 // Cross-extension singleton. The guard and shell-session load as SEPARATE Pi extensions, and Pi's
@@ -1124,16 +1317,149 @@ export type PanelBar = {
   auto: boolean; turn: number; guard: string; scope: number; shells: number; lastBlock: string;
   workspace: string | null; // nombre ya saneado y de ≤31 caracteres; null = sin workspace
 };
+export type AppearanceTheme = "Oscuro" | "Claro" | "Violeta" | "Sin color";
+export type AppearancePosition = "Derecha" | "Izquierda" | "Oculto";
+export type AppearanceWidth = "Estrecho" | "Normal" | "Amplio";
+export type AppearanceGreeting = "Visible" | "Oculto";
+export type AppearanceSeparator = "Línea" | "Puntos" | "Espacio";
+export type AppearanceFooter = "Completo" | "Compacto";
+export type AppearanceTechniques = "Compacto" | "Todas";
+export type AppearanceChanges = "Colapsada" | "Oculta";
+export type AppearanceTmuxStatus = "Visible" | "Oculta";
+export type AppearancePrefs = {
+  theme: AppearanceTheme;
+  position: AppearancePosition;
+  width: AppearanceWidth;
+  greeting: AppearanceGreeting;
+  separator: AppearanceSeparator;
+  footer: AppearanceFooter;
+  techniques: AppearanceTechniques;
+  changes: AppearanceChanges;
+  tmuxStatus: AppearanceTmuxStatus;
+};
+export const APPEARANCE_CHOICES: { [K in keyof AppearancePrefs]: readonly AppearancePrefs[K][] } = {
+  theme: ["Oscuro", "Claro", "Violeta", "Sin color"],
+  position: ["Izquierda", "Derecha", "Oculto"],
+  width: ["Estrecho", "Normal", "Amplio"],
+  greeting: ["Visible", "Oculto"],
+  separator: ["Línea", "Puntos", "Espacio"],
+  footer: ["Completo", "Compacto"],
+  techniques: ["Compacto", "Todas"],
+  changes: ["Colapsada", "Oculta"],
+  tmuxStatus: ["Visible", "Oculta"],
+};
+export const DEFAULT_APPEARANCE: AppearancePrefs = {
+  theme: "Oscuro",
+  position: "Derecha",
+  width: "Normal",
+  greeting: "Visible",
+  separator: "Línea",
+  footer: "Completo",
+  techniques: "Compacto",
+  changes: "Colapsada",
+  tmuxStatus: "Visible",
+};
+export const APPEARANCE_KEYS = Object.keys(DEFAULT_APPEARANCE) as (keyof AppearancePrefs)[];
+const REQUIRED_APPEARANCE_KEYS = ["theme", "position", "width", "greeting", "separator", "footer"] as const;
+export function validateAppearancePrefs(v: unknown): AppearancePrefs | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  for (const k of Object.keys(o)) {
+    if (!(APPEARANCE_KEYS as readonly string[]).includes(k)) return null;
+  }
+  for (const k of REQUIRED_APPEARANCE_KEYS) {
+    if (!Object.hasOwn(o, k) || !(APPEARANCE_CHOICES[k] as readonly unknown[]).includes(o[k])) return null;
+  }
+  const out: Record<string, unknown> = {};
+  for (const k of APPEARANCE_KEYS) {
+    if (Object.hasOwn(o, k)) {
+      if (!(APPEARANCE_CHOICES[k] as readonly unknown[]).includes(o[k])) return null;
+      out[k] = o[k];
+    } else {
+      out[k] = DEFAULT_APPEARANCE[k];
+    }
+  }
+  return out as AppearancePrefs;
+}
+export function parseAppearancePrefs(text: string): AppearancePrefs | null {
+  try { return validateAppearancePrefs(JSON.parse(text)); } catch { return null; }
+}
+export function mergeAppearancePrefs(base: AppearancePrefs, next: AppearancePrefs, original?: AppearancePrefs): AppearancePrefs {
+  const out = { ...base };
+  for (const k of APPEARANCE_KEYS) {
+    if (!original || next[k] !== original[k]) (out as Record<string, string>)[k] = next[k];
+  }
+  return out;
+}
+export function appearanceToMode(theme: AppearanceTheme): "dark" | "light" | "violet" {
+  return theme === "Claro" ? "light" : theme === "Violeta" ? "violet" : "dark";
+}
+export function separatorGlyph(style: AppearanceSeparator | undefined): string {
+  return style === "Puntos" ? "·" : style === "Espacio" ? " " : "─";
+}
+// Ancho del panel lateral en columnas según el preset de apariencia (deja ≥72 columnas al editor).
+export function dockWidthForPreset(cols: number, preset: AppearanceWidth, minCols = 140): number {
+  if (!Number.isFinite(cols) || cols < minCols) return 0;
+  const wide = Math.min(48, Math.max(36, cols - 73));
+  const normal = Math.min(wide, 42, Math.max(36, Math.round(cols * 0.25)));
+  const narrow = Math.min(34, Math.max(30, normal - 4));
+  return preset === "Estrecho" ? narrow : preset === "Amplio" ? wide : normal;
+}
+
+export type PanelIndicators = {
+  toolboxIp?: string | null;
+  vpnIp?: string | null;
+  vpnConfigured?: boolean;
+  socks5?: "activo" | "inactivo" | null;
+  socks5Port?: number | null;
+  pdf?: "listo" | "no instalado" | "sin podman" | null;
+};
+const IPV4_TXT_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const validIpv4Text = (v: unknown): string | null => (typeof v === "string" && IPV4_TXT_RE.test(v) ? v : null);
+const VPN_DEV_RE = /^(?:tun|tap|wg)\d*$/i;
+export function ipv4IntToStr(ip: number): string {
+  return `${(ip >>> 24) & 255}.${(ip >>> 16) & 255}.${(ip >>> 8) & 255}.${ip & 255}`;
+}
+// Extrae IP interna de toolbox (interfaz no-lo, no-VPN) e IP de VPN (tun*/wg*/tap*) desde parseIpAddr().
+export function extractContainerNetIps(addrs: Array<{ dev: string | null; ip: number }>): { toolboxIp: string | null; vpnIp: string | null } {
+  let toolboxIp: string | null = null, vpnIp: string | null = null;
+  for (const a of addrs) {
+    const dev = a.dev ?? "";
+    if (dev === "lo" || ((a.ip >>> 24) & 255) === 127) continue;
+    const ip = ipv4IntToStr(a.ip);
+    if (VPN_DEV_RE.test(dev)) { if (!vpnIp) vpnIp = ip; }
+    else if (!toolboxIp) toolboxIp = ip;
+  }
+  return { toolboxIp, vpnIp };
+}
+
 export type PanelState = {
   v: 1; ts: number;
-  theme: { appearance: "dark" | "light"; noColor: boolean; roles: Record<string, string> };
+  theme: { appearance: "dark" | "light" | "violet"; noColor: boolean; roles: Record<string, string> };
   cards: PanelCard[]; bar: PanelBar;
-  exec?: { mode: ExecMode; state: ExecState | null; reason: string }; // spec 014; ausente (archivo viejo, sin io.execMode) = sin fila ni segmento
+  exec?: { mode: ExecMode; state: ExecState | null; reason: string; egress?: EgressMode }; // spec 014 + 052; ausente = sin fila ni segmento
+  prefs?: AppearancePrefs;
+  indicators?: PanelIndicators;
 };
 
 // Ledger statuses = STATUSES in .claude/tools/findings.py; anything else (or a bad line) → otros.
 export const FINDING_STATUSES = ["hypothesis", "triaged", "confirmed", "needs_validation", "refuted", "remediated"] as const;
 export type FindingCounts = Record<(typeof FINDING_STATUSES)[number] | "otros", number>;
+export type FindingSummary = { state: "ready" | "partial"; counts: FindingCounts } | { state: "unavailable" };
+
+export function parseFindingSummary(raw: string): FindingSummary {
+  const unavailable = { state: "unavailable" } as const;
+  let value: { state?: unknown; counts?: Record<string, unknown> } | null;
+  try { value = JSON.parse(raw); } catch { return unavailable; }
+  if (!value || (value.state !== "ready" && value.state !== "partial") || !value.counts) return unavailable;
+  const entries: [string, number][] = [];
+  for (const key of [...FINDING_STATUSES, "otros"]) {
+    const count = value.counts[key];
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return unavailable;
+    entries.push([key, count]);
+  }
+  return { state: value.state, counts: Object.fromEntries(entries) as FindingCounts };
+}
 // Integers only (AC18): never an id, title, target, evidence or path leaves this function.
 export function countFindings(jsonl: string): FindingCounts {
   const c: FindingCounts = { hypothesis: 0, triaged: 0, confirmed: 0, needs_validation: 0, refuted: 0, remediated: 0, otros: 0 };
@@ -1150,10 +1476,15 @@ export function countFindings(jsonl: string): FindingCounts {
 export type PanelExtras = {
   theme?: { appearance?: string; noColor?: boolean; roles?: Record<string, unknown> };
   findings?: FindingCounts | null;                  // null/undefined = no ledger source → no card
+  findingState?: FindingSummary["state"];
   git?: { files: number; add: number; del: number } | null;
   workspace?: string | null;                        // null/vacío = sin workspace
   reportUrl?: string | null;                        // URL base del visor de informes (spec 012); inválida/ausente = sin fila
   execMode?: string | null;                         // modo vigente (spec 014): `os` o `toolbox`; ausente/otro valor = sin fila ni segmento
+  egressCount?: number | null;                      // spec 030: entradas del scope que están en el filtro de salida; ausente = «?»
+  egressMode?: string | null;                       // spec 052: modo de salida de la toolbox (`scope` | `internet`); ausente = comportamiento 030
+  prefs?: AppearancePrefs | null;                   // preferencias de apariencia separadas de la vista de trabajo
+  indicators?: PanelIndicators | null;              // indicadores operativos (IP toolbox, IP VPN, SOCKS5, PDF)
   branch?: string; model?: string; ctxPct?: number | null; ctxWindow?: number | null; auto?: boolean;
 };
 const san = (v: unknown): string => stripControl(String(v ?? ""));
@@ -1186,13 +1517,20 @@ function techniqueCard(board: string[]): [string, string, PanelRow[]] {
   return [right, summary, [...permit.map((x) => row("✓", "ok", x)), ...block.map((x) => row("✗", "danger", x)), ...ask.map((x) => row("?", "warn", x))]];
 }
 
-// Modo + estado + motivo para el rail y la barra. En toolbox un estado ausente o ajeno se publica `caída`: no se afirma `lista` sin saberlo.
-function execView(rt: PanelRuntime, mode: unknown): PanelState["exec"] | undefined {
+// Modo + estado + motivo para el rail y la barra. En toolbox un estado ausente o ajeno, o un egressMode inválido, se publica `caída`.
+function execView(rt: PanelRuntime, mode: unknown, egressMode?: unknown): PanelState["exec"] | undefined {
   if (mode === "os") return { mode, state: null, reason: "" };
   if (mode !== "toolbox") return undefined;
   const st = rt.exec?.state, known = EXEC_STATES.includes(st as string);
-  return { mode, state: known ? (st as ExecState) : "caída", reason: known ? plain(rt.exec?.reason) : "estado sin determinar" };
+  const badEgress = egressMode !== undefined && egressMode !== null && egressMode !== "scope" && egressMode !== "internet";
+  const egress: EgressMode | undefined = egressMode === "scope" || egressMode === "internet" ? egressMode : undefined;
+  if (badEgress) return { mode, state: "caída", reason: "GEKKO_EGRESS inválido" };
+  return { mode, state: known ? (st as ExecState) : "caída", reason: known ? plain(rt.exec?.reason) : "estado sin determinar", ...(egress ? { egress } : {}) };
 }
+// Spec 030 + 052: en toolbox el operador ve el estado de la salida. `lista` implica filtro cargado y lateral en marcha;
+// en `internet` avisa `internet` (nunca `filtrada`); en `caída` dice `sin confirmar`. En `levantando` y `os` no hay fila.
+const egressWord = (e: NonNullable<PanelState["exec"]>): "filtrada" | "internet" | "sin confirmar" | null =>
+  (e.mode !== "toolbox" || e.state === "levantando" ? null : e.state !== "lista" ? "sin confirmar" : e.egress === "internet" ? "internet" : "filtrada");
 const execText = (e: NonNullable<PanelState["exec"]>): string => (e.mode === "os" ? "os" : `toolbox · ${e.state ?? "?"}${e.state === "caída" && e.reason ? ` · ${e.reason}` : ""}`);
 
 export function buildPanelState(rt: PanelRuntime, x: PanelExtras, now: number): PanelState {
@@ -1203,15 +1541,42 @@ export function buildPanelState(rt: PanelRuntime, x: PanelExtras, now: number): 
   const guardWord = !rt.guard.present ? "AUSENTE" : !rt.guard.ok ? "FALLÓ" : "ON";
   const workspace = san(x.workspace).trim().slice(0, WORKSPACE_MAX).trim() || null; // sólo espacios = sin workspace (nunca un indicador en blanco)
   const mode = rt.mode.effective === "aggressive" ? "AGRESIVO" : "DEFAULT";
-  const exec = execView(rt, x.execMode);
+  const exec = execView(rt, x.execMode, x.egressMode);
   const card = (id: string, title: string, right: string, summary: string, rows: PanelRow[], pinned = false): PanelCard =>
     ({ id, title, right: san(right), summary: san(summary), rows, pinned });
+  const ind = x.indicators ?? null;
+  const targetVal = rt.scope.length === 0 ? "sin target" : rt.scope.length === 1 ? rt.scope[0] : `${rt.scope[0]} (+${rt.scope.length - 1})`;
+  const indGuardRows: PanelRow[] = [];
+  if (ind) {
+    indGuardRows.push(row(rt.scope.length ? "▸" : "·", rt.scope.length ? "accent" : "dim", "target", targetVal));
+    if (exec?.mode === "toolbox") {
+      const tbIp = validIpv4Text(ind.toolboxIp);
+      indGuardRows.push(row(tbIp ? "●" : "·", tbIp ? "ok" : "dim", "ip toolbox", tbIp ?? (exec.state === "lista" ? "sin datos" : "—")));
+      const vpnIp = validIpv4Text(ind.vpnIp);
+      const vpnTxt = vpnIp ? vpnIp : ind.vpnConfigured ? "inactiva" : "no";
+      indGuardRows.push(row(vpnIp ? "●" : ind.vpnConfigured ? "?" : "·", vpnIp ? "ok" : ind.vpnConfigured ? "warn" : "dim", "ip vpn", vpnTxt));
+    }
+    if (ind.socks5 === "activo" || ind.socks5 === "inactivo") {
+      const port = Number.isInteger(ind.socks5Port) && ind.socks5Port! > 0 && ind.socks5Port! <= 65535 ? `:${ind.socks5Port}` : "";
+      indGuardRows.push(row(ind.socks5 === "activo" ? "●" : "·", ind.socks5 === "activo" ? "ok" : "dim", "socks5", ind.socks5 === "activo" ? `activo${port}` : "inactivo"));
+    }
+  }
+  const pdfVal = ind?.pdf === "listo" || ind?.pdf === "no instalado" || ind?.pdf === "sin podman" ? ind.pdf : null;
   const cards: PanelCard[] = [
     card("guard", "GUARD", guardWord, `guard ${guardWord} · ${mode}`, [
       row(gOk ? "●" : "✗", gOk ? "ok" : "danger", "guard", guardWord),
       row("▸", "accent", "modo", mode + (rt.mode.pending ? " (pendiente)" : "") + (rt.mode.error ? " (error)" : "")),
       row(rt.destructive ? "!" : "·", rt.destructive ? "warn" : "dim", "destructivo", rt.destructive ? "ON" : "OFF"),
+      row(rt.subagents === true ? "!" : "·", rt.subagents === true ? "warn" : "dim", "subagentes", rt.subagents === true ? "permitidos, SIN guard" : "tools bloqueadas"),
       ...(exec ? [row(exec.state === "caída" ? "✗" : exec.state === "levantando" ? "?" : "▸", exec.state === "caída" ? "danger" : exec.state === "levantando" ? "warn" : "accent", "ejecución", execText(exec))] : []),
+      ...(exec && egressWord(exec) ? [
+        exec.state !== "lista"
+          ? row("✗", "danger", "salida", "sin confirmar")
+          : exec.egress === "internet"
+            ? row("!", "warn", "salida", "internet (LAN bloq.)")
+            : row("▸", "accent", "salida", `filtrada · ${Number.isInteger(x.egressCount) && x.egressCount! >= 0 ? x.egressCount : "?"} en scope`),
+      ] : []),
+      ...indGuardRows,
       row("·", "dim", "último bloqueo", rt.lastBlock ?? "—"),
     ], true), // GUARD never yields (AC3)
     card("scope", "SCOPE", String(rt.scope.length), `${rt.scope.length} hosts`,
@@ -1220,21 +1585,30 @@ export function buildPanelState(rt: PanelRuntime, x: PanelExtras, now: number): 
     card("shells", "SHELLS", `${open}`, `${open} abiertas${unk ? ` · ${unk} ?` : ""}`,
       rt.shells.shells.map((s) => row(s.state === "open" ? "●" : "○", s.state === "open" ? "ok" : "warn", s.name, s.state + shellPlaceText(s.place)))),
   ];
-  if (x.findings) {
+  if (x.findingState === "unavailable") {
+    cards.push(card("hallazgos", "HALLAZGOS", "indisponible", "sin recuento",
+      [row("?", "warn", "no se pudo consultar el registro")]));
+  } else if (x.findings) {
     const f = x.findings, reportUrl = validReportUrl(x.reportUrl);
     cards.push(card("hallazgos", "HALLAZGOS", `${f.confirmed}/${FINDING_STATUSES.reduce((n, k) => n + f[k], 0) + f.otros} confirmados`,
       `✓ ${f.confirmed}  ? ${f.hypothesis + f.triaged + f.needs_validation + f.otros}  ✗ ${f.refuted}${f.remediated ? ` remediados ${f.remediated}` : ""}`, [
         row("✓", "ok", "confirmado", int(f.confirmed)), row("?", "warn", "hipótesis", int(f.hypothesis)),
         row("?", "warn", "triaged", int(f.triaged)), row("?", "warn", "por validar", int(f.needs_validation)),
         row("✗", "danger", "refutado", int(f.refuted)), row("✓", "ok", "remediado", int(f.remediated)), row("?", "dim", "otros", int(f.otros)),
+        ...(x.findingState === "partial" ? [row("?", "warn", "lectura parcial", "filas incompatibles")] : []),
         ...(reportUrl ? [row("▸", "accent", "visor", reportUrl)] : []),
       ]));
   }
+  const kbEntries = kbFiles(rt.kb);
   cards.push(
     card("kb", "KB", `${kb.uniqueFilesRead}`, `${kb.uniqueFilesRead} leídos · ${kb.totalQueries} consultas`, [
-      row("·", "dim", "archivos leídos", kb.uniqueFilesRead), row("·", "dim", "consultas", kb.totalQueries)]),
+      row("·", "dim", "archivos leídos", kb.uniqueFilesRead),
+      row("·", "dim", "consultas", kb.totalQueries),
+      ...kbEntries.slice(0, 4).map((f) => row(KB_SYM[f.type], f.type === "read" ? "ok" : f.type === "error" ? "danger" : "dim", f.path.replace(/^kb\//, ""), `×${f.n}`)),
+    ]),
     card("sesion", "SESIÓN", `turno ${rt.turns}`, `${workspace ?? "sin workspace"} · turno ${rt.turns}`, [
       workspace ? row("▸", "accent", "workspace", workspace) : row("·", "dim", "sin workspace"),
+      ...(pdfVal ? [row(pdfVal === "listo" ? "✓" : "?", pdfVal === "listo" ? "ok" : "warn", "motor pdf", pdfVal)] : []),
       row("✓", "ok", "herramientas ok", int(rt.counts?.ok)), row("✗", "warn", "bloqueadas", int(rt.counts?.blocked)),
       row("✗", "danger", "con error", int(rt.counts?.error))]),
     card("cambios", "CAMBIOS", x.git ? `${x.git.files} arch` : "", x.git ? `${x.git.files} arch +${x.git.add} -${x.git.del}` : "—",
@@ -1242,9 +1616,21 @@ export function buildPanelState(rt: PanelRuntime, x: PanelExtras, now: number): 
   );
   const roles: Record<string, string> = {};
   for (const [k, v] of Object.entries(x.theme?.roles ?? {})) if (typeof v === "string" && ROLE_RE.test(v)) roles[san(k)] = v;
+  const prefs = x.prefs ? validateAppearancePrefs(x.prefs) : null;
+  const noColor = x.theme?.noColor === true || prefs?.theme === "Sin color";
+  const appearance: "dark" | "light" | "violet" = prefs ? appearanceToMode(prefs.theme)
+    : x.theme?.appearance === "light" ? "light" : x.theme?.appearance === "violet" ? "violet" : "dark";
+  const cleanInd: PanelIndicators | undefined = ind ? {
+    ...(ind.toolboxIp !== undefined ? { toolboxIp: validIpv4Text(ind.toolboxIp) } : {}),
+    ...(ind.vpnIp !== undefined ? { vpnIp: validIpv4Text(ind.vpnIp) } : {}),
+    ...(typeof ind.vpnConfigured === "boolean" ? { vpnConfigured: ind.vpnConfigured } : {}),
+    ...(ind.socks5 === "activo" || ind.socks5 === "inactivo" || ind.socks5 === null ? { socks5: ind.socks5 } : {}),
+    ...(Number.isInteger(ind.socks5Port) && ind.socks5Port! > 0 && ind.socks5Port! <= 65535 ? { socks5Port: ind.socks5Port } : {}),
+    ...(pdfVal ? { pdf: pdfVal } : {}),
+  } : undefined;
   return {
     v: PANEL_VERSION, ts: now,
-    theme: { appearance: x.theme?.appearance === "light" ? "light" : "dark", noColor: x.theme?.noColor === true, roles },
+    theme: { appearance, noColor, roles },
     cards,
     bar: {
       branch: san(x.branch), mode, model: san(x.model), ctxPct: intOrNull(x.ctxPct), ctxWindow: intOrNull(x.ctxWindow),
@@ -1252,6 +1638,8 @@ export function buildPanelState(rt: PanelRuntime, x: PanelExtras, now: number): 
       lastBlock: redactSummary(rt.lastBlock ?? ""), workspace,
     },
     ...(exec ? { exec } : {}),
+    ...(prefs ? { prefs } : {}),
+    ...(cleanInd ? { indicators: cleanInd } : {}),
   };
 }
 
@@ -1267,7 +1655,7 @@ export function parsePanelState(text: string): { ok: true; state: PanelState } |
   if (j.v !== PANEL_VERSION) return { ok: false, reason: `versión desconocida: ${san(j.v)}` };
   if (typeof j.ts !== "number" || !Number.isFinite(j.ts)) return { ok: false, reason: "ts inválido" };
   const t = j.theme;
-  if (!isObj(t) || (t.appearance !== "dark" && t.appearance !== "light") || typeof t.noColor !== "boolean" || !isObj(t.roles) || !Object.values(t.roles).every(str))
+  if (!isObj(t) || (t.appearance !== "dark" && t.appearance !== "light" && t.appearance !== "violet") || typeof t.noColor !== "boolean" || !isObj(t.roles) || !Object.values(t.roles).every(str))
     return { ok: false, reason: "theme inválido" };
   if (!Array.isArray(j.cards) || !j.cards.every((c: any) => isObj(c) && str(c.id) && str(c.title) && str(c.right) && str(c.summary) && typeof c.pinned === "boolean"
     && Array.isArray(c.rows) && c.rows.every((r: any) => isObj(r) && str(r.glyph) && str(r.role) && str(r.label) && str(r.value))))
@@ -1284,10 +1672,22 @@ export function parsePanelState(text: string): { ok: true; state: PanelState } |
     return { ok: false, reason: "guard incoherente" };
   const e = j.exec;
   if (e !== undefined && (!isObj(e) || (e.mode !== "os" && e.mode !== "toolbox") || !(e.state === null || EXEC_STATES.includes(e.state)) || !str(e.reason)
-    || (e.mode === "os") !== (e.state === null)))
+    || (e.mode === "os") !== (e.state === null)
+    || (e.egress !== undefined && (e.mode !== "toolbox" || (e.egress !== "scope" && e.egress !== "internet")))))
     return { ok: false, reason: "exec inválido" };
   if (b.workspace === undefined) b.workspace = null;
   else if (b.workspace !== null && !str(b.workspace)) return { ok: false, reason: "bar inválida" };
+  if (j.prefs !== undefined && !validateAppearancePrefs(j.prefs)) return { ok: false, reason: "prefs inválidas" };
+  if (j.indicators !== undefined) {
+    const ind = j.indicators;
+    if (!isObj(ind)) return { ok: false, reason: "indicators inválido" };
+    if (ind.toolboxIp !== undefined && ind.toolboxIp !== null && !validIpv4Text(ind.toolboxIp)) return { ok: false, reason: "indicators inválido" };
+    if (ind.vpnIp !== undefined && ind.vpnIp !== null && !validIpv4Text(ind.vpnIp)) return { ok: false, reason: "indicators inválido" };
+    if (ind.vpnConfigured !== undefined && typeof ind.vpnConfigured !== "boolean") return { ok: false, reason: "indicators inválido" };
+    if (ind.socks5 !== undefined && ind.socks5 !== null && ind.socks5 !== "activo" && ind.socks5 !== "inactivo") return { ok: false, reason: "indicators inválido" };
+    if (ind.socks5Port !== undefined && ind.socks5Port !== null && !(Number.isInteger(ind.socks5Port) && ind.socks5Port > 0 && ind.socks5Port <= 65535)) return { ok: false, reason: "indicators inválido" };
+    if (ind.pdf !== undefined && ind.pdf !== null && ind.pdf !== "listo" && ind.pdf !== "no instalado" && ind.pdf !== "sin podman") return { ok: false, reason: "indicators inválido" };
+  }
   return { ok: true, state: j as PanelState };
 }
 
@@ -1297,9 +1697,9 @@ export function parsePanelState(text: string): { ok: true; state: PanelState } |
 // an empty theme draws without color. The only ESC bytes ever emitted: validated theme SGR + 0/1/2/4.
 export type RailTheme = Record<string, string>;
 export type PanelUi = { open: Record<string, boolean>; cursor?: string }; // open[id] overrides the default (CAMBIOS starts closed)
-export type Hit = { row: number; card: string; action: "toggle" }; // row = 0-based index into lines
+export type Hit = { row: number; card: string; action: "toggle"; open?: boolean }; // row = 0-based index into lines
 export const STALE_MS = 10_000;
-export const ROW_CAP: Record<string, number> = { scope: 6, shells: 6, kb: 3, cambios: 3, tecnicas: 10 }; // cambios: sus tres filas fijas; tecnicas: una fila por técnica (hoy 9: 8 tildables + log-cleanup)
+export const ROW_CAP: Record<string, number> = { guard: 12, scope: 6, shells: 6, kb: 6, cambios: 3, tecnicas: 10, sesion: 8 }; // guard: incluye target/ip/vpn/socks5; kb: totales + archivos recientes; tecnicas: 9 filas
 const DEFAULT_ROW_CAP = 8;
 
 // Width in terminal cells (shortcut: East-Asian wide/emoji ranges and zero-width marks only, not the full
@@ -1341,82 +1741,542 @@ function wrapCells(s: string, w: number, max: number): string[] {
 }
 export const vlen = (s: string): number => cells(s.replace(/\x1b\[[0-9;]*m/g, ""));
 
+export function pairCells(width: number, left: string, right = "", minGap = 2): string {
+  const w = Math.max(0, Math.trunc(width));
+  if (!w) return "";
+  if (!right) return fit(left, w);
+  const r = fit(right, Math.max(0, w - minGap - 1));
+  const l = fit(left, Math.max(0, w - cells(r) - minGap));
+  const gap = Math.max(0, w - cells(l) - cells(r));
+  return l + " ".repeat(gap) + r;
+}
+
+const SURFACE_HEX = {
+  dark: { bg: "#141e1f", selBg: "#27391e", ink: "#e7efec" },
+  light: { bg: "#edf2eb", selBg: "#d9ebbb", ink: "#14231f" },
+  violet: { bg: "#1b1828", selBg: "#403154", ink: "#e7efec" },
+};
+export function tmuxConsoleStyle(theme: AppearanceTheme): string {
+  if (theme === "Sin color") return "";
+  const { bg, ink } = SURFACE_HEX[appearanceToMode(theme)];
+  return `fg=${ink},bg=${bg}`;
+}
+function surfaceFor(state: Pick<PanelState, "theme">, theme: RailTheme): { bg: string; selBg: string; ink: string } {
+  if (state.theme.noColor || !Object.values(theme).some((v) => typeof v === "string" && ROLE_RE.test(v))) return { bg: "", selBg: "", ink: "" };
+  const ap = state.theme.appearance === "light" ? "light" : state.theme.appearance === "violet" ? "violet" : "dark";
+  const { bg, selBg, ink } = SURFACE_HEX[ap];
+  return { bg: rgb(bg, 48), selBg: rgb(selBg, 48), ink: rgb(ink) };
+}
+function paintRow(s: string, bgSgr: string, w: number): string {
+  if (!bgSgr) return s;
+  const pad = " ".repeat(Math.max(0, w - vlen(s)));
+  return bgSgr + s.replace(/\x1b\[0m/g, `\x1b[0m${bgSgr}`) + pad + "\x1b[0m";
+}
+
 export function renderRail(
   state: PanelState, width: number, height: number, theme: RailTheme, ui: PanelUi, now: number, staleMs = STALE_MS,
+  opts?: { focused?: boolean },
 ): { lines: string[]; hits: Hit[] } {
   const w = Math.max(1, Math.trunc(width));
+  const h = Math.max(0, Math.trunc(height));
+  const surf = surfaceFor(state, theme);
   const col = (role: unknown, s: string, bold = false): string => {
     const sgr = typeof role === "string" && Object.hasOwn(theme, role) && ROLE_RE.test(theme[role]) ? theme[role] : "";
     return s && (sgr || bold) ? `${bold ? "\x1b[1m" : ""}${sgr}${s}\x1b[0m` : s;
   };
+  const ink = (s: string, bold = false): string => (s && (surf.ink || bold) ? `${bold ? "\x1b[1m" : ""}${surf.ink}${s}\x1b[0m` : s);
+  const prefs = state.prefs ?? { ...DEFAULT_APPEARANCE, techniques: "Todas" as const };
+  const compactMode = prefs.techniques === "Compacto";
+  const sepChar = separatorGlyph(prefs.separator);
   const age = now - state.ts;
   const stale = !(age >= 0 && age <= staleMs); // AC11: never keep showing the last guard value; a future/NaN ts is stale too
   const guardBad = state.bar.guard !== "ON";
   // GAP-68: outside the GUARD card, a title or row label reading as "guard" is drawn quoted, so a host or
-  // shell named `guard  ON` cannot pass for the guard row. shortcut: ASCII word only (no homoglyphs or
-  // letter-class fillers), upgrade if names ever come from a less trusted source than scope.txt/session_new.
+  // shell named `guard  ON` cannot pass for the guard row.
   const own = (c: PanelCard, s: string): string => (c.id !== "guard" && GUARD_LIKE.test(s) ? `"${s}"` : s);
+  const showChrome = h >= 20 && w >= 20;
+  const padX = showChrome && w >= 24 ? 1 : 0; // margen interior de 1 celda estilo pi-b
+  const cw = Math.max(1, w - padX * 2);
   const body = (c: PanelCard, wrap = true): PanelRow[] => {
     const cap = Object.hasOwn(ROW_CAP, c.id) ? ROW_CAP[c.id] : DEFAULT_ROW_CAP, n = c.rows.length, out: PanelRow[] = [];
     for (let i = 0; i < Math.min(n, cap); i++) out.push(c.rows[i]); // O(cap), never O(n) (AC12)
     if (n > cap) out.push({ glyph: "…", role: "dim", label: `+${n - cap} más`, value: "" });
-    // El motivo del último bloqueo es lo que el operador necesita leer entero: si no entra en una fila,
-    // se parte en hasta BLOCK_WRAP filas marcadas con `│` (nunca confundibles con una fila `● guard`).
+    if (compactMode) {
+      if (c.id === "guard") {
+        // En estado nominal (destructivo OFF + subagentes bloqueadas), compacta a una fila; si alguno se activa, se ve en warn.
+        const di = out.findIndex((r) => r.label === "destructivo" && r.value === "OFF");
+        const si = out.findIndex((r) => r.label === "subagentes" && r.value === "tools bloqueadas");
+        if (di >= 0 && si >= 0) {
+          out.splice(Math.max(di, si), 1);
+          out.splice(Math.min(di, si), 1, { glyph: "·", role: "dim", label: "controles", value: "estrictos" });
+        }
+        const bi0 = out.findIndex((r) => r.label === "último bloqueo" && (r.value === "—" || r.value === ""));
+        if (bi0 >= 0) out.splice(bi0, 1);
+      } else if (c.id === "tecnicas") {
+        const askRows = out.filter((r) => r.glyph === "?");
+        const nonAsk = out.filter((r) => r.glyph !== "?");
+        if (askRows.length > 1) {
+          out.length = 0;
+          out.push(...nonAsk, { glyph: "?", role: "warn", label: `${askRows.length} preguntan · Alt+P`, value: "" });
+        }
+      } else if (c.id === "hallazgos") {
+        const kept = out.filter((r) => r.label === "confirmado" || r.label === "visor" || r.value !== "0");
+        if (kept.length > 0) { out.length = 0; out.push(...kept); }
+      }
+    }
     const bi = c.id === "guard" ? out.findIndex((r) => r.label === "último bloqueo") : -1;
-    if (wrap && bi >= 0 && w > 8 && cells(`${out[bi].label}  ${out[bi].value}`) > w - 4) {
-      const parts = wrapCells(stripControl(out[bi].value).replace(/^GEKKO:\s*/, ""), w - 4, BLOCK_WRAP);
+    if (wrap && bi >= 0 && cw > 8 && cells(`${out[bi].label}  ${out[bi].value}`) > cw - 4) {
+      const parts = wrapCells(stripControl(out[bi].value).replace(/^GEKKO:\s*/, ""), cw - 4, BLOCK_WRAP);
       out.splice(bi, 1, { ...out[bi], value: "" }, ...parts.map((t) => ({ glyph: "│", role: "dim", label: t, value: "" })));
     }
     if (c.id === "guard" && stale) return out.map((r) => (r.label === "guard" ? { ...r, glyph: "?", role: "danger", value: "?" } : r));
     return out;
   };
+  const visibleCards = prefs.changes === "Oculta" ? state.cards.filter((c) => c.id !== "cambios") : state.cards;
   const wantOpen = (c: PanelCard): boolean => (c.pinned && guardBad) || (Object.hasOwn(ui.open, c.id) ? ui.open[c.id] : c.id !== "cambios");
-  const shown = state.cards.map((c) => ({ c, open: wantOpen(c), rows: [] as PanelRow[] }));
+  const shown = visibleCards.map((c) => ({ c, open: wantOpen(c), rows: [] as PanelRow[] }));
   for (const s of shown) s.rows = s.open ? body(s.c) : [];
+
+  // Cabecera, separadores y pie estilo pi-b: dependen sólo del tamaño del terminal (no de qué tarjetas
+  // están abiertas) para que abrir/colapsar una tarjeta nunca haga aparecer o desaparecer separadores.
+  let total = shown.reduce((n, s) => n + 1 + s.rows.length, 0);
+  const useChrome = showChrome && (total + 3 <= h || h >= 32);
+  const showGreeting = useChrome && prefs.greeting === "Visible" && h >= 26 && (h >= 34 || total + 4 <= h);
+  const chromeTop = useChrome ? (showGreeting ? 3 : 2) : 0; // título + [saludo] + separador
+  const chromeFoot = useChrome ? 1 : 0;
+  const sepCount = shown.length > 1 ? shown.length - 1 : 0;
+  const spaced = useChrome && h >= 30;
+  const budget = Math.max(0, h - chromeTop - chromeFoot - (spaced ? sepCount : 0));
+
   // AC3: auto-collapse from the last card until it fits; pinned (GUARD) never yields.
-  let total = shown.reduce((n, s) => n + 1 + s.rows.length, 0); // running total: O(cards), not O(cards²)
-  for (let i = shown.length - 1; i >= 0 && total > height; i--)
+  // Si el operador acaba de elegir una tarjeta (ui.cursor), las demás no fijadas ceden antes que ella.
+  for (let i = shown.length - 1; i >= 0 && total > budget; i--)
+    if (!shown[i].c.pinned && shown[i].open && shown[i].c.id !== ui.cursor) { total -= shown[i].rows.length; shown[i].open = false; shown[i].rows = []; }
+  for (let i = shown.length - 1; i >= 0 && total > budget; i--)
     if (!shown[i].c.pinned && shown[i].open) { total -= shown[i].rows.length; shown[i].open = false; shown[i].rows = []; }
-  // Si aun con todo plegado no entra, el bloqueo vuelve a una fila: perder un encabezado es peor que recortar el motivo.
-  if (total > height) for (const s of shown) if (s.c.id === "guard" && s.open) s.rows = body(s.c, false);
+  if (total > budget) for (const s of shown) if (s.c.id === "guard" && s.open) s.rows = body(s.c, false);
+
   const lines: string[] = [], hits: Hit[] = [];
-  for (const { c, open, rows } of shown) {
+  const margin = padX ? " " : "";
+  const push = (raw: string, bgSgr = surf.bg) => lines.push(paintRow(margin ? margin + raw : raw, bgSgr, w));
+  const pushRule = () => {
+    const r = sepChar === " " ? "" : sepChar.repeat(cw);
+    push(r ? col("border", r) : "");
+  };
+
+  if (useChrome) {
+    const badge = opts?.focused ? "En foco" : stale ? "guard ?" : "F2";
+    const hdrText = pairCells(cw, "GEKKO  /  PANEL", badge, 2);
+    if (stale && !opts?.focused && hdrText.endsWith(badge)) {
+      const head = hdrText.slice(0, hdrText.length - badge.length);
+      push(col("accent", head, true) + col("danger", badge, true));
+    } else {
+      push(col("accent", hdrText, true));
+    }
+    if (showGreeting) {
+      const sub = state.bar.workspace ? `${stripControl(state.bar.workspace)} · ${stripControl(state.bar.mode)}` : `Panel operativo · ${stripControl(state.bar.mode)}`;
+      const pct = state.bar.ctxPct;
+      if (pct !== null && cw >= 28) {
+        const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+        const ctxRole = clamped >= 90 ? "danger" : clamped >= 75 ? "warn" : "ok";
+        const blocks = cw >= 38 ? Math.round((clamped / 100) * 5) : -1;
+        const meter = blocks >= 0 ? `ctx ${clamped}% ${"█".repeat(blocks)}${"░".repeat(5 - blocks)}` : `ctx ${clamped}%`;
+        const subFit = fit(sub, Math.max(4, cw - cells(meter) - 2));
+        const sp = " ".repeat(Math.max(2, cw - cells(subFit) - cells(meter)));
+        push(col("dim", subFit) + sp + col(ctxRole, meter));
+      } else {
+        push(col("dim", fit(sub, cw)));
+      }
+    }
+    pushRule();
+  }
+
+  for (let idx = 0; idx < shown.length; idx++) {
+    const { c, open, rows } = shown[idx];
     const guardStale = c.id === "guard" && stale;
-    const left = `${open ? "▾" : "▸"} ${own(c, stripControl(c.title))}`;
+    const isSel = ui.cursor === c.id;
+    const left = `${isSel ? "› " : ""}${open ? "▾" : "▸"} ${own(c, stripControl(c.title))}`;
     const txt = stripControl(guardStale ? "guard ?" : open ? c.right : c.summary);
-    const L = fit(left, w), room = w - cells(L) - 2;
-    lines.push(col("accent", L, true) + (txt && room > 0 ? "  " + col(guardStale ? "danger" : "dim", fit(txt, room)) : ""));
-    hits.push({ row: lines.length - 1, card: c.id, action: "toggle" });
+    const L = fit(left, cw), room = cw - cells(L) - 2;
+    const note = txt && room > 0 ? fit(txt, room) : "";
+    const gap = Math.max(0, cw - cells(L) - cells(note));
+    const titleStr = (isSel ? "\x1b[4m" : "") + (isSel ? col("accent", L, true) : ink(L, true));
+    const rowBg = isSel ? (surf.selBg || surf.bg) : surf.bg;
+    if (note) {
+      const pad = " ".repeat(Math.max(2, gap));
+      const padClipped = cells(L) + cells(pad) + cells(note) <= cw ? pad : " ".repeat(Math.max(0, cw - cells(L) - cells(note)));
+      push(titleStr + padClipped + col(guardStale ? "danger" : isSel ? "accent" : "dim", note, guardStale || isSel), rowBg);
+    } else {
+      push(titleStr, rowBg);
+    }
+    hits.push({ row: lines.length - 1, card: c.id, action: "toggle", open });
     for (const r of rows) {
       const lab = own(c, stripControl(r.label));
-      const g = fit(stripControl(r.glyph), 1), rest = fit(r.value ? `${lab}  ${stripControl(r.value)}` : lab, Math.max(0, w - 4));
-      lines.push(w < 4 ? col(r.role, g || " ") : `  ${col(r.role, g || " ")} ${rest}`); // below 4 cols only the glyph fits
+      const val = stripControl(r.value);
+      const g = fit(stripControl(r.glyph), 1);
+      if (cw < 4) { push(col(r.role, g || " ")); continue; }
+      const innerW = cw - 4;
+      if (!val) {
+        push(`  ${col(r.role, g || " ")} ${ink(fit(lab, innerW))}`);
+      } else {
+        const lMax = Math.max(1, Math.min(cells(lab), innerW - 4));
+        const lFit = fit(lab, lMax);
+        const vMax = Math.max(0, innerW - cells(lFit) - 2);
+        const vFit = fit(val, vMax);
+        const sp = Math.max(2, innerW - cells(lFit) - cells(vFit));
+        if (cells(lFit) + sp + cells(vFit) <= innerW && lFit && vFit) {
+          const valStyled = (r.role === "danger" || r.role === "warn") ? col(r.role, vFit) : ink(vFit);
+          push(`  ${col(r.role, g || " ")} ${col("dim", lFit)}${" ".repeat(sp)}${valStyled}`);
+        } else {
+          push(`  ${col(r.role, g || " ")} ${ink(pairCells(innerW, lab, val, 2))}`);
+        }
+      }
     }
+    if (spaced && idx < shown.length - 1) pushRule();
   }
-  const cut = lines.slice(0, Math.max(0, Math.trunc(height)));
-  return { lines: cut, hits: hits.filter((h) => h.row < cut.length) };
+
+  if (useChrome && lines.length < h) {
+    while (lines.length < h - 1) push("");
+    const foot = opts?.focused
+      ? (cw >= 30 ? "↑↓  Enter ±  Esc Volver" : "↑↓ Enter Esc")
+      : (cw >= 40 ? "Alt+P Política  Alt+R Resumen  F3 Vista"
+        : cw >= 32 ? "Alt+P Pol · Alt+R Res · F3 Vista"
+        : "Alt+P · Alt+R · F3");
+    push(col("ok", fit(foot, cw)));
+  }
+
+  const cut = lines.slice(0, h);
+  return { lines: cut, hits: hits.filter((ht) => ht.row < cut.length) };
 }
 
 // ───────── THEME (spec 008 T3: AC8, AC9) ─────────
 // state.theme.roles (Pi's names or ours, ROLE_RE-validated) → RailTheme; per missing/invalid role the
 // fallback palette of design.md §4.5 for `appearance`; noColor → {} (renderRail then emits only 0/1m).
-const rgb = (h: string): string => `\x1b[38;2;${parseInt(h.slice(1, 3), 16)};${parseInt(h.slice(3, 5), 16)};${parseInt(h.slice(5, 7), 16)}m`;
-export const FALLBACK_HEX: Record<"dark" | "light", Record<string, string>> = {
-  dark: { dim: "#8B949E", border: "#484F58", accent: "#C0F425", ok: "#C0F425", warn: "#E3B341", danger: "#FF7B72" },
-  light: { dim: "#59636E", border: "#8C959F", accent: "#3F6212", ok: "#3F6212", warn: "#8A4B00", danger: "#B42318" },
+const rgb = (h: string, layer = 38): string => `\x1b[${layer};2;${parseInt(h.slice(1, 3), 16)};${parseInt(h.slice(3, 5), 16)};${parseInt(h.slice(5, 7), 16)}m`;
+export const FALLBACK_HEX: Record<"dark" | "light" | "violet", Record<string, string>> = {
+  dark: { dim: "#A2B4B2", border: "#405254", accent: "#C0F425", ok: "#7FDFD4", warn: "#E3B341", danger: "#FF7B72" },
+  light: { dim: "#465D56", border: "#9CAD9F", accent: "#376400", ok: "#006B69", warn: "#8A4B00", danger: "#B42318" },
+  violet: { dim: "#A2B4B2", border: "#58526A", accent: "#DBB9FF", ok: "#92D6F0", warn: "#E3B341", danger: "#FF7B72" },
 };
 const PI_ALIAS: Record<string, string[]> = { // our role ← names Pi's theme may publish (ours first)
   accent: ["accent"], ok: ["ok", "success"], warn: ["warn", "warning"], danger: ["danger", "error"],
   dim: ["dim", "muted"], border: ["border"],
 };
-export function resolveTheme(state: PanelState): RailTheme {
+export function resolveTheme(state: Pick<PanelState, "theme">): RailTheme {
   if (state.theme.noColor) return {};
-  const pal = FALLBACK_HEX[state.theme.appearance === "light" ? "light" : "dark"], roles = state.theme.roles, out: RailTheme = {};
+  const ap = state.theme.appearance === "light" ? "light" : state.theme.appearance === "violet" ? "violet" : "dark";
+  const pal = FALLBACK_HEX[ap], roles = state.theme.roles, out: RailTheme = {};
   for (const [role, hex] of Object.entries(pal)) {
     const given = PI_ALIAS[role].map((n) => (Object.hasOwn(roles, n) ? roles[n] : undefined)).find((v) => typeof v === "string" && ROLE_RE.test(v));
     out[role] = given ?? rgb(hex);
   }
   return out;
+}
+
+// ───────── BARRA INFERIOR DE ATAJOS, RESUMEN (Alt+R) Y PREFERENCIAS (F3) — estilo pi-b ─────────
+export type ShortcutAction = "panel" | "policy" | "summary" | "prefs";
+export type ShortcutButton = { x: number; end: number; action: ShortcutAction };
+export function renderShortcutsBar(
+  state: PanelState, width: number, prefs: AppearancePrefs = state.prefs ?? DEFAULT_APPEARANCE,
+): { line: string; buttons: ShortcutButton[] } {
+  const w = Math.max(1, Math.trunc(width));
+  const theme = resolveTheme(state);
+  const col = (role: string, s: string, bold = false): string => {
+    const sgr = Object.hasOwn(theme, role) && ROLE_RE.test(theme[role]) ? theme[role] : "";
+    return s && (sgr || bold) ? `${bold ? "\x1b[1m" : ""}${sgr}${s}\x1b[0m` : s;
+  };
+  const mode: "full" | "short" | "keys" = prefs.footer === "Compacto" ? "keys" : w >= 86 ? "full" : w >= 58 ? "short" : "keys";
+  const items: Array<[string, string, string, ShortcutAction]> = [
+    ["F2", "Panel", "Panel", "panel"],
+    ["Alt+P", "Política", "Pol", "policy"],
+    ["Alt+R", "Resumen", "Res", "summary"],
+    ["F3", "Preferencias", "Vista", "prefs"],
+  ];
+  let hints = "";
+  const buttons: ShortcutButton[] = [];
+  const sep = mode === "full" ? "   " : "  ";
+  for (const [key, longLabel, shortLabel, action] of items) {
+    hints += hints ? sep : " ";
+    const x = cells(hints);
+    hints += mode === "full" ? `${key} ${longLabel}` : mode === "short" ? `${key} ${shortLabel}` : key;
+    buttons.push({ x, end: cells(hints), action });
+  }
+  const badge = w >= 44 ? `GEKKO · ${stripControl(state.bar.mode)} ` : "";
+  const plainLine = pairCells(w, hints, badge, 2);
+  const surf = surfaceFor(state, theme);
+  return { line: paintRow(col("ok", plainLine, true), surf.bg, w), buttons };
+}
+
+export function renderPanelFocusBar(state: PanelState, width: number): string {
+  const w = Math.max(1, Math.trunc(width));
+  const title = "  Panel activo";
+  const hint = "↑↓ Mover   Enter Plegar   a/z Todo   F3 Vista   Esc Volver";
+  const line = fit(`${title} · ${hint}`, w);
+  const theme = resolveTheme(state);
+  if (state.theme.noColor) return line;
+  const { bg, ink } = surfaceFor(state, theme);
+  const mark = line.slice(0, title.length);
+  return paintRow(`\x1b[1m${theme.ok}${mark}\x1b[0m${ink}${line.slice(mark.length)}\x1b[0m`, bg, w);
+}
+
+// Unifica visualmente los modales operativos (/gekko-policy, confirmaciones exec/egress, /gekko-kb)
+// con la paleta de superficie de pi-b (Oscuro / Claro / Violeta / Sin color), sin alterar el texto.
+export function styleOverlayBox(
+  bodyLines: string[], width: number, prefs: AppearancePrefs = DEFAULT_APPEARANCE, noColorEnv = false,
+): string[] {
+  const w = Math.max(16, Math.trunc(width));
+  const inner = Math.max(12, w - 2);
+  const effTheme: AppearanceTheme = noColorEnv ? "Sin color" : prefs.theme;
+  const dummyState: PanelState = {
+    v: 1, ts: 0,
+    theme: { appearance: appearanceToMode(effTheme), noColor: effTheme === "Sin color", roles: {} },
+    cards: [], bar: { branch: "", mode: "DEFAULT", model: "", ctxPct: null, ctxWindow: null, auto: false, turn: 0, guard: "ON", scope: 0, shells: 0, lastBlock: "", workspace: null },
+  };
+  const theme = resolveTheme(dummyState);
+  const surf = surfaceFor(dummyState, theme);
+  const noCol = dummyState.theme.noColor;
+  const col = (role: string, s: string, bold = false): string => {
+    if (noCol) return s;
+    const sgr = Object.hasOwn(theme, role) && ROLE_RE.test(theme[role]) ? theme[role] : "";
+    return s && (sgr || bold) ? `${bold ? "\x1b[1m" : ""}${sgr}${s}\x1b[0m` : s;
+  };
+  const edge = col("border", "│");
+  const top = paintRow(col("border", "┌" + "─".repeat(inner) + "┐"), surf.bg, w);
+  const bottom = paintRow(col("border", "└" + "─".repeat(inner) + "┘"), surf.bg, w);
+  const titleIdx = bodyLines.findIndex((l) => l.trim().length > 0);
+  const lastIdx = (() => { for (let i = bodyLines.length - 1; i >= 0; i--) if (bodyLines[i].trim().length > 0) return i; return -1; })();
+  const out: string[] = [top];
+  for (let i = 0; i < bodyLines.length; i++) {
+    const raw = stripControl(bodyLines[i]);
+    const t = fit(raw, inner);
+    const pad = " ".repeat(Math.max(0, inner - cells(t)));
+    const full = t + pad;
+    const trimmed = raw.trimStart();
+    const isSel = /^\s*› /.test(raw);
+    const isTitle = i === titleIdx;
+    const isFooter = i === lastIdx && i > titleIdx;
+    const isWarn = trimmed.startsWith("! ") || /no disponible|incompatible/i.test(trimmed);
+    const isSection = /^(vista|salida de red|ejecución)\b/i.test(trimmed);
+    const isNote = /^(tildar =|lateral:|DoS:)/i.test(trimmed);
+    const rowBg = isSel && surf.selBg ? surf.selBg : surf.bg;
+    let content: string;
+    if (isSel) content = col("accent", full, true);
+    else if (isTitle) content = col("accent", full, true);
+    else if (isFooter) content = col("ok", full, true);
+    else if (isWarn) content = col("warn", full, false);
+    else if (isSection) content = col("ok", full, true);
+    else if (isNote) content = col("dim", full, false);
+    else if (/^\s*\[x\] /.test(raw)) content = col("ok", full, false);
+    else content = surf.ink ? `${surf.ink}${full}\x1b[0m` : full;
+    const styledInner = rowBg ? rowBg + content.replace(/\x1b\[0m/g, `\x1b[0m${rowBg}`) + "\x1b[0m" : content;
+    out.push(paintRow(edge + styledInner + edge, surf.bg, w));
+  }
+  out.push(bottom);
+  return out;
+}
+
+// The three top-level views use the same cell insets, theme roles and frame.
+export const OPERATOR_OVERLAY_WIDTH = 76;
+type FrameTone = "accent" | "dim" | "ok" | "warn" | "danger" | "";
+type FrameRule = "top" | "divider" | "bottom";
+
+function overlayAppearance(prefs: AppearancePrefs, noColor: boolean, roles: RailTheme): Pick<PanelState, "theme"> {
+  return { theme: { appearance: appearanceToMode(prefs.theme), noColor: noColor || prefs.theme === "Sin color", roles } };
+}
+
+function operatorFrame(state: Pick<PanelState, "theme">, width: number) {
+  const inner = width - 4;
+  const theme = resolveTheme(state);
+  const surf = surfaceFor(state, theme);
+  const color = (role: FrameTone | "border", text: string, bold = false): string => {
+    if (state.theme.noColor) return text;
+    const sgr = role ? theme[role] ?? "" : surf.ink;
+    return sgr || bold ? `${bold ? "\x1b[1m" : ""}${sgr}${text}\x1b[0m` : text;
+  };
+  const edge = color("border", "│");
+  const glyphs = { top: ["┌", "┐"], divider: ["├", "┤"], bottom: ["└", "┘"] };
+  const rule = (kind: FrameRule) => {
+    const [left, right] = glyphs[kind];
+    return paintRow(color("border", left + "─".repeat(inner + 2) + right), surf.bg, width);
+  };
+  const row = (text: string, tone: FrameTone = "", bold = false, selected = false) => {
+    const visible = fit(stripControl(text), inner);
+    const padding = " ".repeat(inner - cells(visible));
+    const content = color(tone, " " + visible + padding + " ", bold);
+    const selection = selected && surf.selBg ? surf.selBg + content + "\x1b[0m" : content;
+    return paintRow(edge + selection + edge, surf.bg, width);
+  };
+  const pair = (left: string, right: string, tone: FrameTone = "", bold = false, selected = false) => {
+    const value = fit(stripControl(right), inner);
+    const columns = left ? pairCells(inner, stripControl(left), value) : " ".repeat(inner - cells(value)) + value;
+    return row(columns, tone, bold, selected);
+  };
+  const header = (title: string, status: string) => pair(`GEKKO  /  ${title}`, status, "accent", true);
+  return { inner, rule, row, pair, header };
+}
+
+export function renderPolicyOverlay(
+  content: string[], width: number, prefs: AppearancePrefs = DEFAULT_APPEARANCE, noColorEnv = false, roles: RailTheme = {},
+): string[] {
+  const w = Math.max(1, Math.trunc(width));
+  if (w < 54) return [fit("Ampliá a 54 columnas · Esc para volver", w)];
+  const frame = operatorFrame(overlayAppearance(prefs, noColorEnv, roles), w);
+  const body = content.slice(1, -1).map((line) => stripControl(line)).filter((line) => line.trim());
+  const lines = [frame.rule("top"), frame.header("Política", "Alt+P"), frame.rule("divider")];
+  for (let at = 0; at < body.length; at++) {
+    const raw = body[at];
+    const text = raw.trimStart();
+    const section = text.startsWith("salida de red (") ? "red en toolbox" : text.startsWith("ejecución (") ? "ejecución" : "";
+    if (section && body[at + 1]) {
+      const choice = body[++at].trimStart();
+      const selected = choice.startsWith("› ");
+      const label = `${section} (no es una autorización)`;
+      const value = fit(choice, frame.inner - cells(label) - 2);
+      const tone = selected ? "accent" : /no disponible|incompatible/i.test(choice) ? "warn" : "ok";
+      lines.push(frame.pair(label, value, tone, selected, selected));
+      continue;
+    }
+    const selected = text.startsWith("› ");
+    const heading = text.startsWith("vista (");
+    const tone = selected ? "accent" : /^! |no disponible|incompatible/i.test(text) ? "warn"
+      : heading || /^\[x\] /.test(text) ? "ok" : /^(tildar =|lateral:|DoS:)/i.test(text) ? "dim" : "";
+    const isOption = selected || /^(\[[ x]\]|↻) /.test(text);
+    let display = text;
+    if (text.startsWith("lateral:") && cells(text) > frame.inner) {
+      const note = "lateral: fuera de scope bloqueado · tildar omite la pregunta en scope";
+      display = cells(note) <= frame.inner ? note : "lateral: fuera de scope se bloquea siempre";
+    }
+    lines.push(frame.row(isOption ? ` ${display}` : display, tone, selected || heading, selected));
+  }
+  const shortcuts = content.at(-1)?.trim() ?? "";
+  const footer = cells(shortcuts) <= frame.inner ? shortcuts : "↑↓/j/k mover · espacio/Enter · c limpia · q/Esc";
+  return [...lines, frame.rule("divider"), frame.row(footer, "ok", true), frame.rule("bottom")];
+}
+
+export function renderSummaryOverlay(
+  state: PanelState, width: number, height: number, prefs: AppearancePrefs = state.prefs ?? DEFAULT_APPEARANCE,
+): string[] {
+  const w = Math.max(1, Math.trunc(width)), h = Math.trunc(height);
+  if (w < 44 || h < 17) return [fit("Ampliá a 44 × 17 · Esc para volver", w)];
+  const { header, pair: rowLine, rule } = operatorFrame(state, w);
+  const b = state.bar, ind = state.indicators;
+  const scopeCard = state.cards.find((c) => c.id === "scope");
+  const techCard = state.cards.find((c) => c.id === "tecnicas");
+  const kbCard = state.cards.find((c) => c.id === "kb");
+  const targetTxt = b.scope === 0 ? "sin target" : (scopeCard?.rows[0]?.label ?? "—") + (b.scope > 1 ? ` (+${b.scope - 1})` : "");
+  const execTxt = state.exec ? (state.exec.mode === "os" ? "os" : `toolbox · ${state.exec.state ?? "?"}`) : "—";
+  const egressTxt = state.exec ? (egressWord(state.exec) ?? "—") : "—";
+  const ctxTxt = b.ctxPct === null ? "Sin datos" : `${b.ctxPct}%${b.ctxWindow ? ` / ${b.ctxWindow}` : ""}`;
+  const vpnTxt = ind?.vpnIp ?? (ind?.vpnConfigured ? "inactiva" : "no");
+  const socksTxt = ind?.socks5 === "activo" ? `activo${ind.socks5Port ? `:${ind.socks5Port}` : ""}` : (ind?.socks5 ?? "—");
+  return [
+    rule("top"),
+    header("Resumen operativo", "Alt+R"),
+    rule("divider"),
+    rowLine("Guard / Modo", `${b.guard} · ${b.mode}`, b.guard === "ON" ? "ok" : "danger"),
+    rowLine("Workspace", b.workspace ?? "sin workspace"),
+    rowLine("Ejecución / Salida", `${execTxt} · ${egressTxt}`),
+    rowLine("Target / Scope", `${targetTxt} (${b.scope} hosts)`),
+    rowLine("IP Toolbox / VPN", `${ind?.toolboxIp ?? "—"} · ${vpnTxt}`),
+    rowLine("SOCKS5 / Motor PDF", `${socksTxt} · ${ind?.pdf ?? "—"}`),
+    rowLine("Técnicas", techCard?.right ?? "—"),
+    rowLine("Shells / KB", `${b.shells} abiertas · ${kbCard?.summary ?? "0 leídos"}`),
+    rowLine("Modelo / Contexto", `${b.model || "—"} · ${ctxTxt}`, "ok"),
+    rule("divider"),
+    rowLine("Apariencia", `${prefs.theme} · ${prefs.position} · ${prefs.width}`, "dim"),
+    rule("divider"),
+    rowLine("Esc Volver", "Alt+P Política   F3 Preferencias", "ok", true),
+    rule("bottom"),
+  ];
+}
+
+export type PrefsOverlayState = { selected: number; query: string; searching: boolean; reviewing: boolean };
+export type PrefsHit = { y: number; x: number; end: number; kind: "search" | "field" | "choice" | "action"; key?: keyof AppearancePrefs; value?: string; action?: "save" | "back" | "review" };
+const PREF_LABELS: Record<keyof AppearancePrefs, string> = {
+  theme: "Tema", position: "Posición del panel", width: "Ancho del panel",
+  greeting: "Saludo", separator: "Separadores", footer: "Barra inferior",
+  techniques: "Densidad", changes: "Tarjeta Cambios", tmuxStatus: "Barra tmux",
+};
+const PREF_DESC: Record<keyof AppearancePrefs, string> = {
+  theme: "Cambia los colores del panel, atajos y menús.",
+  position: "Oculto deja el editor a todo lo ancho. F2 abre el panel.",
+  width: "El editor conserva al menos 72 columnas.",
+  greeting: "Muestra el subtítulo operativo y la barra de contexto.",
+  separator: "Estilo de las líneas entre secciones del panel.",
+  footer: "Ajusta el texto de los atajos al pie del editor.",
+  techniques: "Compacto resume técnicas pasivas y ceros; Todas muestra cada fila.",
+  changes: "Oculta quita la tarjeta CAMBIOS del panel (sigue en panel.json).",
+  tmuxStatus: "Oculta la barra inferior de tmux en esta sesión de Pi.",
+};
+const normEs = (s: string): string => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+export function filterAppearanceFields(query: string): (keyof AppearancePrefs)[] {
+  const q = normEs(query.trim());
+  if (!q) return [...APPEARANCE_KEYS];
+  return APPEARANCE_KEYS.filter((k) => normEs(`${PREF_LABELS[k]} ${(APPEARANCE_CHOICES[k] as readonly string[]).join(" ")}`).includes(q));
+}
+export function renderPreferencesOverlay(
+  current: AppearancePrefs, draft: AppearancePrefs, uiState: PrefsOverlayState,
+  width: number, height: number, visiblePanel: boolean, noColorEnv = false, roles: RailTheme = {},
+): { lines: string[]; hits: PrefsHit[] } {
+  const w = Math.max(1, Math.trunc(width)), h = Math.trunc(height);
+  if (w < 46 || h < 16) return { lines: [fit("Ampliá a 46 × 16 · Esc para volver", w)], hits: [] };
+  const frame = operatorFrame(overlayAppearance(draft, noColorEnv, draft.theme === current.theme ? roles : {}), w);
+  const { inner } = frame;
+  const lines: string[] = [], hits: PrefsHit[] = [];
+  const line = (role: FrameTone, text: string, bold = false, selected = false) =>
+    lines.push(frame.row(text, role, bold, selected));
+  const pending = APPEARANCE_KEYS.filter((k) => draft[k] !== current[k]);
+  lines.push(frame.rule("top"));
+  const count = pending.length === 1 ? "1 cambio" : `${pending.length} cambios`;
+  lines.push(frame.header(uiState.reviewing ? "Revisar cambios" : (inner < 54 ? "Preferencias" : "Preferencias de apariencia"), pending.length ? count : "Sin cambios"));
+  if (uiState.reviewing) {
+    line("dim", "Se guarda solo la apariencia (no cambia política ni scope).");
+    lines.push(frame.rule("divider"));
+    for (const k of pending) line("", pairCells(inner, PREF_LABELS[k], `${current[k]} → ${draft[k]}`, 2));
+  } else {
+    const visible = filterAppearanceFields(uiState.query);
+    const search = uiState.searching ? `/  ${uiState.query}▌` : "/  Buscar un ajuste…";
+    hits.push({ y: lines.length, x: 2, end: 2 + cells(search), kind: "search" });
+    line("ok", search);
+    lines.push(frame.rule("divider"));
+    if (!visible.length) line("", "Sin resultados");
+    for (const [idx, key] of visible.entries()) {
+      const active = idx === uiState.selected;
+      const title = inner < 54 ? PREF_LABELS[key].replace(" del panel", "") : PREF_LABELS[key];
+      const lbl = `${active ? "▸ " : "  "}${title}${pending.includes(key) && inner >= 54 ? " *" : ""}`;
+      const vals: readonly string[] = key === "theme" && noColorEnv ? ["Sin color"] : APPEARANCE_CHOICES[key];
+      const opts = vals.map((v) => (v === draft[key] ? `[${v}]` : inner < 54 ? v : ` ${v} `));
+      const joined = opts.join(" ");
+      let x = inner + 2 - cells(joined);
+      for (const [i, opt] of opts.entries()) {
+        hits.push({ y: lines.length, x, end: x + cells(opt), kind: "choice", key, value: vals[i] });
+        x += cells(opt) + 1;
+      }
+      hits.push({ y: lines.length, x: 2, end: 2 + Math.min(cells(lbl), inner - cells(joined) - 2), kind: "field", key });
+      line(active ? "accent" : "", pairCells(inner, lbl, joined, 2), active, active);
+    }
+    const key = visible[uiState.selected];
+    const hidden = draft.position === "Oculto" ? "Panel oculto. Elegí un lado para verlo." : "Lateral desde 140 cols. F2 abre el panel en overlay.";
+    const desc = (key === "position" || key === "width") && !visiblePanel ? hidden
+      : key === "theme" && noColorEnv ? "NO_COLOR activo en esta terminal."
+      : (key ? PREF_DESC[key] : "Esc limpia la búsqueda.");
+    line("dim", desc);
+  }
+  lines.push(frame.rule("divider"));
+  const actions: Array<[string, "save" | "back" | "review"]> = [
+    ["Enter Guardar", "save"],
+    [uiState.reviewing ? "Esc Volver" : uiState.searching ? "Esc Limpiar" : "Esc Cancelar", "back"],
+  ];
+  if (pending.length && !uiState.reviewing && !uiState.searching) actions.unshift(["R Revisar", "review"]);
+  const footer = actions.map(([t]) => t).join("   ");
+  let ax = inner + 2 - cells(footer);
+  for (const [t, act] of actions) {
+    hits.push({ y: lines.length, x: ax, end: ax + cells(t), kind: "action", action: act });
+    ax += cells(t) + 3;
+  }
+  lines.push(frame.pair(uiState.reviewing || inner < 62 ? "" : "↑↓ Elegir  ←→ Cambiar", footer, "ok", true));
+  lines.push(frame.rule("bottom"));
+  return { lines: lines.slice(0, h), hits: hits.filter((ht) => ht.y < h) };
 }
 
 // ───────── INPUT (spec 008 T4: AC5, AC7, AC14, AC19) ─────────
@@ -1447,10 +2307,16 @@ const flip = (ui: PanelUi, c: PanelCard, state: PanelState): PanelUi =>
   c.pinned && state.bar.guard !== "ON" ? ui : { ...ui, open: { ...ui.open, [c.id]: !isOpen(c, ui, state) } };
 
 // y is 1-based pane row (SGR-1006); only a header row from renderRail's hits toggles.
+// Usa el estado real dibujado (h.open) para que hacer click en una tarjeta auto-colapsada siempre la abra al primer click.
 export function toggleAt(state: PanelState, ui: PanelUi, hits: Hit[], y: number): PanelUi {
   const h = hits.find((k) => k.row === y - 1 && k.action === "toggle");
   const c = h && state.cards.find((k) => k.id === h.card);
-  return c ? flip(ui, c, state) : ui;
+  if (!c) return ui;
+  if (c.pinned && state.bar.guard !== "ON") return ui;
+  // Si estaba auto-colapsada en pantalla sin que el usuario la hubiera cerrado a mano, el click la abre.
+  const autoCollapsed = h.open === false && !Object.hasOwn(ui.open, c.id) && isOpen(c, ui, state);
+  const nextOpen = autoCollapsed ? true : !isOpen(c, ui, state);
+  return { ...ui, ...(nextOpen ? { cursor: c.id } : {}), open: { ...ui.open, [c.id]: nextOpen } };
 }
 
 // key: "j" "k" "up" "down" "enter" "space" "a" "z" "1".."8"; anything else returns ui unchanged.
@@ -1499,6 +2365,7 @@ export function renderBar(state: PanelState, width: number, railVisible: boolean
   add(4, 7, `turno ${b.turn}`);
   if (!railVisible || b.guard !== "ON") add(5, 0, `guard ${b.guard}`);
   if (state.exec) add(5.2, 2.5, `exec ${state.exec.mode === "os" ? "os" : `toolbox ${state.exec.state ?? "?"}`}`); // el motivo de `caída` vive en el rail: la barra no lleva texto de docker
+  if (state.exec && egressWord(state.exec)) add(5.3, 2.6, `salida ${egressWord(state.exec)}`); // spec 030; cede antes que `exec`
   if (!railVisible) {
     add(5.5, 2, b.workspace ? `ws ${b.workspace}` : "sin workspace");
     add(6, 3, `scope ${b.scope}`);
@@ -1529,11 +2396,12 @@ export function sidebarBindings(prev: Partial<Record<(typeof SIDEBAR_KEYS)[numbe
   return SIDEBAR_KEYS.map((k) => ["bind-key", "-T", "root", k, "if-shell", "-F", "-t", "=", "#{@gekko_sidebar}", "send-keys -M", ...(prev[k] ? [prev[k]!] : [])]);
 }
 
-export const NAV_KEYS = ["S-Right", "S-Left", "F3", "F2"] as const;
+export const NAV_KEYS = ["S-Right", "S-Left"] as const;
 // argv de `bind-key -T root <tecla> if-shell -F '#{@gekko_pi}' <ventana> <previo>`: sólo en la sesión marcada la tecla
 // cambia de ventana; en el resto corre el binding previo, o la misma tecla reenviada si no había.
+// F2 y F3 quedan libres para Pi (F2 = panel, F3 = preferencias de apariencia).
 export function navBindings(prev: Partial<Record<(typeof NAV_KEYS)[number], string>>): string[][] {
-  return NAV_KEYS.map((k) => ["bind-key", "-T", "root", k, "if-shell", "-F", "#{@gekko_pi}", k === "S-Right" || k === "F3" ? "next-window" : "previous-window", prev[k] ? prev[k]! : `send-keys ${k}`]);
+  return NAV_KEYS.map((k) => ["bind-key", "-T", "root", k, "if-shell", "-F", "#{@gekko_pi}", k === "S-Right" ? "next-window" : "previous-window", prev[k] ? prev[k]! : `send-keys ${k}`]);
 }
 
 // ───────── PUBLISH TICK (spec 008 T9: AC21 + inputs of AC1/AC9/AC10/AC11/AC13) ─────────
@@ -1541,13 +2409,18 @@ export function navBindings(prev: Partial<Record<(typeof NAV_KEYS)[number], stri
 // so "no UI ⇒ nothing written, no git, no ledger read, no footer" is assertable without Pi.
 export type PanelIo = {
   theme(): { appearance: string; noColor: boolean; roles: Record<string, string> };
-  ledger(): string | null;                        // raw findings.jsonl text, null = no source
+  ledger?(): string | null;                       // raw fixture or legacy caller
+  findingSummary?(): FindingSummary | null;       // bounded summary from the local findings reader
   gitRefresh(now: number): void;                  // may spawn git (non-overlapping, throttled by the impl)
   git(): { files: number; add: number; del: number } | null; // last good value
   compaction(): boolean;
   workspace(): string | null;                     // GEKKO_WORKSPACE del proceso, releído en cada tick
   reportUrl(): string | null;                     // GEKKO_REPORT_URL del proceso (spec 012); buildPanelState la valida
   execMode?(): string | null;                     // modo vigente del proceso (spec 014); opcional: sin él no hay fila ni segmento
+  egressCount?(): number;                         // spec 030: entradas del scope aprobado que van al filtro de salida
+  egressMode?(): string | null;                   // spec 052: modo de salida de la toolbox (`scope` | `internet`)
+  prefs?(): AppearancePrefs | null;               // preferencias de apariencia vigentes
+  indicators?(): PanelIndicators | null;          // indicadores operativos (IP toolbox, IP VPN, SOCKS5, PDF)
   usage(): { pct: number | null; window: number | null; model: string; branch: string };
   write(json: string): void;
   mountBar(): void;
@@ -1555,11 +2428,18 @@ export type PanelIo = {
 export function panelTick(hasUI: boolean, io: PanelIo, rt: PanelRuntime, now: number): PanelState | null {
   if (!hasUI) return null;
   io.gitRefresh(now);
-  const led = io.ledger(), u = io.usage();
+  const finding = io.findingSummary?.() ?? null;
+  const led = finding === null ? (io.ledger?.() ?? null) : null;
+  const u = io.usage();
   const state = buildPanelState(rt, {
-    theme: io.theme(), findings: led === null ? null : countFindings(led), git: io.git(),
+    theme: io.theme(), findings: finding && finding.state !== "unavailable" ? finding.counts : led === null ? null : countFindings(led),
+    findingState: finding?.state, git: io.git(),
     branch: u.branch, model: u.model, ctxPct: u.pct, ctxWindow: u.window, auto: io.compaction(), workspace: io.workspace(), reportUrl: io.reportUrl(),
     ...(io.execMode ? { execMode: io.execMode() } : {}),
+    ...(io.egressCount ? { egressCount: io.egressCount() } : {}),
+    ...(io.egressMode ? { egressMode: io.egressMode() } : {}),
+    ...(io.prefs ? { prefs: io.prefs() } : {}),
+    ...(io.indicators ? { indicators: io.indicators() } : {}),
   }, now);
   io.write(JSON.stringify(state));
   io.mountBar();

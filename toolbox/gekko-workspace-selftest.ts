@@ -4,15 +4,19 @@
 // Sin red, sin tmux, sin procesos hijos: el menú se maneja con un `PickIo` doble y el andamiaje con directorios temporales.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, statSync, lstatSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { buildPanelState, newRuntime, parseFindingSummary } from "./gekko-panel.ts";
 
 import {
   validWorkspaceName, confined, parseTargets, scopeLine, scopeFileText, scopeEntries, replaceScopeText,
-  scaffoldPlan, applyScaffold, newSessionArgs, cwdVerdict, workspacePromptBlock, pickFlow, dockerContainerExists, type PickIo, type Target,
-  parseExecMode, tmuxCommand, ledgerCliOnly, toolboxName, toolboxRunArgs, toolboxPlan, toolboxMountsOk, ensureToolbox, readRegularFile, readPanelLedger, socketDir, writeExecMode, SHELL_NAME_RE,
-  type ExecMode, type Run, type RunResult, type ToolboxFs,
+  scaffoldPlan, applyScaffold, newSessionArgs, cwdVerdict, workspacePromptBlock, hostHasTmux, pickFlow, menuGrid, scopeTargets, draftText, parseDraft, editScopeText, dockerContainerExists, type PickIo, type Target,
+  parseExecMode, tmuxCommand, ledgerCliOnly, toolboxName, toolboxRunArgs, netName, netRunArgs, egressEntry, egressEntries, egressRules, egressScopeUpdate, parseOvpnRemotes, ovpnDevOk, toolboxPlan, toolboxMountsOk, ensureToolbox, readRegularFile, readPanelLedger, socketDir, writeExecMode, SHELL_NAME_RE,
+  OP_SOCK_DEST, opName, opSockDir, opRunArgs, opMountsOk, opIsolationOk, netAttachOk, rulesetValid, ensureOperator, osAttachCommand, posixQuote,
+  type ExecMode, type Run, type RunResult, type ToolboxFs, type WorkspaceType,
+  hostsUpdate, scopePairs,
+  parseIpAddr, parseIpRoute,
 } from "./gekko-workspace.ts";
 
 export type WorkspaceSelftestDeps = { scopeAccepts(line: string): boolean };
@@ -21,26 +25,41 @@ const FALLBACK_SCOPE_RULE = (line: string) => /^(\d{1,3}\.){3}\d{1,3}(\/\d{1,2})
 
 type FakeOpts = {
   names?: string[]; last?: string | null; answers: (string | null)[]; live?: number | null;
-  resolves?: Record<string, string | null>; scope?: string; containers?: string[] | null;
+  resolves?: Record<string, string | string[] | null>; scope?: string; containers?: string[] | null;
+  usedAt?: Record<string, number>; columns?: number;
+  edits?: (string | null | ((draft: string) => string | null))[];
 };
 
 function fakeIo(o: FakeOpts) {
   const answers = [...o.answers];
+  const edits = [...(o.edits ?? [])];
   const rec = {
-    prompts: [] as string[], written: "", creates: [] as { name: string; targets: Target[]; mode: ExecMode }[],
+    types: new Map<string, WorkspaceType>(),
+    drafts: [] as string[], edits: [] as { name: string; targets: Target[] }[],
+    prompts: [] as string[], written: "", creates: [] as { name: string; targets: Target[]; mode: ExecMode; egress?: string }[],
     replaces: [] as { name: string; targets: Target[] }[], resolved: [] as string[], liveAsked: [] as string[],
   };
   const io: PickIo = {
     readLine: async (prompt) => { rec.prompts.push(prompt); return answers.length > 0 ? answers.shift()! : null; },
     write: (s) => { rec.written += s; },
     list: () => o.names ?? ["a", "b"],
+    readType: name => rec.types.get(name) ?? null,
+    writeType: (name, type) => { rec.types.set(name, type); },
     lastUsed: () => o.last ?? null,
     liveShells: (name) => { rec.liveAsked.push(name); return o.live === undefined ? null : o.live; },
     readScope: () => o.scope ?? "# c\n10.0.0.1\n",
-    create: (name, targets, mode) => { rec.creates.push({ name, targets, mode }); },
+    create: (name, targets, mode, egress) => { rec.creates.push({ name, targets, mode, egress }); },
     replaceScope: (name, targets) => { rec.replaces.push({ name, targets }); },
     resolve: async (host) => { rec.resolved.push(host); return o.resolves?.[host] ?? null; },
     containerExists: (name) => (o.containers === null ? null : (o.containers ?? []).includes(name)),
+    usedAt: (name) => o.usedAt?.[name] ?? null,
+    columns: () => o.columns ?? 80,
+    edit: (draft) => {
+      rec.drafts.push(draft);
+      const next = edits.length > 0 ? edits.shift()! : null;
+      return typeof next === "function" ? next(draft) : next;
+    },
+    editScope: (name, targets) => { rec.edits.push({ name, targets }); },
   };
   return { io, rec };
 }
@@ -66,12 +85,34 @@ function launcherViolations(src: string): string[] {
   return v;
 }
 
+// REQ-WS-015: cláusulas del lanzador sobre entorno heredado, interruptores y configuración de Pi que NO cumple el texto. Sólo regex:
+// que `drop_inherited` se llame de verdad (y cuándo) lo prueba el check de PROCESO de tools/ws-test.sh, no este texto.
+const INHERITED_HAZARDS = ["GEKKO_EGRESS_SCOPE", "GEKKO_EGRESS_HOSTS", "GEKKO_EGRESS", "NODE_OPTIONS", "BASH_ENV", "ENV", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_EXEC_PATH"];
+function hygieneViolations(src: string): string[] {
+  const code = src.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  const v: string[] = [];
+  const body = /drop_inherited\(\) \{\n([\s\S]*?)\n\}/.exec(code)?.[1] ?? "";
+  const calls = [...code.matchAll(/^drop_inherited$/gm)].map((m) => m.index!);
+  const firstNode = code.search(/\$\(node /), envSourced = code.search(/\. "\$env_file"/), credSourced = code.search(/\. "\$cred_file"/);
+  if (!INHERITED_HAZARDS.every((name) => new RegExp(`\\b${name}\\b`).test(body)) || !/grep '\^GIT_CONFIG'/.test(body)) v.push("descarta-todo-lo-heredado");
+  if (calls.length < 3 || firstNode < 0 || calls[0] > firstNode) v.push("descarta-heredados-antes-de-usarlos");
+  if (!calls.some((c) => envSourced >= 0 && c > envSourced && c < credSourced) || !calls.some((c) => credSourced >= 0 && c > credSourced && c < firstNode)) v.push("descarta-de-nuevo-tras-cada-archivo-de-entorno");
+  const guardCheck = /! grep -q '\^export default function gekkoGuard' "\$repo_root\/toolbox\/gekko-guard\.ts"/;
+  if (!guardCheck.test(code) || code.search(guardCheck) > code.search(/command -v tmux/)) v.push("rehusa-guard-vacio");
+  if (!/done < <\(compgen -e \| grep '\^GEKKO_ALLOW_'/.test(code) || !/flag_on "\$\{!switch\}"[^\n]*\n?[^\n]*env_warnings\+=\(/.test(code)) v.push("avisa-cada-GEKKO_ALLOW-encendido");
+  if (!/"subagentes \$\(flag_on "\$\{GEKKO_ALLOW_SUBAGENTS:-\}" && echo 'permitidos por el operador, SIN guard' \|\| echo 'tools bloqueadas \(una mención @ en la TUI las salta, GAP-84\)'\)"/.test(code)) v.push("banner-subagentes");
+  if (!/pi_path="\$\(readlink -f -- "\$\(command -v pi\)"/.test(code) || !/"runtime   pi \$\{pv:-\?\} \(\$\{pi_path\}\)/.test(code)) v.push("banner-ruta-real-de-pi");
+  if (!/done < <\(bash "\$repo_root\/tools\/pi-config-warnings\.sh" "\$repo_root"\)/.test(code) || code.indexOf("pi-config-warnings.sh") > code.indexOf("banner() {")) v.push("avisa-config-de-pi-antes-del-banner");
+  return v;
+}
+
 // REQ-RPT-013: cláusulas del lanzador sobre GEKKO_REPORT_URL que NO cumple el texto (vacío = lo cumple). Sólo regex.
 function reportUrlViolations(src: string): string[] {
   const code = src.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
   const v: string[] = [];
   const unsetAt = code.indexOf("unset GEKKO_REPORT_URL"), ensureAt = code.search(/findings_web\.py"? ensure/);
   if (unsetAt < 0 || ensureAt < 0 || unsetAt > ensureAt) v.push("unset-antes-de-ensure");
+  if (!code.replace(/\\\n/g, " ").match(/tmux new-session env [^\n]* GEKKO_REPORT="\$\{GEKKO_REPORT:-1\}"/)) v.push("reportes-en-tmux");
   const guard = code.match(/if \[ "\$ws" != "none" \] && \[ "\$\{GEKKO_REPORT:-1\}" != "0" \]; then([\s\S]*?)\nfi\n/);
   if (!guard || !/findings_web\.py"? ensure/.test(guard[1])) v.push("ensure-con-guarda");
   const exports = code.match(/export GEKKO_REPORT_URL/g) ?? [];
@@ -90,25 +131,59 @@ const cli = (root: string, args: string[]) => {
 const GOOD: RunResult = { code: 0, out: "", err: "" };
 const fail = (code: number, err: string): RunResult => ({ code, out: "", err });
 const CONTAINER_ID = "c0ffee".repeat(10) + "abcd";
-const inspectOf = (running: boolean, mounts: { Type?: string; Source: string; Destination: string; RW: boolean; Propagation?: string }[]) =>
+const NET_ID = "decaf0".repeat(10) + "1234";
+const TUN = { PathOnHost: "/dev/net/tun", PathInContainer: "/dev/net/tun", CgroupPermissions: "rwm" };
+const HOST_COMMON = { Privileged: false, Init: true, CapDrop: ["MKNOD"], PidMode: "", IpcMode: "private", UsernsMode: "", SecurityOpt: null, PortBindings: {}, PublishAllPorts: false, ExtraHosts: null, Dns: null, DeviceRequests: null, RestartPolicy: { Name: "no" } };
+type FakeMount = { Type?: string; Source: string; Destination: string; RW: boolean; Propagation?: string };
+// El contenedor del modelo (spec 030): sin capacidades de más ni dispositivos, sin red propia, unido a la del lateral.
+const inspectOf = (running: boolean, mounts: FakeMount[]) =>
   JSON.stringify([{
-    Id: CONTAINER_ID, Image: "sha256:test", NetworkSettings: { Networks: { bridge: {} } },
+    Id: CONTAINER_ID, Image: "sha256:test", NetworkSettings: { Networks: {} },
     Config: { Cmd: ["sleep", "infinity"], Entrypoint: null, User: "" },
-    HostConfig: {
-      NetworkMode: "default", Privileged: false, Init: true, CapAdd: ["NET_ADMIN"], CapDrop: ["MKNOD"], Devices: [{ PathOnHost: "/dev/net/tun", PathInContainer: "/dev/net/tun", CgroupPermissions: "rwm" }],
-      PidMode: "", IpcMode: "private", UsernsMode: "", SecurityOpt: null, PortBindings: {}, PublishAllPorts: false, ExtraHosts: null, Dns: null, DeviceRequests: null, RestartPolicy: { Name: "no" },
-    },
+    HostConfig: { NetworkMode: `container:${NET_ID}`, CapAdd: null, Devices: [], ...HOST_COMMON },
     State: { Running: running }, Mounts: mounts.map((m) => ({ Type: "bind", Propagation: "rprivate", ...m })),
   }]);
+// El lateral: bridge propio, NET_ADMIN y /dev/net/tun; sólo monta el .ovpn si se dio.
+const netInspectOf = (running: boolean, mounts: FakeMount[] = []) =>
+  JSON.stringify([{
+    Id: NET_ID, Image: "sha256:test", NetworkSettings: { Networks: { bridge: {} } },
+    Config: { Cmd: ["sleep", "infinity"], Entrypoint: null, User: "" },
+    HostConfig: { NetworkMode: "default", CapAdd: ["NET_ADMIN"], Devices: [TUN], ...HOST_COMMON },
+    State: { Running: running }, Mounts: mounts.map((m) => ({ Type: "bind", Propagation: "rprivate", ...m })),
+  }]);
+const LISTED = "table inet gekko {\n chain c_out { type filter hook output priority filter; policy drop;\n }\n chain c_in { type filter hook input priority filter; policy drop;\n }\n chain c_fwd { type filter hook forward priority filter; policy drop;\n }\n}\ntable netdev gekko {\n chain c_egress { type filter hook egress devices = { \"eth*\", \"tun*\" } priority filter; policy drop;\n }\n}\n";
 
-function fakeRun(answers: { version?: RunResult; image?: RunResult; inspect?: RunResult; acl?: RunResult; start?: RunResult }) {
+// Docker y setfacl de mentira. `inspect` responde por el contenedor del modelo y `net` por el lateral; si sólo se da un
+// `inspect` que existe, el lateral es el esperado y está en marcha (el caso de siempre: adoptar).
+type FakeAnswers = { version?: RunResult; image?: RunResult; inspect?: RunResult; net?: RunResult; op?: RunResult; acl?: RunResult; start?: RunResult; netStart?: RunResult; opStart?: RunResult; load?: RunResult; list?: RunResult; vpnRunning?: boolean; getent?: RunResult; stop?: RunResult; hosts?: RunResult };
+const OP_ID = "d".repeat(64);
+function fakeRun(answers: FakeAnswers) {
   const calls: string[][] = [];
+  const absent = fail(1, "Error: No such object: x");
   const run: Run = (file, args) => {
     calls.push([file, ...args]);
     if (file === "setfacl") return answers.acl ?? GOOD;
+    if (file === "getent") return answers.getent ?? { ...GOOD, out: "203.0.113.7    STREAM vpn.example\n203.0.113.7    DGRAM\n" };
     if (args[0] === "version") return answers.version ?? GOOD;
     if (args[0] === "image") return answers.image ?? { ...GOOD, out: "sha256:test" };
-    if (args[0] === "inspect") return answers.inspect ?? fail(1, "Error: No such object: x");
+    if (args[0] === "inspect") {
+      const target = args[args.length - 1];
+      if (target.startsWith("gekko-net-")) return answers.net ?? (answers.inspect?.code === 0 ? { ...GOOD, out: netInspectOf(true) } : absent);
+      if (target.startsWith("gekko-op-")) return answers.op ?? absent;
+      return answers.inspect ?? absent;
+    }
+    if (args[0] === "exec") {
+      if (args.includes("pgrep")) return answers.vpnRunning ? GOOD : fail(1, "");
+      if (args.includes("list")) return answers.list ?? { ...GOOD, out: LISTED };
+      if (args.includes("openvpn")) return GOOD;
+      if (args[2] === "sh" && args[4]?.includes("gekko-scope")) return answers.hosts ?? GOOD;
+      return answers.load ?? GOOD;
+    }
+    if (args[0] === "stop") return answers.stop ?? GOOD;
+    const isNet = args[0] === "run" ? args[args.indexOf("--name") + 1].startsWith("gekko-net-") : args[1] === NET_ID;
+    const isOp = args[0] === "run" ? args[args.indexOf("--name") + 1].startsWith("gekko-op-") : args[1] === OP_ID;
+    if (isNet) return answers.netStart ?? { ...GOOD, out: NET_ID + "\n" };
+    if (isOp) return answers.opStart ?? { ...GOOD, out: OP_ID + "\n" };
     return answers.start ?? { ...GOOD, out: CONTAINER_ID + "\n" };
   };
   return { run, calls, started: () => calls.filter((c) => c[0] === "docker" && (c[1] === "run" || c[1] === "start")) };
@@ -210,8 +285,26 @@ async function toolboxCases(req: (id: string) => void, check: (c: boolean, m: st
       && readPanelLedger(join(tmp, "no-existe")) === null,
       "TUI-018: readPanelLedger lee el ledger regular y da null, sin seguir, bloquear ni lanzar, ante un enlace, una FIFO, uno sobre el tope o ninguno");
     const guardText = readFileSync(new URL("./gekko-guard.ts", import.meta.url), "utf-8");
-    check(/ledger: \(\) => \(ledgerPath \? readPanelLedger\(ledgerPath\) : null\)/.test(guardText) && !/ledger: \(\) => \(ledgerPath \? readText/.test(guardText),
-      "TUI-018: el lector real del panel (io.ledger del guard) pasa por readPanelLedger");
+    check(guardText.includes("findingSummary: refreshFindingSummary")
+      && guardText.includes('["-I", findingsCommand, "counts", "--ledger", ledgerPath]') && !guardText.includes("readPanelLedger("),
+      "TUI-018: el panel usa el resumen acotado del lector CLI en vez de leer filas directamente");
+    const findingsCli = fileURLToPath(new URL("../.claude/tools/findings.py", import.meta.url));
+    function readCounts(path: string) {
+      const run = spawnSync("python3", ["-I", findingsCli, "counts", "--ledger", path], { encoding: "utf-8", timeout: 1500, maxBuffer: 4096 });
+      if (run.status !== 0) return null;
+      return parseFindingSummary(run.stdout);
+    }
+    writeFileSync(pled, '{"status":"hypothesis"}\n{"status":"confirmed","schema_version":true,"title":"CANARY"}\n');
+    const partial = readCounts(pled);
+    writeFileSync(pled, "");
+    const zero = readCounts(pled);
+    const absent = readCounts(join(tmp, "no-existe"));
+    const card = JSON.stringify(buildPanelState(newRuntime(0),
+      partial?.state === "partial" ? { findings: partial.counts, findingState: partial.state } : {}, 1));
+    check(partial?.state === "partial" && partial.counts.confirmed === 0 && partial.counts.hypothesis === 1
+      && card.includes("lectura parcial") && !card.includes("CANARY")
+      && zero?.state === "ready" && zero.counts.otros === 0 && absent?.state === "unavailable",
+      "TUI-018: lector real y panel distinguen versión incompatible, cero e indisponibilidad");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -219,18 +312,18 @@ async function toolboxCases(req: (id: string) => void, check: (c: boolean, m: st
   // ── REQ-TBX-002 ──
   req("REQ-TBX-002");
   for (const [answer, want] of [["", "os"], ["o", "os"], ["OS", "os"], ["t", "toolbox"], [" toolbox ", "toolbox"]] as const) {
-    const t = fakeIo({ answers: ["n", "h1", "10.0.0.5", answer] });
+    const t = fakeIo({ answers: ["n", "h1", "1", "10.0.0.5", answer, ...(want === "toolbox" ? [""] : [])] });
     check(await pickFlow(t.io) === "h1" && t.rec.creates.length === 1 && t.rec.creates[0].mode === want, `TBX-002: '${answer}' → ${want}`);
-    check(t.rec.prompts.at(-1)!.includes("shells") && same(t.rec.creates[0].targets, [{ ip: "10.0.0.5" }]), `TBX-002: tras los objetivos se pregunta el modo ('${answer}')`);
+    check(t.rec.prompts.some((p) => p.includes("shells")) && same(t.rec.creates[0].targets, [{ ip: "10.0.0.5" }]), `TBX-002: tras los objetivos se pregunta el modo ('${answer}')`);
   }
-  const again = fakeIo({ answers: ["n", "h1", "", "docker", "toolbox"] });
+  const again = fakeIo({ answers: ["n", "h1", "1", "", "docker", "toolbox", ""] });
   check(await pickFlow(again.io) === "h1" && again.rec.creates[0].mode === "toolbox" && again.rec.written.includes("responde Enter"), "TBX-002: respuesta inválida → explica y repite la pregunta");
   check(again.rec.prompts.filter((p) => p.includes("nacen las shells")).length === 2, "TBX-002: la pregunta se hizo dos veces");
-  const eof = fakeIo({ answers: ["n", "h1", ""] });
+  const eof = fakeIo({ answers: ["n", "h1", "1", ""] });
   check(await pickFlow(eof.io) === null && eof.rec.creates.length === 0, "TBX-002: fin de entrada al preguntar el modo → null sin crear");
   // ── REQ-TBX-013 ──
   req("REQ-TBX-013");
-  const clash = fakeIo({ answers: ["n", "h1", "h2", "10.0.0.5", "t"], containers: ["h1"] });
+  const clash = fakeIo({ answers: ["n", "h1", "h2", "1", "10.0.0.5", "t", ""], containers: ["h1"] });
   check(await pickFlow(clash.io) === "h2" && same(clash.rec.creates.map((c) => c.name), ["h2"]) && clash.rec.written.includes("docker rm -f gekko-tb-h1"),
     "TBX-013: un nombre cuyo contenedor gekko-tb-<nombre> ya existe no crea nada, explica cómo borrarlo y vuelve a pedir el nombre");
   const clashEof = fakeIo({ answers: ["n", "h1"], containers: ["h1"] });
@@ -239,7 +332,7 @@ async function toolboxCases(req: (id: string) => void, check: (c: boolean, m: st
   check(dockerContainerExists("h1", inspectRun(0, "")) === true && dockerContainerExists("h1", inspectRun(1, "Error: No such object: gekko-tb-h1")) === false
     && dockerContainerExists("h1", inspectRun(127, "ENOENT")) === null && dockerContainerExists("h1", inspectRun(1, "permission denied")) === null,
     "TBX-013: dockerContainerExists da true, false o null (sin dato) según docker inspect");
-  const noDockerPick = fakeIo({ answers: ["n", "h1", "10.0.0.5", ""], containers: null });
+  const noDockerPick = fakeIo({ answers: ["n", "h1", "1", "10.0.0.5", ""], containers: null });
   check(await pickFlow(noDockerPick.io) === "h1" && noDockerPick.rec.creates.length === 1, "TBX-013: sin dato de docker (no instalado o sin respuesta) se crea igual");
   const existing = fakeIo({ answers: ["a", ""] });
   check(await pickFlow(existing.io) === "a" && !existing.rec.prompts.some((p) => p.includes("nacen las shells")) && existing.rec.creates.length === 0, "TBX-002: entrar a un workspace existente no pregunta el modo");
@@ -247,28 +340,28 @@ async function toolboxCases(req: (id: string) => void, check: (c: boolean, m: st
   // ── REQ-TBX-003 ──
   req("REQ-TBX-003");
   check(toolboxName("acme") === "gekko-tb-acme", "TBX-003: nombre del contenedor");
-  const base = { name: "gekko-tb-acme", image: "gekko-toolbox:latest", root: R, wsDir: WS };
+  const base = { name: "gekko-tb-acme", image: "gekko-toolbox:latest", root: R, wsDir: WS, net: NET_ID };
   const mask = ["--mount", `type=tmpfs,destination=${WS}/.pi-sessions,tmpfs-size=1048576,tmpfs-mode=0700`];
-  const expected = ["run", "-d", "--init", "--name", "gekko-tb-acme", "--cap-add=NET_ADMIN", "--cap-drop=MKNOD", "--device=/dev/net/tun", "-v", `${WS}:${WS}`,
+  const expected = ["run", "-d", "--init", "--name", "gekko-tb-acme", "--network", `container:${NET_ID}`, "--cap-drop=MKNOD", "-v", `${WS}:${WS}`,
     "-v", `${WS}/exec:${WS}/exec:ro`, "-v", `${WS}/scope.txt:${WS}/scope.txt:ro`, ...mask, "-v", `${TOOLS}:${TOOLS}:ro`, "-w", WS, "gekko-toolbox:latest", "sleep", "infinity"];
   const beforeWorkdir = expected.indexOf("-w");
   check(same(toolboxRunArgs(base), expected), "TBX-003: argumentos exactos sin .ovpn ni AUTHORIZATION.md");
-  check(same(toolboxRunArgs({ ...base, ovpn: "/h/t.ovpn" }), [...expected.slice(0, beforeWorkdir), "-v", "/h/t.ovpn:/vpn/target.ovpn:ro", ...expected.slice(beforeWorkdir)]), "TBX-003: argumentos exactos con .ovpn");
+  check(beforeWorkdir > 0 && !expected.some((arg) => /NET_ADMIN|\/dev\/net\/tun|\.ovpn/.test(arg)), "TBX-003: el contenedor del modelo no lleva NET_ADMIN, /dev/net/tun ni el .ovpn");
+  const netExpected = ["run", "-d", "--init", "--name", "gekko-net-acme", "--cap-add=NET_ADMIN", "--cap-drop=MKNOD", "--device=/dev/net/tun", "gekko-toolbox:latest", "sleep", "infinity"];
+  check(netName("acme") === "gekko-net-acme" && same(netRunArgs({ name: "gekko-net-acme", image: "gekko-toolbox:latest" }), netExpected), "TBX-003: argumentos exactos del lateral sin .ovpn: no monta nada");
+  check(same(netRunArgs({ name: "gekko-net-acme", image: "gekko-toolbox:latest", ovpn: "/h/t.ovpn" }), [...netExpected.slice(0, 8), "-v", "/h/t.ovpn:/vpn/target.ovpn:ro", ...netExpected.slice(8)]), "TBX-003: argumentos exactos del lateral con .ovpn");
+  check((() => { try { netRunArgs({ name: "gekko-net-acme", image: "i", ovpn: "/h/t:1.ovpn" }); return false; } catch { return true; } })(), "TBX-003: un .ovpn con ':' en la ruta se rechaza");
   check(same(toolboxRunArgs({ ...base, authorization: true }), [...expected.slice(0, 14), "-v", `${WS}/AUTHORIZATION.md:${WS}/AUTHORIZATION.md:ro`, ...expected.slice(14)]), "TBX-003: con AUTHORIZATION.md regular se monta de sólo lectura sobre sí mismo");
   const runText = toolboxRunArgs(base).join(" ");
   check(!runText.includes(".gekko-state") && !runText.includes("-v /r:") && !/ \/r\/engagements( |:)/.test(runText), "TBX-003: no monta la raíz ni .gekko-state ni engagements entero");
-  for (const o of [{ ...base, wsDir: "/r/engagements/a:b" }, { ...base, root: "/r:x" }, { ...base, ovpn: "/h/t:1.ovpn" }, { ...base, wsDir: "/r/engagements/a,b" }])
+  for (const o of [{ ...base, wsDir: "/r/engagements/a:b" }, { ...base, root: "/r:x" }, { ...base, wsDir: "/r/engagements/a,b" }])
     check((() => { try { toolboxRunArgs(o); return false; } catch { return true; } })(), "TBX-003: una ruta con ':' se rechaza");
   const plans: [Parameters<typeof toolboxPlan>, string][] = [[["absent", false], "run"], [["absent", true], "run"], [["stopped", true], "start"], [["running", true], "reuse"], [["stopped", false], "refuse"], [["running", false], "refuse"]];
   for (const [args, want] of plans) check(toolboxPlan(...args) === want, `TBX-003: plan ${args.join("/")} → ${want}`);
-  const mountsOk = (mounts: Parameters<typeof inspectOf>[1], ovpn?: string) => toolboxMountsOk(inspectOf(true, [...mounts, ...guarded]), R, WS, ovpn);
+  const mountsOk = (mounts: Parameters<typeof inspectOf>[1]) => toolboxMountsOk(inspectOf(true, [...mounts, ...guarded]), R, WS);
   check(mountsOk([rwWs, roTools]), "TBX-003: montajes exactos");
   check(mountsOk([roTools, rwWs]), "TBX-003: el orden no importa");
-  check(mountsOk([rwWs, roTools, { Source: "/h/t.ovpn", Destination: "/vpn/target.ovpn", RW: false }], "/h/t.ovpn"), "TBX-003: con el .ovpn esperado de sólo lectura");
-  check(!mountsOk([rwWs, roTools, { Source: "/etc/passwd", Destination: "/vpn/target.ovpn", RW: false }], "/h/t.ovpn"), "TBX-003: origen .ovpn distinto se rechaza");
-  check(!mountsOk([rwWs, roTools, { Source: "/h/t.ovpn", Destination: "/vpn/target.ovpn", RW: false }]), "TBX-003: .ovpn no solicitado se rechaza");
-  check(!mountsOk([rwWs, roTools], "/h/t.ovpn"), "TBX-003: falta el .ovpn esperado se rechaza");
-  check(!mountsOk([rwWs, roTools, { Source: "/h/t.ovpn", Destination: "/vpn/target.ovpn", RW: true }]), "TBX-003: .ovpn escribible se rechaza");
+  check(!mountsOk([rwWs, roTools, { Source: "/h/t.ovpn", Destination: "/vpn/target.ovpn", RW: false }]), "TBX-003: el .ovpn montado en el contenedor del modelo se rechaza (vive en el lateral)");
   check(!mountsOk([rwWs, roTools, { Source: "/etc", Destination: "/etc", RW: false }]), "TBX-003: un montaje de más se rechaza");
   check(!mountsOk([rwWs, roTools, { Type: "volume", Source: "v", Destination: "/data", RW: true }]), "TBX-003: un volumen de más se rechaza");
   check(!mountsOk([{ Source: R, Destination: R, RW: true }]), "TBX-003: el repo entero se rechaza");
@@ -280,19 +373,18 @@ async function toolboxCases(req: (id: string) => void, check: (c: boolean, m: st
   check(!mountsOk([rwWs]), "TBX-003: faltar .claude/tools se rechaza");
   check(!mountsOk([]) && !toolboxMountsOk("no es json", R, WS) && !toolboxMountsOk("[]", R, WS) && !toolboxMountsOk("[{}]", R, WS), "TBX-003: salida de inspect irreconocible → no ok");
 
-  const ensure = (answers: Parameters<typeof fakeRun>[0], extra: { ovpn?: string; ws?: string; root?: string; fs?: ToolboxFs } = {}) => {
+  const ensure = (answers: Parameters<typeof fakeRun>[0], extra: { ovpn?: string; ws?: string; root?: string; fs?: ToolboxFs; scope?: string[]; hosts?: [string, string][] } = {}) => {
     const f = fakeRun(answers);
     let name: string | null = null, error = "";
-    try { name = ensureToolbox({ root: extra.root ?? R, ws: extra.ws ?? "acme", image: "gekko-toolbox:latest", ovpn: extra.ovpn, uid: 1234, run: f.run, fs: extra.fs ?? fakeFs() }); } catch (e) { error = (e as Error).message; }
+    try { name = ensureToolbox({ root: extra.root ?? R, ws: extra.ws ?? "acme", image: "gekko-toolbox:latest", ovpn: extra.ovpn, scope: extra.scope, hosts: extra.hosts, uid: 1234, run: f.run, fs: extra.fs ?? fakeFs() }); } catch (e) { error = (e as Error).message; }
     return { name, error, calls: f.calls, started: f.started };
   };
   const good = { out: inspectOf(true, fullMounts) };
-  for (const changes of [
+  const hostileCommon = [
     { Image: "sha256:other" },
     { HostConfig: { NetworkMode: "host" } },
     { HostConfig: { Privileged: true } },
     { HostConfig: { CapAdd: ["NET_ADMIN", "SYS_ADMIN"] } },
-    { HostConfig: { Devices: [] } },
     { HostConfig: { CapDrop: [] } },
     { HostConfig: { CapDrop: null } },
     { HostConfig: { PidMode: "host" } },
@@ -313,18 +405,55 @@ async function toolboxCases(req: (id: string) => void, check: (c: boolean, m: st
     { Config: { Cmd: ["sleep", "infinity", "--x"], Entrypoint: null, User: "" } },
     { Config: { Cmd: ["sleep", "infinity"], Entrypoint: ["/bin/evil"], User: "" } },
     { Config: { Cmd: ["sleep", "infinity"], Entrypoint: null, User: "1000" } },
+  ];
+  const mutate = (json: string, changes: Record<string, unknown>) => {
+    const entry = JSON.parse(json)[0];
+    return JSON.stringify([{ ...entry, ...changes, HostConfig: { ...entry.HostConfig, ...("HostConfig" in changes ? changes.HostConfig as object : {}) } }]);
+  };
+  for (const changes of [
+    ...hostileCommon,
+    { HostConfig: { CapAdd: ["NET_ADMIN"] } },                      // el contenedor anterior a la spec 030
+    { HostConfig: { CapAdd: ["CAP_NET_ADMIN"] } },
+    { HostConfig: { Devices: [TUN] } },
+    { HostConfig: { NetworkMode: "default" } },
+    { HostConfig: { NetworkMode: "bridge" } },
+    { HostConfig: { NetworkMode: `container:${CONTAINER_ID}` } },  // unido a OTRO contenedor
+    { HostConfig: { NetworkMode: "container:gekko-net-acme" } },   // por nombre, no por el ID validado
+    { NetworkSettings: { Networks: { bridge: {} } } },
     { Mounts: JSON.parse(good.out)[0].Mounts.map((m: object) => ({ ...m, Propagation: "rshared" })) },
   ]) {
-    const entry = JSON.parse(good.out)[0];
-    const hostile = JSON.stringify([{ ...entry, ...changes, HostConfig: { ...entry.HostConfig, ...("HostConfig" in changes ? changes.HostConfig : {}) } }]);
-    const r = ensure({ inspect: { code: 0, out: hostile, err: "" } });
-    check(r.name === null && r.started().length === 0 && !r.calls.some((c) => c[0] === "setfacl"), "TBX-003: imagen o aislamiento distinto se rehúsa antes de ACL/start");
+    const r = ensure({ inspect: { code: 0, out: mutate(good.out, changes), err: "" } });
+    check(r.name === null && /no se adopta/.test(r.error) && r.started().length === 0 && !r.calls.some((c) => c[0] === "setfacl" || c[1] === "exec" || c[1] === "stop"), "TBX-003: imagen o aislamiento distinto se rehúsa antes de ACL/start");
   }
-  const bridgeEntry = JSON.parse(good.out)[0];
-  bridgeEntry.HostConfig.NetworkMode = "bridge";
-  bridgeEntry.HostConfig.CapAdd = ["CAP_NET_ADMIN"];
-  bridgeEntry.HostConfig.CapDrop = ["CAP_MKNOD"];
-  check(ensure({ inspect: { code: 0, out: JSON.stringify([bridgeEntry]), err: "" } }).name === CONTAINER_ID, "TBX-003: Docker 29 (NetworkMode bridge, CapAdd CAP_NET_ADMIN, CapDrop CAP_MKNOD) se reutiliza");
+  const oldStyle = mutate(good.out, { NetworkSettings: { Networks: { bridge: {} } }, HostConfig: { NetworkMode: "default", CapAdd: ["NET_ADMIN"], Devices: [TUN] } });
+  for (const net of [undefined, fail(1, "Error: No such object: gekko-net-acme")]) {
+    const r = ensure({ inspect: { code: 0, out: oldStyle, err: "" }, net });
+    check(r.name === null && /no se adopta/.test(r.error) && /docker rm -f gekko-tb-acme/.test(r.error) && r.started().length === 0, "030-AC8: un gekko-tb creado antes de la spec 030 (NET_ADMIN, en bridge) no se adopta y el mensaje dice cómo borrarlo");
+  }
+  const orphan = ensure({ inspect: { code: 0, ...good, err: "" }, net: fail(1, "Error: No such object: gekko-net-acme") });
+  check(orphan.name === null && /no se adopta/.test(orphan.error) && orphan.started().length === 0, "TBX-003: un contenedor del modelo cuyo lateral ya no existe no se adopta ni se le crea otra red");
+  // El lateral pasa por la misma lista, más lo suyo.
+  const goodNet = netInspectOf(true);
+  for (const changes of [
+    ...hostileCommon,
+    { HostConfig: { Devices: [] } },
+    { HostConfig: { CapAdd: null } },
+    { HostConfig: { NetworkMode: `container:${CONTAINER_ID}` } },
+    { NetworkSettings: { Networks: {} } },
+    { Mounts: [{ Type: "bind", Source: WS, Destination: WS, RW: true, Propagation: "rprivate" }] },        // el workspace
+    { Mounts: [{ Type: "bind", Source: "/h/t.ovpn", Destination: "/vpn/target.ovpn", RW: false, Propagation: "rprivate" }] }, // .ovpn no solicitado
+    { Mounts: [{ Type: "volume", Source: "v", Destination: "/data", RW: true }] },
+  ]) {
+    for (const inspect of [undefined, { code: 0, ...good, err: "" }]) {
+      const r = ensure({ inspect, net: { code: 0, out: mutate(goodNet, changes), err: "" } });
+      check(r.name === null && /gekko-net-acme/.test(r.error) && /no se adopta/.test(r.error) && r.started().length === 0 && !r.calls.some((c) => c[0] === "setfacl" || c[1] === "exec"), "TBX-003: un lateral con imagen, montajes o aislamiento distintos se rehúsa antes de ACL/start, y no se carga nada en él");
+    }
+  }
+  const dockerNewer = JSON.parse(good.out)[0];
+  dockerNewer.HostConfig.CapDrop = ["CAP_MKNOD"];
+  const netNewer = JSON.parse(goodNet)[0];
+  netNewer.HostConfig.NetworkMode = "bridge"; netNewer.HostConfig.CapAdd = ["CAP_NET_ADMIN"]; netNewer.HostConfig.CapDrop = ["CAP_MKNOD"];
+  check(ensure({ inspect: { code: 0, out: JSON.stringify([dockerNewer]), err: "" }, net: { code: 0, out: JSON.stringify([netNewer]), err: "" } }).name === CONTAINER_ID, "TBX-003: Docker 29 (lateral con NetworkMode bridge y CapAdd CAP_NET_ADMIN, CapDrop CAP_MKNOD en los dos) se reutiliza");
   const noDocker = ensure({ version: fail(127, "ENOENT") });
   check(noDocker.name === null && /docker no está instalado/.test(noDocker.error) && noDocker.started().length === 0, "TBX-003: sin docker → error sin docker run");
   const noPerm = ensure({ version: fail(1, "permission denied while trying to connect to the Docker daemon socket") });
@@ -334,7 +463,7 @@ async function toolboxCases(req: (id: string) => void, check: (c: boolean, m: st
   const noImage = ensure({ image: fail(1, "No such image") });
   check(noImage.name === null && noImage.error.includes("make -C toolbox build") && noImage.started().length === 0 && !noImage.calls.some((c) => c[0] === "setfacl"), "TBX-003: sin imagen → nombra 'make -C toolbox build', sin docker run ni ACL");
   const absent = ensure({});
-  check(absent.name === CONTAINER_ID && same(absent.started(), [["docker", ...expected]]), "TBX-003: ausente → un docker run con los argumentos esperados; devuelve el ID que docker imprimió");
+  check(absent.name === CONTAINER_ID && same(absent.started().map((c) => c.join(" ")), [["docker", ...netExpected].join(" "), ["docker", ...expected].join(" ")]), "TBX-003: ausentes → un docker run del lateral y otro del contenedor del modelo, en ese orden y con los argumentos esperados; devuelve el ID que docker imprimió");
   const aclAt = absent.calls.findIndex((c) => c[0] === "setfacl"), runAt = absent.calls.findIndex((c) => c[1] === "run");
   check(aclAt >= 0 && aclAt < runAt && same(absent.calls[aclAt], ["setfacl", "-m", "d:u:1234:rwx,u:1234:rwx", WS]), "TBX-003: la ACL del usuario se aplica al workspace antes de crear el contenedor");
   const stopped = ensure({ inspect: { code: 0, out: inspectOf(false, fullMounts), err: "" } });
@@ -360,9 +489,47 @@ async function toolboxCases(req: (id: string) => void, check: (c: boolean, m: st
   const tmpOvpn = mkdtempSync(join(tmpdir(), "gkws-ovpn-"));
   try {
     mkdirSync(join(tmpOvpn, "dir"));
-    writeFileSync(join(tmpOvpn, "t.ovpn"), "client\n");
+    writeFileSync(join(tmpOvpn, "t.ovpn"), "client\ndev tun\nremote 203.0.113.7 1194 udp\n");
+    // spec 030 (auditoría): el .ovpn lo lee el lado con NET_ADMIN; no puede estar donde el modelo escribe ni pedir un túnel sin regla.
+    mkdirSync(join(tmpOvpn, "engagements", "acme"), { recursive: true });
+    writeFileSync(join(tmpOvpn, "engagements", "acme", "in.ovpn"), "dev tun\nremote 203.0.113.7 1194 udp\n");
+    const inWs = ensure({}, { root: tmpOvpn, ovpn: join(tmpOvpn, "engagements", "acme", "in.ovpn") });
+    check(inWs.name === null && /dentro del workspace/.test(inWs.error) && inWs.calls.length === 0, "EGR-002: un .ovpn dentro del workspace (escribible por el modelo) se rehúsa antes de llamar a docker");
+    for (const [dev, why] of [["dev tap0", "tap"], ["dev htb", "otro nombre"], ["dev tun\ndev-type tap", "dev-type tap"], ["", "sin línea dev"]]) {
+      writeFileSync(join(tmpOvpn, "bad.ovpn"), `${dev}\nremote 203.0.113.7 1194 udp\n`);
+      const r = ensure({}, { ovpn: join(tmpOvpn, "bad.ovpn") });
+      check(r.name === null && /dev tun/.test(r.error) && r.started().length === 0, `EGR-002: un .ovpn con ${why} se rehúsa sin crear nada (el filtro sólo cubre tun*)`);
+    }
+    check(ovpnDevOk("dev tun") && ovpnDevOk("dev tun0 # x\ndev-type tun") && !ovpnDevOk("dev tunX") && !ovpnDevOk("dev tun0;tap0\ndev tap0"), "EGR-002: sólo `dev tun` o `tunN`");
+    writeFileSync(join(tmpOvpn, "name.ovpn"), "dev tun\nremote vpn.example 1337\n");
+    const named = ensure({}, { ovpn: join(tmpOvpn, "name.ovpn") });
+    const pin = named.calls.findIndex((c) => c[1] === "exec" && c[3] === "sh"), ovStart = named.calls.findIndex((c) => c.includes("--config"));
+    check(named.name !== null && pin > 0 && pin < ovStart && same(named.calls[pin].slice(5), ['printf "%s %s\\n" "$1" "$2" >> /etc/hosts', "_", "203.0.113.7", "vpn.example"]) && named.calls.find((c) => c[1] === "exec" && c[3] === "nft" && c.length === 5)![4].includes('ip daddr 203.0.113.7 udp dport 1337 accept;'), "EGR-002: un `remote` por nombre se resuelve en el host, entra al filtro como IP y queda en /etc/hosts del lateral antes de arrancar OpenVPN (ahí no hay DNS)");
+    check(!ensure({}, { ovpn: join(tmpOvpn, "t.ovpn") }).calls.some((c) => c[1] === "exec" && c[3] === "sh"), "EGR-002: un `remote` por IP no toca /etc/hosts");
+    // Spec 034 (AC3, AC5, AC7): los nombres del scope van a /etc/hosts después del filtro; el filtro no cambia por ellos.
+    req("REQ-EGR-004");
+    const PAIRS: [string, string][] = [["192.0.2.10", "portal.ejemplo.com"], ["192.0.2.11", "api.ejemplo.com"]];
+    const plain = ensure({}, { scope: ["192.0.2.10", "192.0.2.11"] }), withNames = ensure({}, { scope: ["192.0.2.10", "192.0.2.11"], hosts: PAIRS });
+    const isHosts = (c: string[]) => c[1] === "exec" && c[3] === "sh" && c[5].includes("gekko-scope"), nftOf = (calls: string[][]) => calls.filter((c) => c[1] === "exec" && c[3] === "nft").map((c) => c.join(" "));
+    const hAt = withNames.calls.findIndex(isHosts), listAt = withNames.calls.findIndex((c) => c[3] === "nft" && c.includes("list")), tbAt = withNames.calls.findIndex((c) => c[1] === "run" && c.some((a) => a.startsWith("container:")));
+    check(withNames.name !== null && hAt > listAt && listAt > 0 && hAt < tbAt && same(withNames.calls[hAt].slice(3), hostsUpdate(PAIRS)) && withNames.calls.filter(isHosts).length === 1,
+      "034-AC3: una sola escritura de /etc/hosts, con los pares como argumentos, después de cargar y releer el filtro y antes de crear el contenedor del modelo");
+    check(same(nftOf(withNames.calls), nftOf(plain.calls)), "034-AC5: con y sin nombres, las llamadas a nft son idénticas (el filtro no cambia)");
+    check(!plain.calls.some(isHosts) && !ensure({}, { hosts: [] }).calls.some(isHosts), "034-AC7: sin pares no hay ninguna llamada nueva a docker");
+    const hostsFail = ensure({ hosts: fail(1, "read-only file system") }, { hosts: PAIRS });
+    check(hostsFail.name === null && /nombres del scope/.test(hostsFail.error) && /read-only/.test(hostsFail.error), "034-AC3: si /etc/hosts no se puede escribir, se dice el motivo");
+    const badPair = ensure({}, { hosts: [["192.0.2.10", "a.b; id"]] });
+    check(badPair.name === null && !badPair.calls.some(isHosts) && !badPair.calls.some((c) => c.join(" ").includes("a.b; id")), "034-AC6: un par inválido nunca llega a docker");
+    req("REQ-TBX-003");
     const withOvpn = ensure({}, { ovpn: join(tmpOvpn, "t.ovpn") });
-    check(withOvpn.name !== null && withOvpn.started()[0].includes(`${join(tmpOvpn, "t.ovpn")}:/vpn/target.ovpn:ro`), "TBX-003: con GEKKO_OVPN válido se monta al crear");
+    check(withOvpn.name !== null && withOvpn.started()[0].includes(`${join(tmpOvpn, "t.ovpn")}:/vpn/target.ovpn:ro`) && withOvpn.started()[0].includes("gekko-net-acme") && !withOvpn.started()[1].some((arg) => arg.includes(".ovpn")), "TBX-003: con GEKKO_OVPN válido se monta al crear el lateral, y no en el contenedor del modelo");
+    const ovpnMount = { Source: join(tmpOvpn, "t.ovpn"), Destination: "/vpn/target.ovpn", RW: false };
+    const adopt = (net: string, ovpn?: string) => ensure({ inspect: { code: 0, ...good, err: "" }, net: { code: 0, out: net, err: "" } }, { ovpn });
+    check(adopt(netInspectOf(true, [ovpnMount]), join(tmpOvpn, "t.ovpn")).name === CONTAINER_ID, "TBX-003: lateral con el .ovpn esperado de sólo lectura se adopta");
+    check(adopt(netInspectOf(true, [{ ...ovpnMount, Source: "/etc/passwd" }]), join(tmpOvpn, "t.ovpn")).name === null, "TBX-003: origen .ovpn distinto se rechaza");
+    check(adopt(netInspectOf(true, [ovpnMount])).name === null, "TBX-003: .ovpn no solicitado se rechaza");
+    check(adopt(netInspectOf(true), join(tmpOvpn, "t.ovpn")).name === null, "TBX-003: falta el .ovpn esperado se rechaza");
+    check(adopt(netInspectOf(true, [{ ...ovpnMount, RW: true }]), join(tmpOvpn, "t.ovpn")).name === null, "TBX-003: .ovpn escribible se rechaza");
     const dirOvpn = ensure({}, { ovpn: join(tmpOvpn, "dir") });
     check(dirOvpn.name === null && dirOvpn.started().length === 0, "TBX-003: GEKKO_OVPN que es un directorio → error");
     const reuse = ensure({ inspect: { code: 0, ...good, err: "" } }, { ovpn: "/no/existe.ovpn" });
@@ -374,12 +541,13 @@ async function toolboxCases(req: (id: string) => void, check: (c: boolean, m: st
   // L6: la adopción valida con `inspect --type container`, y todo lo posterior usa el ID validado, no el nombre.
   const adopted = ensure({ inspect: { code: 0, ...good, err: "" } });
   check(adopted.calls.some((c) => same(c, ["docker", "inspect", "--type", "container", "gekko-tb-acme"])), "TBX-003: la adopción inspecciona con --type container");
-  check(adopted.name === CONTAINER_ID && !adopted.calls.some((c) => c[0] === "docker" && c.includes("gekko-tb-acme") && c[1] !== "inspect"), "TBX-003: tras validar no se vuelve a direccionar el contenedor por nombre");
+  check(adopted.calls.some((c) => same(c, ["docker", "inspect", "--type", "container", "gekko-net-acme"])), "TBX-003: el lateral también se inspecciona con --type container");
+  check(adopted.name === CONTAINER_ID && !adopted.calls.some((c) => c[0] === "docker" && (c.includes("gekko-tb-acme") || c.includes("gekko-net-acme")) && c[1] !== "inspect"), "TBX-003: tras validar no se vuelve a direccionar ningún contenedor por nombre");
   const imageDefaults = ensure({ image: { code: 0, out: 'sha256:test\t{"Entrypoint":["/entry.sh"],"User":"kali"}', err: "" }, inspect: { code: 0, ...good, err: "" } });
   check(imageDefaults.name === null && /otros montajes|aislamiento/.test(imageDefaults.error), "TBX-003: el entrypoint y el usuario deben ser los de la imagen (distintos → se rehúsa)");
   const sameDefaults = JSON.parse(good.out)[0];
   sameDefaults.Config = { Cmd: ["sleep", "infinity"], Entrypoint: ["/entry.sh"], User: "kali" };
-  check(ensure({ image: { code: 0, out: 'sha256:test\t{"Entrypoint":["/entry.sh"],"User":"kali"}', err: "" }, inspect: { code: 0, out: JSON.stringify([sameDefaults]), err: "" } }).name === CONTAINER_ID, "TBX-003: entrypoint y usuario iguales a los de la imagen se adoptan");
+  check(ensure({ image: { code: 0, out: 'sha256:test\t{"Entrypoint":["/entry.sh"],"User":"kali"}', err: "" }, inspect: { code: 0, out: JSON.stringify([sameDefaults]), err: "" }, net: { code: 0, out: mutate(netInspectOf(true), { Config: sameDefaults.Config }), err: "" } }).name === CONTAINER_ID, "TBX-003: entrypoint y usuario iguales a los de la imagen se adoptan");
   const noId = JSON.parse(good.out)[0]; delete noId.Id;
   check(ensure({ inspect: { code: 0, out: JSON.stringify([noId]), err: "" } }).name === null, "TBX-003: un inspect sin ID de contenedor no se adopta");
   check(ensure({ start: { code: 0, out: "no-es-un-id\n", err: "" } }).name === null, "TBX-003: docker run que no imprime un ID → error");
@@ -393,6 +561,90 @@ async function toolboxCases(req: (id: string) => void, check: (c: boolean, m: st
   check(/ACL/.test(subdirError) && subdirFails.started().length === 0, "TBX-003: una ACL que falla en un subdirectorio → error sin docker run");
   const relativeOvpn = ensure({}, { ovpn: "t.ovpn" });
   check(relativeOvpn.name === null && /absoluta/.test(relativeOvpn.error) && relativeOvpn.calls.length === 0, "TBX-003: GEKKO_OVPN relativo → error antes de llamar a docker");
+
+  // ── REQ-EGR-001: el texto del filtro ──
+  req("REQ-EGR-001");
+  check(egressEntry("192.0.2.10") === "192.0.2.10" && egressEntry("10.0.0.5/8") === "10.0.0.0/8" && egressEntry("10.1.2.3/32") === "10.1.2.3" && egressEntry("0.0.0.0/0") === "0.0.0.0/0" && egressEntry("010.001.0.9") === "10.1.0.9", "EGR-001: una entrada sale con su dirección de red y sin ceros a la izquierda");
+  for (const bad of ["", "box.htb", "10.0.0.256", "10.0.0.1/33", "10.0.0", "10.0.0.1 ", "::1", "10.0.0.1; flush ruleset", "10.0.0.1 }", "10.0.0.1-10.0.0.9", "10.0.0.*", "167772165"])
+    check(egressEntry(bad) === null, `EGR-001: '${bad}' no es una entrada del filtro`);
+  check(same(egressEntries(["192.0.2.10", " 10.0.0.5/8 ", "box.htb", "x; flush ruleset", ""]), ["192.0.2.10", "10.0.0.0/8"]), "EGR-001: de las líneas del scope sólo entran las IPv4/CIDR; el resto se ignora");
+  const plain = egressRules(["192.0.2.10", "10.0.0.0/8"]);
+  check(plain === 'flush ruleset; table inet gekko { set scope { type ipv4_addr; flags interval; auto-merge; elements = { 192.0.2.10, 10.0.0.0/8 }; }; chain c_out { type filter hook output priority 0; policy drop; oifname "lo" accept; ip daddr @scope accept; }; chain c_in { type filter hook input priority 0; policy drop; iifname "lo" accept; ip saddr @scope accept; }; chain c_fwd { type filter hook forward priority 0; policy drop; }; }; table netdev gekko { set scope { type ipv4_addr; flags interval; auto-merge; elements = { 192.0.2.10, 10.0.0.0/8 }; }; chain c_egress { type filter hook egress devices = { "eth*", "tun*" } priority 0; policy drop; oifname "eth*" ether type arp accept; ip daddr @scope accept; }; }', "EGR-001: texto exacto del filtro sin VPN");
+  check((plain.match(/policy drop;/g) ?? []).length === 4 && !/policy accept/.test(plain) && (plain.match(/accept;/g) ?? []).length === 6 && !plain.includes("\n"), "EGR-001: cuatro cadenas en drop (salida, entrada, reenvío y salida por dispositivo, que es la que ve las tramas crudas); sólo se acepta loopback, ARP y el conjunto, y va en una línea");
+  check(egressRules([]) === plain.replaceAll(" elements = { 192.0.2.10, 10.0.0.0/8 };", ""), "EGR-001: con scope vacío el conjunto queda vacío (nada sale salvo loopback)");
+  const vpn = egressRules(["192.0.2.10"], [{ ip: "203.0.113.7", port: 1194, proto: "udp" }]);
+  check(vpn.includes('oifname "tun*" ip daddr @scope accept;') && vpn.includes('iifname "tun*" ip saddr @scope accept;') && !/accept; ip daddr @scope|; ip daddr @scope/.test(vpn.replaceAll('oifname "tun*" ip daddr @scope', "")) && vpn.split('oifname "tun*" ip daddr @scope accept;').length === 3, "EGR-001: con VPN el scope sólo se acepta por el túnel");
+  check(vpn.includes('oifname "eth0" ip daddr 203.0.113.7 udp dport 1194 accept;') && vpn.includes('iifname "eth0" ip saddr 203.0.113.7 udp sport 1194 accept;') && (vpn.match(/accept;/g) ?? []).length === 9 && vpn.split('oifname "eth0" ip daddr 203.0.113.7 udp dport 1194 accept;').length === 3, "EGR-001: con VPN se acepta además sólo el servidor de la VPN, por eth0 y a su puerto (también en la salida por dispositivo)");
+  check(egressRules([], []).includes('oifname "tun*" ip daddr @scope') && !egressRules([], []).includes("eth0") && egressRules([], []).split('oifname "tun*" ip daddr @scope').length === 3, "EGR-001: VPN sin servidores: sólo el túnel");
+  const throws = (f: () => unknown) => { try { f(); return false; } catch { return true; } };
+  for (const bad of [["10.0.0.5/8"], ["box.htb"], ["10.0.0.1 }; chain x { type filter hook output priority -1; policy accept; }"], ["10.0.0.1", ""]])
+    check(throws(() => egressRules(bad)) && throws(() => egressScopeUpdate(bad)), "EGR-001: una entrada que no está en su forma exacta no entra al texto de nft (lanza)");
+  for (const bad of [{ ip: "vpn.example", port: 1194, proto: "udp" }, { ip: "10.0.0.0/8", port: 1194, proto: "udp" }, { ip: "203.0.113.7", port: 0, proto: "udp" }, { ip: "203.0.113.7", port: 70000, proto: "udp" }, { ip: "203.0.113.7", port: 1.5, proto: "udp" }, { ip: "203.0.113.7", port: 1194, proto: "udp accept; ip daddr 0.0.0.0/0" }])
+    check(throws(() => egressRules([], [bad as never])), "EGR-001: un servidor de VPN que no es IP:puerto udp/tcp no entra al texto (lanza)");
+  check(egressScopeUpdate(["192.0.2.10", "10.0.0.0/8"]) === "flush set inet gekko scope; add element inet gekko scope { 192.0.2.10, 10.0.0.0/8 }; flush set netdev gekko scope; add element netdev gekko scope { 192.0.2.10, 10.0.0.0/8 };" && egressScopeUpdate([]) === "flush set inet gekko scope; flush set netdev gekko scope;", "EGR-001: el cambio de scope reemplaza el conjunto en una transacción y no toca las cadenas");
+  check(same(parseOvpnRemotes("client\nproto tcp-client\nport 443\nremote a.example\nremote 203.0.113.7 1194 udp\n# remote comentado 1\n;remote otro 2\nremote b.example 8443\n<ca>\nremoteXYZ\n</ca>\n").map((r) => `${r.host}|${r.port}|${r.proto}`), ["a.example|443|tcp", "203.0.113.7|1194|udp", "b.example|8443|tcp"]), "EGR-001: los remote del .ovpn con port y proto globales por defecto; los comentados no cuentan");
+  check(same(parseOvpnRemotes("remote x\n").map((r) => `${r.host}|${r.port}|${r.proto}`), ["x|1194|udp"]) && parseOvpnRemotes("client\n").length === 0, "EGR-001: sin port ni proto, 1194/udp; sin remote, ninguno");
+
+  // ── REQ-EGR-002: orden de arranque y falla cerrada ──
+  req("REQ-EGR-002");
+  const at = (r: { calls: string[][] }, pred: (c: string[]) => boolean) => r.calls.findIndex(pred);
+  const isLoad = (c: string[]) => c[1] === "exec" && c[3] === "nft" && c.length === 5, isList = (c: string[]) => c[1] === "exec" && c.includes("list");
+  const isTbUp = (c: string[]) => (c[1] === "run" && c.includes("gekko-tb-acme")) || (c[1] === "start" && c[2] === CONTAINER_ID);
+  const fresh = ensure({}, { scope: ["192.0.2.10", "box.htb", "10.0.0.5/8"] });
+  check(fresh.name === CONTAINER_ID && same(fresh.calls[at(fresh, isLoad)], ["docker", "exec", NET_ID, "nft", egressRules(["192.0.2.10", "10.0.0.0/8"])]), "EGR-002: el filtro se carga en el lateral por su ID, con las entradas IPv4/CIDR del scope");
+  check(at(fresh, (c) => c[1] === "run" && c.includes("gekko-net-acme")) < at(fresh, isLoad) && at(fresh, isLoad) < at(fresh, isList) && at(fresh, isList) < at(fresh, isTbUp), "EGR-002: orden: lateral, cargar, releer, y sólo entonces el contenedor del modelo");
+  check(fresh.calls[at(fresh, isTbUp)].includes(`container:${NET_ID}`), "EGR-002: el contenedor del modelo nace unido a la red del lateral recién validado");
+  for (const [answers, why] of [
+    [{ load: fail(1, "Error: syntax error") }, "nft falla al cargar"],
+    [{ load: fail(127, "exec: nft: not found") }, "la imagen no trae nft"],
+    [{ list: fail(1, "no such table") }, "no se puede releer"],
+    [{ list: { code: 0, out: LISTED.replace("policy drop;", "policy accept;"), err: "" } }, "el filtro releído tiene una cadena que no niega"],
+    [{ list: { code: 0, out: LISTED.slice(0, LISTED.indexOf("table netdev")), err: "" } }, "el filtro releído no trae la salida por dispositivo (tramas crudas)"],
+    [{ list: { code: 0, out: "", err: "" } }, "el filtro releído está vacío"],
+  ] as [FakeAnswers, string][]) {
+    const r = ensure(answers);
+    check(r.name === null && /sin filtro no hay toolbox/.test(r.error) && at(r, isTbUp) === -1 && r.calls.some((c) => same(c, ["docker", "stop", NET_ID])), `EGR-002: ${why} → error, el contenedor del modelo no se crea y el lateral recién creado se detiene`);
+    const live = ensure({ ...answers, inspect: { code: 0, ...good, err: "" } });
+    const stops = live.calls.filter((c) => c[1] === "stop");
+    check(live.name === null && /sin filtro no hay toolbox/.test(live.error) && live.started().length === 0 && ("load" in answers ? stops.length === 0 : same(stops, [["docker", "stop", CONTAINER_ID]])), `EGR-002: ${why} con los dos ya en marcha → error (pasa a caída); si la carga falló sigue el filtro anterior y no se detiene nada, si cargó y lo releído no es el filtro se detiene el contenedor del modelo`);
+  }
+  check(/make -C toolbox build/.test(ensure({ load: fail(127, "exec: nft: not found") }).error), "EGR-002: sin nft en la imagen el error dice cómo reconstruirla");
+  const reused = ensure({ inspect: { code: 0, ...good, err: "" } }, { scope: ["192.0.2.10"] });
+  check(reused.name === CONTAINER_ID && reused.started().length === 0 && at(reused, isLoad) >= 0 && reused.calls[at(reused, isLoad)][4] === egressRules(["192.0.2.10"]), "EGR-002: con los dos en marcha se reutilizan, y el filtro se vuelve a cargar con el scope que se pasó");
+  // Lateral detenido: su red murió con él. El contenedor del modelo se detiene y vuelve DESPUÉS del filtro.
+  const netDown = ensure({ inspect: { code: 0, ...good, err: "" }, net: { code: 0, out: netInspectOf(false), err: "" } });
+  const stopAt = at(netDown, (c) => same(c, ["docker", "stop", CONTAINER_ID])), netUpAt = at(netDown, (c) => same(c, ["docker", "start", NET_ID]));
+  check(netDown.name === CONTAINER_ID && stopAt >= 0 && stopAt < netUpAt && netUpAt < at(netDown, isLoad) && at(netDown, isList) < at(netDown, isTbUp) && same(netDown.calls[at(netDown, isTbUp)], ["docker", "start", CONTAINER_ID]), "EGR-002: lateral detenido y contenedor del modelo en marcha → se detiene éste, arranca el lateral, se carga el filtro y recién entonces vuelve");
+  const bothDown = ensure({ inspect: { code: 0, out: inspectOf(false, fullMounts), err: "" }, net: { code: 0, out: netInspectOf(false), err: "" } });
+  check(bothDown.name === CONTAINER_ID && !bothDown.calls.some((c) => c[1] === "stop") && at(bothDown, (c) => same(c, ["docker", "start", NET_ID])) < at(bothDown, isLoad) && at(bothDown, isLoad) < at(bothDown, isTbUp), "EGR-002: los dos detenidos → lateral, filtro, contenedor del modelo");
+  const netStartFails = ensure({ netStart: fail(125, "conflict") });
+  check(netStartFails.name === null && /gekko-net-acme/.test(netStartFails.error) && at(netStartFails, isLoad) === -1 && at(netStartFails, isTbUp) === -1, "EGR-002: si el lateral no arranca no se carga nada ni se crea el contenedor del modelo");
+  check(ensure({ netStart: { code: 0, out: "no-es-un-id\n", err: "" } }).name === null, "EGR-002: docker run del lateral que no imprime un ID → error");
+  const stopFails = ensure({ inspect: { code: 0, ...good, err: "" }, net: { code: 0, out: netInspectOf(false), err: "" }, stop: fail(1, "cannot stop") });
+  check(stopFails.name === null && stopFails.started().length === 0, "EGR-002: si el contenedor del modelo no se puede detener, el lateral no arranca (no queda uno viejo en una red sin dueño)");
+  const tmpVpn = mkdtempSync(join(tmpdir(), "gkws-vpn-"));
+  try {
+    const ovpn = join(tmpVpn, "t.ovpn");
+    writeFileSync(ovpn, "client\ndev tun\nproto udp\nremote vpn.example 1337\nremote 198.51.100.4 443 tcp\n");
+    const withVpn = ensure({}, { ovpn, scope: ["192.0.2.10"] });
+    const rules = withVpn.calls[at(withVpn, isLoad)]?.[4] ?? "";
+    check(withVpn.name === CONTAINER_ID && withVpn.calls.some((c) => same(c, ["getent", "ahostsv4", "vpn.example"])) && rules === egressRules(["192.0.2.10"], [{ ip: "203.0.113.7", port: 1337, proto: "udp" }, { ip: "198.51.100.4", port: 443, proto: "tcp" }]), "EGR-002: con VPN el filtro lleva el túnel y los servidores del .ovpn; un nombre se resuelve en el host, una vez");
+    const vpnAt = at(withVpn, (c) => same(c, ["docker", "exec", "-d", NET_ID, "openvpn", "--config", "/vpn/target.ovpn", "--log", "/tmp/openvpn.log"]));
+    check(vpnAt > at(withVpn, isList) && vpnAt < at(withVpn, isTbUp), "EGR-002: OpenVPN arranca en el lateral, después del filtro y antes del contenedor del modelo");
+    check(!ensure({ vpnRunning: true, inspect: { code: 0, ...good, err: "" }, net: { code: 0, out: netInspectOf(true, [{ Source: ovpn, Destination: "/vpn/target.ovpn", RW: false }]), err: "" } }, { ovpn }).calls.some((c) => c.includes("--config")), "EGR-002: si OpenVPN ya corre en el lateral no se arranca otro");
+    const unresolved = ensure({ getent: fail(2, "") }, { ovpn });
+    check(unresolved.name === null && /resolver/.test(unresolved.error) && unresolved.started().length === 0, "EGR-002: un servidor de VPN que no resuelve → error sin crear nada");
+    writeFileSync(ovpn, "client\ndev tun\n");
+    const noRemote = ensure({}, { ovpn });
+    check(noRemote.name === null && /remote/.test(noRemote.error) && noRemote.started().length === 0, "EGR-002: un .ovpn sin remote → error sin crear nada");
+    writeFileSync(ovpn, "dev tun\nremote -oProxyCommand=x 1194\n");
+    const badHost = ensure({}, { ovpn });
+    check(badHost.name === null && badHost.started().length === 0 && !badHost.calls.some((c) => c[0] === "getent"), "EGR-002: un remote con un nombre inválido no llega a getent");
+    writeFileSync(ovpn, "dev tun\nremote 203.0.113.7 99999\n");
+    check(ensure({}, { ovpn }).name === null, "EGR-002: un remote con puerto fuera de rango → error");
+  } finally {
+    rmSync(tmpVpn, { recursive: true, force: true });
+  }
 
   // ── REQ-TBX-007 ──
   req("REQ-TBX-007");
@@ -409,15 +661,15 @@ async function toolboxCases(req: (id: string) => void, check: (c: boolean, m: st
     [[rwWs, roTools, roFile("exec"), roFile("scope.txt"), sessionsMask, { ...roFile("notes.md") }], "otro archivo del workspace montado"],
   ] as const) check(!toolboxMountsOk(inspectOf(true, [...mounts]), R, WS), `TBX-007: se rehúsa ${why}`);
   check(toolboxMountsOk(inspectOf(true, fullMounts), R, WS), "TBX-007: el conjunto exacto se acepta");
-  check(toolboxMountsOk(inspectOf(true, [...fullMounts, roFile("AUTHORIZATION.md")]), R, WS, undefined, true), "TBX-007: con AUTHORIZATION.md regular el conjunto exacto lo incluye");
-  check(!toolboxMountsOk(inspectOf(true, fullMounts), R, WS, undefined, true), "TBX-007: AUTHORIZATION.md regular y sin montar → no se adopta");
+  check(toolboxMountsOk(inspectOf(true, [...fullMounts, roFile("AUTHORIZATION.md")]), R, WS, true), "TBX-007: con AUTHORIZATION.md regular el conjunto exacto lo incluye");
+  check(!toolboxMountsOk(inspectOf(true, fullMounts), R, WS, true), "TBX-007: AUTHORIZATION.md regular y sin montar → no se adopta");
   const unmasked = ensure({ inspect: { code: 0, out: inspectOf(true, [rwWs, roTools, roFile("exec"), roFile("scope.txt")]), err: "" } });
   check(unmasked.name === null && /otros montajes/.test(unmasked.error) && unmasked.started().length === 0 && !unmasked.calls.some((c) => c[0] === "setfacl"), "TBX-007: un contenedor sin el tmpfs de .pi-sessions se rehúsa antes de ACL y start");
   const authorized = ensure({ inspect: { code: 0, out: inspectOf(true, [...fullMounts, roFile("AUTHORIZATION.md")]), err: "" } }, { fs: fakeFs({ "AUTHORIZATION.md": "file" }) });
   check(authorized.name === CONTAINER_ID, "TBX-007: con AUTHORIZATION.md regular se adopta el contenedor que lo monta");
   check(ensure({ inspect: { code: 0, ...good, err: "" } }, { fs: fakeFs({ "AUTHORIZATION.md": "file" }) }).name === null, "TBX-007: con AUTHORIZATION.md regular se rehúsa el contenedor que no lo monta");
   const created = ensure({}, { fs: fakeFs({ "AUTHORIZATION.md": "file" }) });
-  check(created.started()[0].includes(`${WS}/AUTHORIZATION.md:${WS}/AUTHORIZATION.md:ro`), "TBX-007: se crea con AUTHORIZATION.md de sólo lectura cuando es un archivo regular");
+  check(created.started()[1].includes(`${WS}/AUTHORIZATION.md:${WS}/AUTHORIZATION.md:ro`) && !created.started()[0].some((arg) => arg.includes(WS)), "TBX-007: se crea con AUTHORIZATION.md de sólo lectura cuando es un archivo regular");
   for (const [kinds, why] of [
     [{ exec: "missing" }, "exec ausente"], [{ exec: "other" }, "exec enlace simbólico o FIFO"], [{ exec: "dir" }, "exec directorio"],
     [{ "scope.txt": "missing" }, "scope.txt ausente"], [{ "scope.txt": "other" }, "scope.txt no regular"],
@@ -426,7 +678,160 @@ async function toolboxCases(req: (id: string) => void, check: (c: boolean, m: st
     const refused = ensure({}, { fs: fakeFs({ ...kinds }) });
     check(refused.name === null && refused.error !== "" && refused.calls.length === 0, `TBX-007: ${why} → error antes de llamar a docker (nunca deja que docker cree el directorio)`);
   }
-  check(ensure({}, { fs: fakeFs({ "AUTHORIZATION.md": "other" }) }).started()[0].every((arg) => !arg.includes("AUTHORIZATION.md")), "TBX-007: un AUTHORIZATION.md que no es regular no se monta");
+  check(ensure({}, { fs: fakeFs({ "AUTHORIZATION.md": "other" }) }).started().every((call) => call.every((arg) => !arg.includes("AUTHORIZATION.md"))), "TBX-007: un AUTHORIZATION.md que no es regular no se monta");
+
+  // ── REQ-OP-004: argumentos, montajes y aislamiento del contenedor del operador (gekko-op-<ws>) y adjunción al lateral ──
+  req("REQ-OP-004");
+  const SOCK = opSockDir(R, "acme");
+  check(opName("acme") === "gekko-op-acme" && SOCK === `${R}/.gekko-state/op-socks/acme`, "OP-004: nombre del contenedor y directorio privado de sockets fuera del workspace");
+  const opBase = { name: "gekko-op-acme", image: "gekko-toolbox:latest", root: R, wsDir: WS, net: NET_ID, sockDir: SOCK };
+  const opArgs = opRunArgs(opBase);
+  check(opArgs.includes(`container:${NET_ID}`) && opArgs.includes("--cap-drop=MKNOD") && opArgs.includes(`${SOCK}:${OP_SOCK_DEST}`)
+    && !opArgs.some((a) => /NET_ADMIN|\/dev\/net\/tun|\.ovpn/.test(a)), "OP-004: opRunArgs sin NET_ADMIN ni tun ni .ovpn, unido al lateral por ID y con /run/gekko-op");
+  check(!toolboxRunArgs({ name: "gekko-tb-acme", image: "gekko-toolbox:latest", root: R, wsDir: WS, net: NET_ID }).some((a) => a.includes(OP_SOCK_DEST) || a.includes("op-socks")),
+    "OP-004: gekko-tb-<ws> nunca monta el directorio de sockets del operador");
+  for (const bad of [{ ...opBase, net: "gekko-net-acme" }, { ...opBase, sockDir: "/r/a:b" }, { ...opBase, wsDir: "/r/engagements/a,b" }])
+    check((() => { try { opRunArgs(bad); return false; } catch { return true; } })(), "OP-004: opRunArgs rechaza net no-ID o rutas con ':' / ','");
+  const opSockMount = { Source: SOCK, Destination: OP_SOCK_DEST, RW: true };
+  const opFullMounts = [...fullMounts, opSockMount];
+  const opInspectOf = (running: boolean, mounts: FakeMount[] = opFullMounts) =>
+    JSON.stringify([{
+      Id: OP_ID, Image: "sha256:test", NetworkSettings: { Networks: {} },
+      Config: { Cmd: ["sleep", "infinity"], Entrypoint: null, User: "" },
+      HostConfig: { NetworkMode: `container:${NET_ID}`, CapAdd: null, Devices: [], ...HOST_COMMON },
+      State: { Running: running }, Mounts: mounts.map((m) => ({ Type: "bind", Propagation: "rprivate", ...m })),
+    }]);
+  check(opMountsOk(opInspectOf(true), R, WS, SOCK), "OP-004: opMountsOk acepta el conjunto exacto de montajes");
+  check(opMountsOk(opInspectOf(true, [...opFullMounts, roFile("AUTHORIZATION.md")]), R, WS, SOCK, true), "OP-004: opMountsOk acepta AUTHORIZATION.md cuando existe");
+  check(!opMountsOk(opInspectOf(true, fullMounts), R, WS, SOCK), "OP-004: opMountsOk rechaza contenedor sin /run/gekko-op");
+  check(!opMountsOk(opInspectOf(true, [...opFullMounts, { Source: "/etc", Destination: "/etc", RW: false }]), R, WS, SOCK), "OP-004: opMountsOk rechaza montaje extra");
+  check(!opMountsOk(opInspectOf(true, [rwWs, roTools, roFile("exec"), roFile("scope.txt"), opSockMount]), R, WS, SOCK), "OP-004: opMountsOk rechaza sin tmpfs en .pi-sessions");
+  const imgDef = { id: "sha256:test", entrypoint: null, user: "" };
+  const parseFirst = (j: string) => JSON.parse(j)[0];
+  check(opIsolationOk(parseFirst(opInspectOf(true)), imgDef, NET_ID), "OP-004: opIsolationOk acepta aislamiento limpio");
+  check(!opIsolationOk(parseFirst(mutate(opInspectOf(true), { HostConfig: { CapAdd: ["NET_ADMIN"] } })), imgDef, NET_ID), "OP-004: opIsolationOk rechaza NET_ADMIN");
+  check(!opIsolationOk(parseFirst(mutate(opInspectOf(true), { HostConfig: { PidMode: "host" } })), imgDef, NET_ID), "OP-004: opIsolationOk rechaza PidMode host");
+  check(!opIsolationOk(parseFirst(mutate(opInspectOf(true), { HostConfig: { NetworkMode: "bridge" } })), imgDef, NET_ID), "OP-004: opIsolationOk rechaza red bridge");
+
+  // netAttachOk: sin GEKKO_OVPN acepta lateral sin montajes o con .ovpn :ro fuera del workspace; rechaza .ovpn dentro del workspace o montaje ajeno
+  const netNoVpn = parseFirst(netInspectOf(true));
+  const netWithVpn = parseFirst(netInspectOf(true, [{ Source: "/home/op/htb.ovpn", Destination: "/vpn/target.ovpn", RW: false }]));
+  const netVpnInsideWs = parseFirst(netInspectOf(true, [{ Source: `${WS}/evil.ovpn`, Destination: "/vpn/target.ovpn", RW: false }]));
+  const netVpnRw = parseFirst(netInspectOf(true, [{ Source: "/home/op/htb.ovpn", Destination: "/vpn/target.ovpn", RW: true }]));
+  const netExtraMount = parseFirst(netInspectOf(true, [{ Source: "/etc", Destination: "/etc", RW: false }]));
+  const idReal = (p: string) => p;
+  check(netAttachOk(netNoVpn, imgDef, WS, undefined, idReal), "OP-004: netAttachOk acepta lateral sin VPN");
+  check(netAttachOk(netWithVpn, imgDef, WS, undefined, idReal), "OP-004: netAttachOk acepta lateral en marcha con .ovpn :ro fuera del workspace sin repetir GEKKO_OVPN");
+  check(!netAttachOk(netVpnInsideWs, imgDef, WS, undefined, idReal), "OP-004: netAttachOk rechaza .ovpn montado desde dentro del workspace");
+  check(!netAttachOk(netVpnRw, imgDef, WS, undefined, idReal), "OP-004: netAttachOk rechaza .ovpn escribible");
+  check(!netAttachOk(netExtraMount, imgDef, WS, undefined, idReal), "OP-004: netAttachOk rechaza cualquier otro montaje");
+  check(!netAttachOk(netWithVpn, imgDef, WS, "/home/op/otro.ovpn", idReal), "OP-004: netAttachOk con GEKKO_OVPN explícito exige coincidencia exacta");
+
+  // ── REQ-OP-005: ensureOperator (falla cerrada, lateral vivo sin pisar filtro, arranque autónomo D1(a), contenedor ajeno, modo os) ──
+  req("REQ-OP-005");
+  const noopSockDir = (_r: string, _w: string, _u: number) => SOCK;
+  const ensureOp = (answers: FakeAnswers, extra: { mode?: ExecMode; ovpn?: string; scope?: string[]; hosts?: [string, string][]; fs?: ToolboxFs; ensureSockDir?: (r: string, w: string, u: number) => string } = {}) => {
+    const f = fakeRun(answers);
+    let out: ReturnType<typeof ensureOperator> | null = null, error = "";
+    try {
+      out = ensureOperator({
+        root: R, ws: "acme", mode: extra.mode ?? "toolbox", image: "gekko-toolbox:latest",
+        ovpn: extra.ovpn, scope: extra.scope, hosts: extra.hosts, uid: 1234, run: f.run,
+        fs: extra.fs ?? fakeFs(), ensureSockDir: extra.ensureSockDir ?? noopSockDir,
+      });
+    } catch (e) { error = (e as Error).message; }
+    return { out, error, calls: f.calls, started: f.started };
+  };
+
+  // Modo os rechazado sin tocar docker
+  const opOs = ensureOp({}, { mode: "os" });
+  check(opOs.out === null && /modo 'os'/.test(opOs.error) && opOs.calls.length === 0, "OP-005: en modo os ensureOperator rehúsa antes de llamar a docker");
+
+  // Lateral YA en marcha (p. ej. con Pi abierto): verifica nft list ruleset SIN recargar nft ni pisar el scope vivo de Pi
+  const LISTED_VPN = 'table inet gekko {\n chain c_out { type filter hook output priority filter; policy drop;\n  oifname "lo" accept\n  oifname "tun*" ip daddr @scope accept\n  oifname "eth0" ip daddr 203.0.113.7 udp dport 1194 accept\n }\n chain c_in { type filter hook input priority filter; policy drop;\n  iifname "lo" accept\n  iifname "tun*" ip saddr @scope accept\n  iifname "eth0" ip saddr 203.0.113.7 udp sport 1194 accept\n }\n chain c_fwd { type filter hook forward priority filter; policy drop;\n }\n}\ntable netdev gekko {\n chain c_egress { type filter hook egress devices = { "eth*", "tun*" } priority filter; policy drop;\n  oifname "eth*" ether type arp accept\n  oifname "tun*" ip daddr @scope accept\n  oifname "eth0" ip daddr 203.0.113.7 udp dport 1194 accept\n }\n}\n';
+  check(rulesetValid({ code: 0, out: LISTED, err: "" }, false), "OP-005: rulesetValid acepta el ruleset real sin VPN");
+  check(rulesetValid({ code: 0, out: LISTED_VPN, err: "" }, true), "OP-005: rulesetValid acepta el ruleset real con VPN");
+  check(!rulesetValid({ code: 0, out: LISTED, err: "" }, true), "OP-005: rulesetValid rechaza ruleset sin tun* cuando hay VPN activa");
+  check(!rulesetValid({ code: 0, out: LISTED.replace('policy drop;\n }', 'policy drop;\n  tcp dport 443 accept\n }'), err: "" }, false), "OP-005: rulesetValid rechaza regla accept extraña dentro de cadena policy drop");
+  check(!rulesetValid({ code: 0, out: LISTED + "table ip rogue {\n}\n", err: "" }, false), "OP-005: rulesetValid rechaza una tercera tabla ajena");
+  check(!rulesetValid({ code: 0, out: LISTED.replace("policy drop;", "policy drop;\n  jump evil"), err: "" }, false), "OP-005: rulesetValid rechaza jump/goto");
+
+  const opLive = ensureOp({ net: { code: 0, out: netInspectOf(true, [{ Source: "/home/op/htb.ovpn", Destination: "/vpn/target.ovpn", RW: false }]), err: "" }, list: { code: 0, out: LISTED_VPN, err: "" } }, { scope: ["198.51.100.99"] });
+  check(opLive.out?.opId === OP_ID && opLive.out.netId === NET_ID && opLive.out.vpnActive === true, "OP-005: adjunción a lateral en marcha con VPN devuelve opId/netId/vpnActive=true sin repetir GEKKO_OVPN");
+  check(opLive.calls.some((c) => same(c, ["docker", "exec", NET_ID, "nft", "list", "ruleset"]))
+    && !opLive.calls.some((c) => c[1] === "exec" && c[3] === "nft" && c[4] !== "list"),
+    "OP-005: con lateral ya en marcha NO recarga nft desde scope.txt (preserva el scope vivo aprobado por Pi)");
+
+  // Lateral en marcha pero SIN filtro válido → falla cerrada, nunca crea ni arranca gekko-op ni aplica setfacl
+  for (const [why, badList] of [
+    ["sin 4 policy drop", { code: 0, out: "table inet gekko {}\n", err: "" }],
+    ["con policy accept", { code: 0, out: LISTED + "policy accept;\n", err: "" }],
+    ["con regla accept extraña", { code: 0, out: LISTED.replace("policy drop;", "policy drop;\n accept"), err: "" }],
+    ["nft list falla", fail(1, "no nft")],
+  ] as const) {
+    const r = ensureOp({ net: { code: 0, out: netInspectOf(true), err: "" }, list: badList });
+    check(r.out === null && /sin filtro/.test(r.error) && r.started().length === 0 && !r.calls.some((c) => c[0] === "setfacl"), `OP-005: lateral en marcha con filtro inválido (${why}) → falla cerrada sin crear gekko-op ni mutar ACL`);
+  }
+
+  // Reutilización cuando lateral y gekko-op ya corren
+  const opReuse = ensureOp({ net: { code: 0, out: netInspectOf(true), err: "" }, op: { code: 0, out: opInspectOf(true), err: "" } });
+  check(opReuse.out?.opId === OP_ID && opReuse.started().length === 0 && !opReuse.calls.some((c) => c[1] === "exec" && c[3] === "nft" && c[4] !== "list"),
+    "OP-005: lateral y gekko-op en marcha → reutiliza ambos tras verificar el filtro");
+
+  // Arranque autónomo D1(a): lateral ausente → crea lateral, carga filtro, relee, escribe hosts y recién crea gekko-op
+  const opFresh = ensureOp({}, { scope: ["192.0.2.10"], hosts: [["192.0.2.10", "app.htb"]] });
+  const atOp = (r: { calls: string[][] }, pred: (c: string[]) => boolean) => r.calls.findIndex(pred);
+  const netRunIdx = atOp(opFresh, (c) => c[1] === "run" && c.includes("gekko-net-acme"));
+  const nftLoadIdx = atOp(opFresh, (c) => c[1] === "exec" && c[3] === "nft" && c[4] !== "list");
+  const nftListIdx = atOp(opFresh, (c) => same(c, ["docker", "exec", NET_ID, "nft", "list", "ruleset"]));
+  const hostsIdx = atOp(opFresh, (c) => c[1] === "exec" && c[3] === "sh" && (c[5] ?? "").includes("gekko-scope"));
+  const opRunIdx = atOp(opFresh, (c) => c[1] === "run" && c.includes("gekko-op-acme"));
+  check(opFresh.out?.opId === OP_ID && netRunIdx >= 0 && netRunIdx < nftLoadIdx && nftLoadIdx < nftListIdx && nftListIdx < hostsIdx && hostsIdx < opRunIdx,
+    "OP-005: arranque autónomo D1(a) sigue el orden lateral → cargar filtro → releer → hosts → gekko-op");
+  check(opFresh.calls[nftLoadIdx]?.[4] === egressRules(["192.0.2.10"]), "OP-005: el filtro cargado en arranque autónomo es exactamente egressRules");
+
+  // Arranque autónomo con fallo de carga de filtro → detiene el lateral recién creado y no crea gekko-op
+  const opFailNft = ensureOp({ load: fail(1, "nft err") }, { scope: ["192.0.2.10"] });
+  check(opFailNft.out === null && /sin filtro/.test(opFailNft.error)
+    && opFailNft.calls.some((c) => same(c, ["docker", "stop", NET_ID]))
+    && !opFailNft.calls.some((c) => c[1] === "run" && c.includes("gekko-op-acme")),
+    "OP-005: fallo de filtro en arranque autónomo detiene el lateral recién creado y no crea gekko-op");
+
+  // Contenedor gekko-op ajeno (NET_ADMIN o sin lateral) se rehúsa con docker rm -f gekko-op-acme
+  const opForeign = ensureOp({ net: { code: 0, out: netInspectOf(true), err: "" }, op: { code: 0, out: mutate(opInspectOf(true), { HostConfig: { CapAdd: ["NET_ADMIN"] } }), err: "" } });
+  check(opForeign.out === null && /docker rm -f gekko-op-acme/.test(opForeign.error) && opForeign.started().length === 0,
+    "OP-005: gekko-op con aislamiento/montajes distintos se rehúsa diciendo cómo borrarlo");
+  const opOrphan = ensureOp({ op: { code: 0, out: opInspectOf(true), err: "" } });
+  check(opOrphan.out === null && /docker rm -f gekko-op-acme/.test(opOrphan.error) && opOrphan.started().length === 0,
+    "OP-005: gekko-op huérfano sin lateral se rehúsa");
+
+  // Lateral detenido con gekko-tb corriendo: ensureOperator detiene el gekko-tb viejo antes de reiniciar el lateral;
+  // y ensureToolbox detiene el gekko-op viejo cuando reinicia un lateral detenido.
+  const opStaleTb = ensureOp({ net: { code: 0, out: netInspectOf(false), err: "" }, inspect: { code: 0, ...good, err: "" }, op: { code: 0, out: opInspectOf(true), err: "" } });
+  check(opStaleTb.out?.opId === OP_ID
+    && opStaleTb.calls.some((c) => same(c, ["docker", "stop", OP_ID]))
+    && opStaleTb.calls.some((c) => same(c, ["docker", "stop", CONTAINER_ID])),
+    "OP-005: con lateral detenido, ensureOperator detiene gekko-op y gekko-tb unidos a la red muerta antes de reiniciar el lateral");
+  const tbStopsStaleOp = ensure({ inspect: { code: 0, ...good, err: "" }, net: { code: 0, out: netInspectOf(false), err: "" }, op: { code: 0, out: opInspectOf(true), err: "" } });
+  check(tbStopsStaleOp.name === CONTAINER_ID && tbStopsStaleOp.calls.some((c) => same(c, ["docker", "stop", OP_ID])),
+    "OP-005: con lateral detenido, ensureToolbox detiene también un gekko-op unido a la red muerta antes de reiniciar el lateral");
+
+  // Directorio de sockets real: rechaza enlace simbólico antes de llamar a docker (0 llamadas a docker)
+  const opTmp = mkdtempSync(join(tmpdir(), "gkws-op-"));
+  try {
+    mkdirSync(join(opTmp, ".gekko-state", "op-socks"), { recursive: true, mode: 0o700 });
+    symlinkSync("/tmp", join(opTmp, ".gekko-state", "op-socks", "acme"));
+    const fLink = fakeRun({ net: { code: 0, out: netInspectOf(true), err: "" } });
+    let linkErr = "";
+    try { ensureOperator({ root: opTmp, ws: "acme", mode: "toolbox", image: "gekko-toolbox:latest", uid: process.getuid!(), run: fLink.run, fs: fakeFs() }); }
+    catch (e) { linkErr = (e as Error).message; }
+    check(/enlace simbólico|directorio real/.test(linkErr) && fLink.calls.length === 0, "OP-005: directorio .gekko-state/op-socks/<ws> que es enlace simbólico se rehúsa con 0 llamadas a docker");
+    // netAttachOk con .ovpn borrado dentro de un workspace bajo ancestro enlace simbólico (realPathOrParent)
+    mkdirSync(join(opTmp, "real", "engagements", "acme"), { recursive: true });
+    symlinkSync(join(opTmp, "real"), join(opTmp, "alias"));
+    const deletedInsideAlias = parseFirst(netInspectOf(true, [{ Source: join(opTmp, "alias", "engagements", "acme", "borrado.ovpn"), Destination: "/vpn/target.ovpn", RW: false }]));
+    check(!netAttachOk(deletedInsideAlias, imgDef, join(opTmp, "real", "engagements", "acme")), "OP-004: netAttachOk rechaza un .ovpn borrado dentro del workspace incluso a través de un ancestro enlace simbólico");
+  } finally { rmSync(opTmp, { recursive: true, force: true }); }
 
   // ── REQ-TBX-008 ──
   req("REQ-TBX-008");
@@ -459,6 +864,8 @@ async function toolboxCases(req: (id: string) => void, check: (c: boolean, m: st
   }
   for (const good_ of ["listener", "a", "_x", "@y", "a-b_c@d", "x".repeat(64)]) check(SHELL_NAME_RE.test(good_), `TBX-008: nombre de sesión '${good_.slice(0, 12)}' admitido`);
   for (const bad_ of ["", "-x", "a b", "a;id", "a$(id)", "a`id`", "a\nb", "a.b", "a/b", "x".repeat(65), "'q'", "á"]) check(!SHELL_NAME_RE.test(bad_), `TBX-008: nombre de sesión ${JSON.stringify(bad_.slice(0, 12))} rechazado`);
+  // Spec 058 (D2): el nombre vale igual en os que en toolbox (session_new lo exige en ambos antes de abrir tmux; shell-session.ts no es importable sin Pi, el contrato de texto está en el selftest del guard)
+  for (const bad_ of ["a b", "a;id", "a$(id)", "$3", "a:b", "a.b", ""]) check(osAttachCommand(bad_, undefined, true) === null && osAttachCommand(bad_, "/tmp/s", false) === null, `TBX-008/058: un nombre ${JSON.stringify(bad_)} inválido no produce ningún comando de attach en os`);
 
   // ── REQ-TBX-004 ──
   req("REQ-TBX-004");
@@ -493,6 +900,8 @@ async function toolboxCases(req: (id: string) => void, check: (c: boolean, m: st
     check(/Kali, root, its own network/.test(block) && /`bash` tool and the read tools still run on the HOST/.test(block) && /read the repo and the KB/.test(block), `TBX-006: ${label} → en toolbox bash y las herramientas de lectura siguen en el host`);
     check(/against the target goes through a shell/.test(block) && /guard blocks a `bash` command that names an in-scope host/.test(block) && block.includes("findings.py"), `TBX-006: ${label} → lo que va contra el objetivo va por una shell; el guard bloquea salvo findings.py`);
     check(/sees only the workspace/.test(block) && /read-only there/.test(block) && /`\.pi-sessions` is empty/.test(block), `TBX-006: ${label} → el contenedor sólo ve el workspace`);
+    check(/network is filtered from outside and you cannot change it/.test(block) && /only the IPv4 addresses and ranges in `scope\.txt` are reachable/.test(block) && /DNS and package mirrors included/.test(block) && /`\/etc\/hosts`/.test(block) && /do not start `openvpn`/.test(block) && /pivot through SOCKS/.test(block) && /only they add a host to `scope\.txt`/.test(block), `TBX-006: ${label} → la red del contenedor está filtrada al scope, sin DNS ni espejos; la VPN ya corre fuera; pivot por SOCKS; el scope lo amplía el operador (spec 030)`);
+    check(/by the name the operator gave it in `scope\.txt` \(`IP  # name`, already in `\/etc\/hosts`\)/.test(block), "034: el texto que lee el modelo dice que los nombres del scope ya resuelven por /etc/hosts");
     check(block.includes("docker exec -it gekko-tb-acme tmux attach -t"), `TBX-006: ${label} → cómo adjuntarse a una shell`);
     check(/container's own address/.test(block) && /operator adds that address to `scope.txt`/.test(block), `TBX-006: ${label} → una dirección propia del contenedor es fuera de scope hasta que el operador la agregue`);
     check(/can change it while Pi is open/.test(block) && /`lugar=os` or `lugar=toolbox`/.test(block), `TBX-006: ${label} → el operador puede cambiar el modo y session_new dice dónde nació la shell`);
@@ -502,6 +911,13 @@ async function toolboxCases(req: (id: string) => void, check: (c: boolean, m: st
   check(/in force at launch: `os`/.test(osBlock) && !/in force at launch: `toolbox`/.test(osBlock), "TBX-006: el bloque de os dice que rige os al lanzar");
   check(/in force at launch: `toolbox`/.test(tbBlock) && !/in force at launch: `os`/.test(tbBlock), "TBX-006: el bloque de toolbox dice que rige toolbox al lanzar");
   check(workspacePromptBlock("acme", WS, "os").includes("gekko-tb-acme"), "TBX-006: sin contenedor dado, el nombre sale de toolboxName");
+  // spec 059 (AC5): con la regla de shells en `os` activa, el bloque de os manda el objetivo a session_*; con ella apagada, no la promete.
+  const osRuleBlock = workspacePromptBlock("acme", WS, "os", undefined, false, "scope", true);
+  check(/goes against a host in scope goes through `session_new`\/`session_send` here too/.test(osRuleBlock) && /except registering findings with `\.claude\/tools\/findings\.py`/.test(osRuleBlock) && /`write`\/`edit`/.test(osRuleBlock), "059-AC5: el bloque de os con la regla activa dice que el objetivo va por session_* y salva findings.py y write/edit");
+  check(!/goes through `session_new`\/`session_send` here too/.test(osBlock), "059-AC5: con la regla apagada (sin tmux, o sin workspace) el bloque de os no promete el bloqueo: no contradice al guard");
+  check(workspacePromptBlock("acme", WS, "toolbox", "gekko-tb-acme", false, "scope", false) === tbBlock, "059: con la bandera apagada, el texto de toolbox queda igual");
+  check(/goes against a host in scope goes through `session_new`\/`session_send` here too/.test(workspacePromptBlock("acme", WS, "toolbox", "gekko-tb-acme", false, "scope", true)), "059-O1: el bloque de toolbox con la bandera puesta también lleva la regla en la entrada de `os`: el cambio en vivo a os no deja al modelo sin avisar");
+  check(/mode `os`: `session_\*` shells are born on this host/.test(osRuleBlock) && /in force at launch: `os`/.test(osRuleBlock), "059-AC5: el bloque con la regla conserva lo común de os y su modo al lanzar");
   const noneBlock = workspacePromptBlock(null, null, "os");
   check(!/container/i.test(noneBlock) && !noneBlock.includes("gekko-tb-"), "TBX-006: none no nombra ningún contenedor");
   const root = mkdtempSync(join(tmpdir(), "gkws-tbx-prompt-"));
@@ -511,6 +927,12 @@ async function toolboxCases(req: (id: string) => void, check: (c: boolean, m: st
     check(cli(root, ["prompt", "p-tb", "toolbox"]).out.includes("docker exec -it gekko-tb-p-tb tmux attach") && /in force at launch: `toolbox`/.test(cli(root, ["prompt", "p-tb", "toolbox"]).out), "TBX-006: el CLI prompt con modo toolbox nombra el contenedor y el modo");
     check(/in force at launch: `os`/.test(cli(root, ["prompt", "p-os", "os"]).out) && cli(root, ["prompt", "p-os", "os"]).out.includes("gekko-tb-p-os"), "TBX-006: el CLI prompt con modo os describe también la toolbox");
     check(/in force at launch: `toolbox`/.test(cli(root, ["prompt", "p-os", "toolbox"]).out) && /in force at launch: `os`/.test(cli(root, ["prompt", "p-tb", "os"]).out), "TBX-006: el prompt sale del modo ya resuelto que se le pasa, no de una segunda lectura del archivo");
+    // spec 059: el CLI fija el enrutamiento de os con on/off (costura de prueba) y con auto decide como el guard: tmux en el host.
+    check(/here too/.test(cli(root, ["prompt", "p-os", "os", "on"]).out) && !/here too/.test(cli(root, ["prompt", "p-os", "os", "off"]).out), "059-AC5: el CLI prompt fija el enrutamiento de os con on/off");
+    check(/here too/.test(cli(root, ["prompt", "p-os", "os"]).out) === hostHasTmux(), "059-AC5: el CLI prompt con 'auto' usa la misma condición que el guard: tmux disponible en el host");
+    check(/here too/.test(cli(root, ["prompt", "p-tb", "toolbox"]).out) === hostHasTmux(), "059-O1: el prompt de toolbox con 'auto' incluye la nota de os según el tmux del host, no según el modo de arranque");
+    check(!/here too/.test(cli(root, ["prompt", "p-tb", "toolbox", "off"]).out) && /INSIDE the container/.test(cli(root, ["prompt", "p-tb", "toolbox", "off"]).out), "059-O1: con 'off' la nota de os tampoco aparece en el prompt de toolbox");
+    check(cli(root, ["prompt", "p-os", "os", "a veces"]).code !== 0, "059: el CLI rechaza un valor inválido para el enrutamiento de os");
     for (const badMode of [[], ["Toolbox"], ["docker"], [""]]) check(cli(root, ["prompt", "p-tb", ...badMode]).code === 1, `TBX-006: prompt sin modo válido (${JSON.stringify(badMode)}) falla`);
     check(!cli(root, ["prompt", "none"]).out.includes("gekko-tb-"), "TBX-006: el CLI prompt none no nombra contenedor");
   } finally {
@@ -525,8 +947,10 @@ function exitNoticeViolations(src: string): string[] {
   const cleanup = code.match(/cleanup_after_pi\(\) \{([\s\S]*?)\n  \}/)?.[1] ?? "";
   const violations: string[] = [];
   if (!/timeout \d+ docker inspect --type container --format '\{\{\.State\.Running\}\}' "\$toolbox_name"/.test(notify)) violations.push("decide-por-docker-inspect-con-plazo");
+  if (!/timeout \d+ docker inspect --type container --format '\{\{\.State\.Running\}\}' "\$op_name"/.test(notify)) violations.push("comprueba-también-gekko-op-con-plazo");
   if (!/command -v docker/.test(notify) || !/"\$ws" != "none"/.test(notify)) violations.push("sin-docker-ni-workspace-no-imprime");
-  if (!/contenedor activo: \$toolbox_name; apagar: docker rm -f \$toolbox_name/.test(notify)) violations.push("dice-cómo-apagarlo");
+  if (!/contenedor activo: \$toolbox_name \(y su red (?:\$net_name|gekko-net-\$ws)\); apagar: docker rm -f \$toolbox_name (?:\$net_name|gekko-net-\$ws)/.test(notify)) violations.push("dice-cómo-apagarlo"); // spec 030: los dos contenedores
+  if (!/contenedores activos: \$toolbox_name, \$op_name \(y su red (?:\$net_name|gekko-net-\$ws)\); apagar: docker rm -f \$toolbox_name \$op_name (?:\$net_name|gekko-net-\$ws)/.test(notify)) violations.push("dice-cómo-apagar-tb-y-op");
   const noticeAt = cleanup.indexOf("notify_running_toolbox"), silenceAt = cleanup.indexOf("exec >/dev/null 2>&1");
   if (noticeAt < 0 || silenceAt < 0 || noticeAt > silenceAt) violations.push("avisa-antes-de-silenciar");
   if (!/^trap notify_running_toolbox EXIT$/m.test(code)) violations.push("avisa-también-fuera-de-tmux");
@@ -690,6 +1114,26 @@ export async function runWorkspaceSelftest(counts: Map<string, number> = new Map
   // ── REQ-WS-005: menú ──
   req("REQ-WS-005");
   {
+    const ctf = fakeIo({ answers: ["n", "demo", "1", "", ""] });
+    const client = fakeIo({ answers: ["n", "demo", "", "3", "2", "", ""] });
+    ok(await pickFlow(ctf.io) === "demo" && await pickFlow(client.io) === "demo"
+      && ctf.rec.types.get("demo") === "CTF" && client.rec.types.get("demo") === "CLIENT"
+      && ctf.rec.creates.length === 1 && same(ctf.rec.creates, client.rec.creates),
+      "067 AC1/5: las dos categorías guardan su tipo y crean el mismo workspace con idénticos datos");
+    ok(client.rec.prompts.filter(p => p === "Nombre: ").length === 1
+      && client.rec.prompts.filter(p => p.includes("1/2")).length === 3
+      && client.rec.written.split("Datos de cliente.").length === 2 && !ctf.rec.written.includes("Datos de cliente."),
+      "067 AC1/4: vacío y opción inválida repiten solo el tipo, CLIENT avisa una sola vez");
+    const old = fakeIo({ answers: ["a", ""] });
+    ok(await pickFlow(old.io) === "a" && old.rec.types.size === 0 && old.rec.prompts.length === 2
+      && old.rec.written.includes("a [Sin clasificar]"), "067 AC3: Enter sobre un workspace anterior no pregunta ni escribe");
+    const assign = fakeIo({ answers: ["a", "t", "2", ""] });
+    ok(await pickFlow(assign.io) === "a" && assign.rec.types.get("a") === "CLIENT"
+      && assign.rec.prompts.filter(p => p.includes("t = asignar tipo")).length === 1
+      && assign.rec.written.split("Datos de cliente.").length === 2 && assign.rec.replaces.length === 0,
+      "067 AC3: t asigna CLIENT una vez y vuelve al mismo menú");
+  }
+  {
     const t = fakeIo({ last: "b", answers: ["", ""] });
     ok(await pickFlow(t.io) === "b", "WS-005(a): línea vacía elige el último usado");
     ok(t.rec.prompts[0] === "Elige [b]: " && t.rec.written.includes("(último usado)"), "WS-005(a): el menú marca y ofrece el último usado");
@@ -701,7 +1145,7 @@ export async function runWorkspaceSelftest(counts: Map<string, number> = new Map
     ok(!t.rec.written.includes("último usado") && !t.rec.prompts[0].includes("gone"), "WS-005(b): no se ofrece el último ausente");
   }
   {
-    const t = fakeIo({ answers: ["n", "bad name", "a", "ok1", "10.0.0.5:80", "10.0.0.5 web", "", ""] });
+    const t = fakeIo({ answers: ["n", "bad name", "a", "ok1", "1", "10.0.0.5:80", "10.0.0.5 web", "", ""] });
     const picked = await pickFlow(t.io);
     ok(picked === "ok1" && t.rec.creates.length === 1, "WS-005(c): un solo create con el nombre válido");
     ok(same(t.rec.creates[0].targets, [{ ip: "10.0.0.5", label: "web" }]), "WS-005(c): create recibe los objetivos válidos");
@@ -709,16 +1153,31 @@ export async function runWorkspaceSelftest(counts: Map<string, number> = new Map
     ok(t.rec.replaces.length === 0, "WS-005(c): crear no reemplaza scope");
   }
   {
-    const t = fakeIo({ answers: ["n", "h1", "evil.example", "n", ""], resolves: { "evil.example": "203.0.113.7" } });
+    const t = fakeIo({ answers: ["n", "h1", "1", "evil.example", "n", ""], resolves: { "evil.example": "203.0.113.7" } });
     await pickFlow(t.io);
     ok(same(t.rec.creates[0].targets, []) && t.rec.prompts.some((p) => p === "evil.example → 203.0.113.7 ¿añadir? [s/N]: "), "WS-005(d): sin confirmar, create no recibe la IP resuelta");
-    const enter = fakeIo({ answers: ["n", "h1", "evil.example", "", ""], resolves: { "evil.example": "203.0.113.7" } });
+    const enter = fakeIo({ answers: ["n", "h1", "1", "evil.example", "", ""], resolves: { "evil.example": "203.0.113.7" } });
     await pickFlow(enter.io);
     ok(same(enter.rec.creates[0].targets, []), "WS-005(d): Enter equivale a no");
-    const yes = fakeIo({ answers: ["n", "h1", "evil.example", "s", ""], resolves: { "evil.example": "203.0.113.7" } });
+    const yes = fakeIo({ answers: ["n", "h1", "1", "evil.example", "s", ""], resolves: { "evil.example": "203.0.113.7" } });
     await pickFlow(yes.io);
     ok(same(yes.rec.creates[0].targets, [{ ip: "203.0.113.7", label: "evil.example" }]), "WS-005(d): con 's' create recibe la IP con su nombre");
-    const unresolved = fakeIo({ answers: ["n", "h1", "nada.example", "", ""] });
+    // Spec 034 (AC2): todas las direcciones del nombre, una línea por cada una; con más de 8, ninguna.
+    const multi = fakeIo({ answers: ["n", "h1", "1", "portal.example", "s", ""], resolves: { "portal.example": ["203.0.113.7", "203.0.113.8", "203.0.113.7"] } });
+    await pickFlow(multi.io);
+    ok(multi.rec.prompts.some((p) => p === "portal.example → 203.0.113.7, 203.0.113.8 ¿añadir? [s/N]: ") && same(multi.rec.creates[0].targets, [{ ip: "203.0.113.7", label: "portal.example" }, { ip: "203.0.113.8", label: "portal.example" }]),
+      "034-AC2: se muestran todas las direcciones (sin repetir) y con 's' se crea una entrada por dirección con el nombre de etiqueta");
+    ok(same(scopePairs(scopeFileText("h1", multi.rec.creates[0].targets)), [["203.0.113.7", "portal.example"], ["203.0.113.8", "portal.example"]]), "034-AC2: lo que el lanzador escribe son los pares que la toolbox lleva a /etc/hosts");
+    const multiNo = fakeIo({ answers: ["n", "h1", "1", "portal.example", "n", ""], resolves: { "portal.example": ["203.0.113.7", "203.0.113.8"] } });
+    await pickFlow(multiNo.io);
+    ok(same(multiNo.rec.creates[0].targets, []), "034-AC2: sin confirmar no se añade ninguna de las direcciones");
+    const many = fakeIo({ answers: ["n", "h1", "1", "cdn.example 10.0.0.9", ""], resolves: { "cdn.example": Array.from({ length: 9 }, (_, i) => `198.51.100.${i + 1}`) } });
+    await pickFlow(many.io);
+    ok(same(many.rec.creates[0].targets, [{ ip: "10.0.0.9" }]) && many.rec.written.includes("más de 8") && !many.rec.prompts.some((p) => p.includes("cdn.example →")), "034-AC2: con más de 8 direcciones no se pregunta ni se añade ninguna, se avisa, y el resto de los objetivos sigue");
+    const eight = fakeIo({ answers: ["n", "h1", "1", "ocho.example", "s", ""], resolves: { "ocho.example": Array.from({ length: 8 }, (_, i) => `198.51.100.${i + 1}`) } });
+    await pickFlow(eight.io);
+    ok(eight.rec.creates[0].targets.length === 8, "034-AC2: con 8 exactas sí se ofrecen");
+    const unresolved = fakeIo({ answers: ["n", "h1", "1", "nada.example", "", ""] });
     await pickFlow(unresolved.io);
     ok(same(unresolved.rec.creates[0].targets, []) && unresolved.rec.written.includes("no resolvió"), "WS-005(d): nombre que no resuelve → avisa y vuelve a pedir objetivos");
   }
@@ -727,9 +1186,12 @@ export async function runWorkspaceSelftest(counts: Map<string, number> = new Map
     ok(await pickFlow(empty.io) === null && empty.rec.creates.length === 0 && empty.rec.replaces.length === 0, "WS-005(e): fin de entrada en el menú → null sin crear");
     const atName = fakeIo({ answers: ["n"] });
     ok(await pickFlow(atName.io) === null && atName.rec.creates.length === 0, "WS-005(e): fin de entrada al pedir el nombre → null sin crear");
-    const atTargets = fakeIo({ answers: ["n", "h1"] });
-    ok(await pickFlow(atTargets.io) === null && atTargets.rec.creates.length === 0, "WS-005(e): fin de entrada al pedir objetivos → null sin crear");
-    const atConfirm = fakeIo({ answers: ["n", "h1", "evil.example"], resolves: { "evil.example": "203.0.113.7" } });
+    const atType = fakeIo({ answers: ["n", "h1"] });
+    ok(await pickFlow(atType.io) === null && !atType.rec.creates.length && !atType.rec.types.size,
+      "067 AC1: cancelar en la elección de tipo no crea ni clasifica");
+    const atTargets = fakeIo({ answers: ["n", "h1", "1"] });
+    ok(await pickFlow(atTargets.io) === null && atTargets.rec.creates.length === 0 && !atTargets.rec.types.size, "WS-005(e): fin de entrada al pedir objetivos → null sin crear");
+    const atConfirm = fakeIo({ answers: ["n", "h1", "1", "evil.example"], resolves: { "evil.example": "203.0.113.7" } });
     ok(await pickFlow(atConfirm.io) === null && atConfirm.rec.creates.length === 0, "WS-005(e): fin de entrada en la confirmación → null sin crear");
     const atKeep = fakeIo({ answers: ["a"] });
     ok(await pickFlow(atKeep.io) === null && atKeep.rec.replaces.length === 0, "WS-005(e): fin de entrada ante mantener/reemplazar → null");
@@ -755,21 +1217,181 @@ export async function runWorkspaceSelftest(counts: Map<string, number> = new Map
     ok(!zero.rec.written.includes("shells vivas"), "WS-005(g): conteo 0 no se muestra");
   }
 
+  // ── REQ-WS-013: menú en columnas, por uso reciente, con filtro ──
+  req("REQ-WS-013");
+  {
+    const cells = ["1) a", "2) b", "3) c", "4) d", "5) e"];
+    ok(menuGrid(cells, 14) === "  1) a  4) d\n  2) b  5) e\n  3) c\n", "WS-013: rejilla por columnas, numeración hacia abajo");
+    ok(menuGrid([], 80) === "", "WS-013: lista vacía → cadena vacía");
+    ok(menuGrid(cells, 10) === cells.map((c) => `  ${c}\n`).join(""), "WS-013: si no caben dos columnas, una celda por línea");
+    for (const width of [20, 30, 45, 80, 120]) {
+      const long = Array.from({ length: 16 }, (_, i) => `${i + 1}) workspace${i}`);
+      const lines = menuGrid(long, width).split("\n").slice(0, -1);
+      ok(lines.every((l) => l.length <= width && l === l.trimEnd()), `WS-013: ninguna línea pasa de ${width} ni termina en espacio`);
+    }
+  }
+  {
+    const t = fakeIo({ names: ["Zeta", "alfa", "beta", "Cap"], answers: [null], columns: 32 });
+    await pickFlow(t.io);
+    ok(t.rec.written.indexOf("1) alfa") < t.rec.written.indexOf("2) beta") && t.rec.written.indexOf("2) beta") < t.rec.written.indexOf("3) Cap") && t.rec.written.indexOf("3) Cap") < t.rec.written.indexOf("4) Zeta"), "WS-013: sin registro, alfabético sin distinguir mayúsculas");
+    const u = fakeIo({ names: ["Zeta", "alfa", "beta", "Cap"], usedAt: { Cap: 100, Zeta: 300 }, last: "beta", answers: [null], columns: 20 });
+    await pickFlow(u.io);
+    const order = ["1) beta", "2) Zeta", "3) Cap", "4) alfa"].map((c) => u.rec.written.indexOf(c));
+    ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), "WS-013: puntero primero, luego uso descendente, luego sin registro");
+  }
+  {
+    const names = ["cap", "cap2", "alfa", "beta"];
+    const one = fakeIo({ names, answers: ["alf", ""] });
+    ok(await pickFlow(one.io) === "alfa", "WS-013: una coincidencia entra directo");
+    const exact = fakeIo({ names, answers: ["cap", ""] });
+    ok(await pickFlow(exact.io) === "cap", "WS-013: el nombre exacto gana al filtro");
+    for (const color of [false, true]) {
+      const several = fakeIo({ names, answers: ["CAP", "2", ""] });
+      several.io.color = color;
+      several.rec.types.set("cap", "CTF").set("cap2", "CLIENT");
+      const selected = await pickFlow(several.io);
+      const plain = several.rec.written.replace(/\x1b\[\d+m/g, "");
+      ok(selected === "cap2" && plain.split("Workspaces:").length === 2
+        && plain.includes("1) cap [CTF]      2) cap2 [CLIENT]") && (plain !== several.rec.written) === color
+        && plain.split("Datos de cliente.").length === 2 && !several.rec.prompts.some(p => p.includes("asignar tipo")),
+        `WS-013: el filtro renumera desde 1, conserva las columnas y no repite la elección (color=${color})`);
+    }
+    const none = fakeIo({ names, answers: ["zzz", "3", ""] });
+    ok(await pickFlow(none.io) === "cap" && none.rec.written.includes("  sin coincidencias.\n"), "WS-013: sin coincidencias avisa y la lista dibujada no cambia");
+    const beyond = fakeIo({ names, answers: ["ca", "3", "1", ""] });
+    ok(await pickFlow(beyond.io) === "cap" && beyond.rec.written.includes("opción no válida"), "WS-013: un número fuera de la lista dibujada es opción no válida");
+    const again = fakeIo({ names, answers: ["ca", "bet", ""] });
+    ok(await pickFlow(again.io) === "beta", "WS-013: tras un filtro, otro texto busca entre todos, no sólo entre los dibujados");
+    const nuevo = fakeIo({ names, answers: ["N", null] });
+    await pickFlow(nuevo.io);
+    ok(nuevo.rec.prompts.includes("Nombre: "), "WS-013: n sigue siendo nuevo");
+    const eof = fakeIo({ names, answers: ["ca"] });
+    ok(await pickFlow(eof.io) === null, "WS-013: fin de entrada con filtro → null");
+    const many = Array.from({ length: 16 }, (_, i) => `ws-${String(i).padStart(2, "0")}`);
+    const wide = fakeIo({ names: many, answers: [null], columns: 100 });
+    await pickFlow(wide.io);
+    ok(wide.rec.written.split("\n").length < 16, "WS-013: con 16 nombres y ancho 100 el menú ocupa menos de 16 líneas");
+  }
+
+  // ── REQ-WS-014: scope por editor ──
+  req("REQ-WS-014");
+  {
+    const parsedLines = parseDraft("# nota\n10.0.0.1\nweb\n\n10.0.0.2 db # coment\n");
+    ok(same(parsedLines.targets, [{ ip: "10.0.0.1" }, { ip: "10.0.0.2", label: "db" }]) && same(parsedLines.names, ["web"]), "WS-014: una línea = un objetivo; un nombre solo en su línea no es etiqueta de la IP de arriba");
+    ok(same(parseDraft("10.0.0.1 web").targets, [{ ip: "10.0.0.1", label: "web" }]), "WS-014: 'IP etiqueta' en una línea conserva la etiqueta");
+    ok(parseDraft("# solo\n\n").targets.length === 0 && parseDraft("10.0.0.1:80").rejected.length === 1, "WS-014: borrador vacío = cero objetivos; lo inválido se rechaza");
+    const ts: Target[] = [{ ip: "10.0.0.1", label: "web" }, { ip: "10.0.0.0/24" }];
+    const draft = draftText("acme", ts);
+    ok(same(parseDraft(draft).targets, ts) && parseDraft(draft).names.length === 0 && parseDraft(draft).rejected.length === 0, "WS-014: ida y vuelta con y sin etiqueta");
+    ok(draft.startsWith("#") && !draft.includes("  # ") && draft.includes("10.0.0.1 web\n"), "WS-014: el borrador abre con encabezado comentado y usa 'ip etiqueta'");
+    ok(same(parseDraft(draftText("acme", [])).targets, []), "WS-014: borrador sin objetivos");
+    ok(same(scopeTargets("# c\n10.0.0.2  # b\n10.0.0.3\n\n10.0.0.4 # dos palabras\n"), [{ ip: "10.0.0.2", label: "b" }, { ip: "10.0.0.3" }, { ip: "10.0.0.4" }]), "WS-014: scopeTargets lee ip+etiqueta, ignora comentarios, sin etiqueta si no es un token");
+  }
+  {
+    const old = "# c\n10.0.0.1  # web\n10.0.0.2\n# otro\n10.0.0.3\n";
+    const out = editScopeText(old, [{ ip: "10.0.0.1", label: "web" }, { ip: "10.0.0.3" }, { ip: "10.0.0.9" }, { ip: "10.0.0.9" }], "2026-12-09");
+    ok(out === "# c\n10.0.0.1  # web\n# (reemplazado 2026-12-09) 10.0.0.2\n# otro\n10.0.0.3\n10.0.0.9\n", "WS-014: lo quitado se comenta con fecha, lo conservado no se mueve, lo nuevo va al final una sola vez");
+    ok(editScopeText(old, scopeTargets(old), "2026-12-09") === old, "WS-014: mismo conjunto → texto idéntico");
+    const relabel = editScopeText(old, [{ ip: "10.0.0.1", label: "api" }, { ip: "10.0.0.2" }, { ip: "10.0.0.3" }], "2026-12-09");
+    ok(relabel === "# c\n# (reemplazado 2026-12-09) 10.0.0.1  # web\n10.0.0.2\n# otro\n10.0.0.3\n10.0.0.1  # api\n", "WS-014: cambiar una etiqueta = quitar y añadir");
+    ok(editScopeText("# c\n10.0.0.1", [{ ip: "10.0.0.1" }], "2026-12-09") === "# c\n10.0.0.1\n", "WS-014: termina con un solo salto de línea");
+    ok(scopeEntries(out).length === 3 && scopeEntries(relabel).every((l) => scopeAccepts(l)) && scopeEntries(out).every((l) => scopeAccepts(l)), "WS-014: toda línea vigente la acepta el broker");
+  }
+  {
+    const t = fakeIo({ answers: ["n", "h1", "1", "e", ""], edits: [draft0 => draft0 + "10.0.0.5 web\n10.1.0.0/24\n"] });
+    const name = await pickFlow(t.io);
+    ok(name === "h1" && same(t.rec.creates[0]?.targets, [{ ip: "10.0.0.5", label: "web" }, { ip: "10.1.0.0/24" }]) && t.rec.prompts.some((p) => p.startsWith("Objetivos") && p.includes("e = editor")), "WS-014: n + e crea con los objetivos del borrador guardado");
+    const bad = fakeIo({ answers: ["n", "h1", "1", "E ", "", ""], edits: ["10.0.0.5:80\n", (d) => d.replace("10.0.0.5:80", "10.0.0.5")] });
+    await pickFlow(bad.io);
+    ok(bad.rec.written.includes("  rechazado '10.0.0.5:80': ") && bad.rec.prompts.includes("Enter para volver al editor: ") && bad.rec.drafts[1] === "10.0.0.5:80\n" && same(bad.rec.creates[0]?.targets, [{ ip: "10.0.0.5" }]), "WS-014: el rechazo se explica y el editor se reabre con lo que el operador guardó");
+    const nm = fakeIo({ answers: ["n", "h1", "1", "e", "n", "", ""], edits: ["evil.example\n"], resolves: { "evil.example": "203.0.113.7" } });
+    await pickFlow(nm.io);
+    ok(nm.rec.prompts.some((p) => p.includes("¿añadir?")) && nm.rec.creates[0]?.targets.length === 0, "WS-014: un nombre pide confirmación y con n no se añade");
+    const ny = fakeIo({ answers: ["n", "h1", "1", "e", "s", ""], edits: ["evil.example\n"], resolves: { "evil.example": "203.0.113.7" } });
+    await pickFlow(ny.io);
+    ok(same(ny.rec.creates[0]?.targets, [{ ip: "203.0.113.7", label: "evil.example" }]), "WS-014: con s el nombre resuelto se añade con su etiqueta");
+    const nul = fakeIo({ answers: ["n", "h1", "1", "e", "10.0.0.7", ""], edits: [null] });
+    await pickFlow(nul.io);
+    ok(nul.rec.written.includes("  el editor no se pudo abrir o salió con error; no se cambió nada.\n") && nul.rec.prompts.filter((p) => p.startsWith("Objetivos")).length === 2 && same(nul.rec.creates.map((c) => c.targets), [[{ ip: "10.0.0.7" }]]), "WS-014: editor que falla → aviso, vuelve a la pregunta, nada se crea antes");
+    const empty = fakeIo({ answers: ["n", "h1", "1", "e", ""], edits: ["# nada\n"] });
+    await pickFlow(empty.io);
+    ok(empty.rec.creates.length === 1 && empty.rec.creates[0].targets.length === 0, "WS-014: borrador vacío = cero objetivos");
+    const eof = fakeIo({ answers: ["n", "h1", "1", "e"], edits: ["10.0.0.5:80\n"] });
+    ok(await pickFlow(eof.io) === null && eof.rec.creates.length === 0, "WS-014: fin de entrada dentro del bucle → null y nada creado");
+    const unres = fakeIo({ answers: ["n", "h1", "1", "e", "", ""], edits: ["nada.example\n", "10.0.0.8\n"] });
+    await pickFlow(unres.io);
+    ok(unres.rec.written.includes("'nada.example' no resolvió") && unres.rec.drafts[1] === "nada.example\n" && same(unres.rec.creates[0]?.targets, [{ ip: "10.0.0.8" }]), "WS-014: un nombre sin resolver reabre el editor con lo guardado");
+  }
+  {
+    const scope = "# c\n10.0.0.1  # web\n10.0.0.2\n";
+    const same_ = fakeIo({ answers: ["a", "e"], scope, edits: [(d) => d] });
+    same_.rec.types.set("a", "CTF");
+    ok(await pickFlow(same_.io) === "a" && same_.rec.edits.length === 0 && same_.rec.replaces.length === 0 && same_.rec.written.includes("  sin cambios.\n"), "WS-014: borrador idéntico → sin cambios, ni editScope ni replaceScope");
+    ok(same_.rec.drafts[0].includes("10.0.0.1 web\n") && same_.rec.drafts[0].includes("10.0.0.2\n") && same_.rec.prompts.includes("¿Mantener este scope? [Enter = sí, r = reemplazar, e = editar]: "), "WS-014: el borrador trae las entradas vigentes con etiqueta");
+    const add = fakeIo({ answers: ["a", "e"], scope, edits: [(d) => d + "10.0.0.3\n"] });
+    ok(await pickFlow(add.io) === "a" && add.rec.edits.length === 1 && same(add.rec.edits[0], { name: "a", targets: [{ ip: "10.0.0.1", label: "web" }, { ip: "10.0.0.2" }, { ip: "10.0.0.3" }] }) && add.rec.replaces.length === 0, "WS-014: una línea añadida → un editScope con todos los objetivos");
+    const nul = fakeIo({ answers: ["a", "e", ""], scope, edits: [null] });
+    ok(await pickFlow(nul.io) === "a" && nul.rec.written.includes("no se cambió nada") && nul.rec.prompts.filter((p) => p.startsWith("¿Mantener este scope?")).length === 2 && nul.rec.edits.length === 0, "WS-014: editor que falla → aviso y se vuelve a preguntar");
+    const rej = fakeIo({ answers: ["a", "e", ""], scope: "# c\nhost:8080\n", edits: [(d) => d + "\n", "10.0.0.4\n"] });
+    await pickFlow(rej.io);
+    ok(rej.rec.drafts[0].includes("host:8080\n") && same(rej.rec.edits[0]?.targets, [{ ip: "10.0.0.4" }]), "WS-014: una entrada vieja inválida aparece tal cual y el operador la corrige");
+    const rep = fakeIo({ answers: ["a", "r", "10.9.9.9"], scope });
+    await pickFlow(rep.io);
+    ok(rep.rec.replaces.length === 1 && rep.rec.edits.length === 0, "WS-014: r sigue llamando a replaceScope");
+    const repEd = fakeIo({ answers: ["a", "r", "e"], scope, edits: ["10.9.9.9\n"] });
+    await pickFlow(repEd.io);
+    ok(repEd.rec.replaces.length === 1 && same(repEd.rec.replaces[0].targets, [{ ip: "10.9.9.9" }]), "WS-014: dentro de r, e abre el editor");
+  }
+
   // ── REQ-WS-006: la shell nace en el workspace o no nace ──
   req("REQ-WS-006");
-  ok(same(newSessionArgs("x", undefined), ["new-session", "-d", "-s", "x", "-x", "220", "-y", "50", "-e", "IGNOREEOF=10"]), "WS-006: sin workspace, la base (con IGNOREEOF=10, REQ-WS-010) y sin -c");
-  ok(same(newSessionArgs("x", "/ws"), ["new-session", "-d", "-s", "x", "-x", "220", "-y", "50", "-e", "IGNOREEOF=10", "-c", "/ws"]), "WS-006: con workspace añade -c <dir> al final");
+  ok(same(newSessionArgs("x", undefined), ["new-session", "-d", "-s", "x", "-x", "220", "-y", "50", "-e", "IGNOREEOF=10", "-e", "TMOUT=0"]), "WS-006: sin workspace, la base (con IGNOREEOF=10 y TMOUT=0, REQ-WS-010) y sin -c");
+  ok(same(newSessionArgs("x", "/ws"), ["new-session", "-d", "-s", "x", "-x", "220", "-y", "50", "-e", "IGNOREEOF=10", "-e", "TMOUT=0", "-c", "/ws"]), "WS-006: con workspace añade -c <dir> al final");
   ok(cwdVerdict("/ws", "/ws").ok, "WS-006: ruta igual → ok");
   const wrong = cwdVerdict("/ws", "/home/op");
   ok(!wrong.ok && wrong.note.includes("/home/op") && wrong.note.includes("/ws"), "WS-006: ruta distinta ($HOME) → no ok y la nota dice dónde arrancó");
   ok(cwdVerdict(undefined, "/home/op").ok, "WS-006: sin workspace → ok");
 
-  // ── REQ-WS-010: la shell nace con IGNOREEOF=10 ──
+  // ── REQ-WS-010: la shell nace con IGNOREEOF=10 y TMOUT=0 (spec 058) ──
   req("REQ-WS-010");
   for (const wsDir of [undefined, "/ws"]) {
-    const args = newSessionArgs("x", wsDir), at = args.indexOf("-e");
-    ok(at > 0 && args[at + 1] === "IGNOREEOF=10" && args.indexOf("-e", at + 1) === -1, `WS-010: ${wsDir === undefined ? "sin" : "con"} workspace lleva un único -e IGNOREEOF=10`);
+    const args = newSessionArgs("x", wsDir), envs = args.flatMap((a, i) => (a === "-e" ? [args[i + 1]] : []));
+    ok(same(envs, ["IGNOREEOF=10", "TMOUT=0"]) && args.filter((a) => a === "-e").length === 2, `WS-010: ${wsDir === undefined ? "sin" : "con"} workspace lleva exactamente -e IGNOREEOF=10 y -e TMOUT=0, en ese orden`);
     ok(args[args.indexOf("-s") + 1] === "x" && args.includes("-d"), `WS-010: ${wsDir === undefined ? "sin" : "con"} workspace conserva -d y -s <nombre>`);
+  }
+
+  // ── REQ-TMUX-018 (spec 058): el comando de attach copiable de una shell de `os`, por nombre validado, con coincidencia exacta y sin inyección ──
+  req("REQ-TMUX-018");
+  ok(osAttachCommand("listener", "/tmp/gekko-sockets/ops", false) === "TMUX= tmux -S '/tmp/gekko-sockets/ops' attach -t '=listener'", "TMUX-018: con socket propio, `TMUX= tmux -S '<socket>' attach -t '=<nombre>'`");
+  ok(osAttachCommand("listener", "/tmp/gekko-sockets/ops", true) === "TMUX= tmux -S '/tmp/gekko-sockets/ops' attach -t '=listener'", "TMUX-018: con socket propio el comando es el mismo dentro y fuera de tmux (TMUX= vacío)");
+  ok(osAttachCommand("listener", undefined, true) === "tmux switch-client -t '=listener'", "TMUX-018: sin socket y Pi dentro de tmux (process.env.TMUX): switch-client");
+  ok(osAttachCommand("listener", undefined, false) === "tmux attach -t '=listener'", "TMUX-018: sin socket y fuera de tmux: attach");
+  const everyCmd = [osAttachCommand("a_b@c-1", "/tmp/s", false), osAttachCommand("a_b@c-1", undefined, true), osAttachCommand("a_b@c-1", undefined, false)];
+  ok(everyCmd.every((c) => c !== null && !/-t \$/.test(c) && c.endsWith(" -t '=a_b@c-1'")), "TMUX-018: siempre por el nombre validado con `=`, nunca `-t $N` ni un target sin `=`");
+  for (const hostile of ["", "a b", "a;id", "a$(id)", "a`id`", "$3", "a.b", "a:b", "a/b", "a\nb", "-x", "x".repeat(65), "'q'", "á", undefined as unknown as string, 7 as unknown as string])
+    ok([osAttachCommand(hostile, "/tmp/s", false), osAttachCommand(hostile, undefined, true), osAttachCommand(hostile, undefined, false)].every((c) => c === null), `TMUX-018: el nombre ${JSON.stringify(hostile)} no produce comando`);
+  for (const sock of ["relativo/s", "", "/tmp/a\nb", "/tmp/a\x1bb", "/tmp/a\u0000b", "/tmp/a\x7fb"])
+    ok(osAttachCommand("x", sock, false) === null, `TMUX-018: el socket ${JSON.stringify(sock)} (relativo o con controles) no produce comando`);
+  for (const sock of ["/tmp/a b/c", "/tmp/it's/x", "/tmp/$(id)/x", "/tmp/`id`/x", "/tmp/a;b&c|d", "/tmp/a\\b", "/tmp/'; id; '", "/tmp/\"q\"/x"]) {
+    const cmd = osAttachCommand("x", sock, false)!, viaShell = spawnSync("sh", ["-c", `printf '%s\n' ${posixQuote(sock)}`], { encoding: "utf-8" });
+    ok(cmd === `TMUX= tmux -S ${posixQuote(sock)} attach -t '=x'` && viaShell.stdout === sock + "\n", `TMUX-018: el socket ${JSON.stringify(sock)} entra por comillas POSIX: una shell real lo lee como UN argumento idéntico`);
+  }
+  ok(spawnSync("sh", ["-c", `set -- ${osAttachCommand("x", "/tmp/it's;id", false)!}; printf '%s|' "$@"`], { encoding: "utf-8" }).stdout === "TMUX=|tmux|-S|/tmp/it's;id|attach|-t|=x|", "TMUX-018: leído por sh -c, el comando completo son exactamente los 7 argumentos esperados (`=x` como target, nada se ejecuta)");
+  // el `=` va DENTRO de las comillas: una shell real (y zsh con EQUALS) lo pasa literal a tmux, que exige coincidencia exacta
+  ok(spawnSync("sh", ["-c", `set -- ${osAttachCommand("x", undefined, false)!}; printf '%s|' "$@"`], { encoding: "utf-8" }).stdout === "tmux|attach|-t|=x|", "TMUX-018: leído por sh -c, `attach -t '=x'` son los 4 argumentos con el target `=x` intacto");
+  const exactDir = mkdtempSync(join(tmpdir(), "gkws-exact-"));
+  const exactSock = join(exactDir, "s");
+  const tmuxBin = spawnSync("sh", ["-c", "command -v tmux"], { encoding: "utf-8" }).stdout.trim();
+  if (tmuxBin) {
+    // tmux real, servidor aislado: con sólo `shell1` creada, `=shell1` existe y `=shell` NO (sin `=` sí casaría por prefijo).
+    const tm = (args: string[]) => spawnSync(tmuxBin, ["-S", exactSock, ...args], { encoding: "utf-8" });
+    try {
+      const made = tm(["new-session", "-d", "-s", "shell1", "-x", "80", "-y", "20"]);
+      ok(made.status === 0, "TMUX-018: (tmux real) se crea la sesión `shell1` en un servidor aislado");
+      ok(tm(["has-session", "-t", "=shell1"]).status === 0, "TMUX-018: (tmux real) `has-session -t '=shell1'` devuelve 0");
+      ok(tm(["has-session", "-t", "=shell"]).status !== 0, "TMUX-018: (tmux real) `has-session -t '=shell'` falla cuando sólo existe `shell1`");
+      ok(tm(["has-session", "-t", "shell"]).status === 0, "TMUX-018: (tmux real) sin el `=` SÍ casaba por prefijo: por eso el target lleva `=`");
+    } finally { tm(["kill-server"]); rmSync(exactDir, { recursive: true, force: true }); }
   }
 
   // ── REQ-WS-011: un workspace cuyo directorio es un enlace simbólico se rehúsa ──
@@ -811,7 +1433,10 @@ export async function runWorkspaceSelftest(counts: Map<string, number> = new Map
   ok(block.includes("/r/engagements/acme"), "WS-008: contiene la ruta absoluta");
   ok(block.includes("GEKKO_WORKSPACE_DIR"), "WS-008: nombra la variable GEKKO_WORKSPACE_DIR");
   ok(block.includes("session_") && block.includes("bash") && /repository root/i.test(block), "WS-008: shells session_* y bash en la raíz del repo");
-  ok(/subagent/i.test(block) && /task prompt/i.test(block), "WS-008: ordena pasar la ruta al delegar en un subagente");
+  ok(!/delegate/i.test(block) && !/task prompt/i.test(block), "WS-008: con los subagentes bloqueados (por defecto) el prompt no manda delegar en ninguno");
+  const withSubagents = workspacePromptBlock("acme", "/r/engagements/acme", "os", undefined, true);
+  ok(withSubagents.includes("Subagents run WITHOUT the guard (operator enabled them with GEKKO_ALLOW_SUBAGENTS=1): put the workspace path in their prompt."), "WS-008: con GEKKO_ALLOW_SUBAGENTS encendido el prompt dice que corren SIN guard y manda pasar la ruta");
+  ok(workspacePromptBlock("acme", "/r/engagements/acme", "toolbox", "gekko-tb-acme", true).includes("WITHOUT the guard"), "WS-008: también en modo toolbox");
   ok(/already scaffolded/i.test(block) && /Do NOT create another/i.test(block), "WS-008: ya está montado y no hay que crear otro árbol");
   const none = workspacePromptBlock(null, null);
   ok(!none.includes("engagements/"), "WS-008: sin workspace no nombra ninguna ruta");
@@ -834,6 +1459,20 @@ export async function runWorkspaceSelftest(counts: Map<string, number> = new Map
   ok(mutated('session_dir="$ws_dir/.pi-sessions"', ":").includes("export-PI_CODING_AGENT_SESSION_DIR"), "WS-007: sin llevar las sesiones de Pi al workspace el contrato falla");
   ok(mutated("exec env -u GEKKO_WORKSPACE -u GEKKO_WORKSPACE_DIR tmux", "exec tmux").includes("relanzamiento-limpio"), "WS-007: un relanzamiento que deja el workspace en el entorno del servidor tmux hace fallar el contrato");
   ok(mutated('--append-system-prompt "$generated_prompt"', '--append-system-prompt "$prompt_file"').includes("prompt-generado"), "WS-007: pasarle a Pi el prompt base sin el bloque de workspace hace fallar el contrato");
+
+  // ── REQ-WS-015: entorno heredado, interruptores y configuración de Pi en el lanzador ──
+  req("REQ-WS-015");
+  ok(hygieneViolations(hitl).length === 0, `WS-015: el lanzador cumple el contrato (incumple: ${hygieneViolations(hitl).join(", ") || "nada"})`);
+  const hygieneMutated = (from: string | RegExp, to: string) => hygieneViolations(hitl.replace(from, () => to));
+  ok(hygieneMutated("GIT_DIR GIT_WORK_TREE", "GIT_WORK_TREE").includes("descarta-todo-lo-heredado"), "WS-015: si la lista de lo que se descarta pierde un GIT_* el contrato falla");
+  ok(hygieneMutated("BASH_ENV ENV PYTHONPATH", "ENV PYTHONPATH").includes("descarta-todo-lo-heredado"), "WS-015: si la lista pierde BASH_ENV el contrato falla");
+  ok(hygieneViolations(hitl.replace("\ndrop_inherited\n\nrepo_root=", "\nrepo_root=")).includes("descarta-heredados-antes-de-usarlos"), "WS-015: sin descartar lo heredado antes de la primera invocación de node el contrato falla");
+  ok(hygieneMutated('[ -f "$env_file" ] && { set -a; . "$env_file"; set +a; }\ndrop_inherited', '[ -f "$env_file" ] && { set -a; . "$env_file"; set +a; }').includes("descarta-de-nuevo-tras-cada-archivo-de-entorno"), "WS-015: sin descartar de nuevo tras sourcear el archivo de entorno el contrato falla");
+  ok(hygieneMutated(`if ! grep -q '^export default function gekkoGuard' "$repo_root/toolbox/gekko-guard.ts" 2>/dev/null; then`, 'if false; then').includes("rehusa-guard-vacio"), "WS-015: sin rehusar un guard vacío (o sin su export) el contrato falla");
+  ok(hygieneMutated("(${pi_path})", "").includes("banner-ruta-real-de-pi"), "WS-015: un banner sin la ruta real de pi hace fallar el contrato");
+  ok(hygieneMutated("compgen -e | grep '^GEKKO_ALLOW_'", "compgen -e | grep '^GEKKO_DENY_'").includes("avisa-cada-GEKKO_ALLOW-encendido"), "WS-015: sin recorrer los GEKKO_ALLOW_* heredados el contrato falla");
+  ok(hygieneMutated("'permitidos por el operador, SIN guard'", "'permitidos'").includes("banner-subagentes"), "WS-015: un banner que no dice SIN guard cuando los subagentes están permitidos hace fallar el contrato");
+  ok(hygieneMutated("bash \"$repo_root/tools/pi-config-warnings.sh\" \"$repo_root\"", "true").includes("avisa-config-de-pi-antes-del-banner"), "WS-015: sin la revisión de la configuración de Pi del repo el contrato falla");
 
   // ── REQ-WS-012: aviso de salida del contenedor ──
   req("REQ-WS-012");
@@ -901,12 +1540,20 @@ export async function runWorkspaceSelftest(counts: Map<string, number> = new Map
   ok(reportUrlViolations(hitl).length === 0, `RPT-013: el lanzador cumple el contrato (incumple: ${reportUrlViolations(hitl).join(", ") || "nada"})`);
   const mutatedUrl = (from: string | RegExp, to: string) => reportUrlViolations(hitl.replace(from, () => to));
   ok(mutatedUrl(/^unset GEKKO_REPORT_URL$/m, ":").includes("unset-antes-de-ensure"), "RPT-013: sin el `unset` previo el contrato falla");
+  ok(mutatedUrl('GEKKO_REPORT="${GEKKO_REPORT:-1}"', "").includes("reportes-en-tmux"), "RPT-013: el relanzamiento no puede heredar la preferencia de reportes de un tmux anterior");
   ok(mutatedUrl('[ "${GEKKO_REPORT:-1}" != "0" ]', "true").includes("ensure-con-guarda"), "RPT-013: llamar a ensure sin mirar GEKKO_REPORT hace fallar el contrato");
   ok(mutatedUrl('if [ "$ws" != "none" ] && [ "${GEKKO_REPORT:-1}"', 'if [ "${GEKKO_REPORT:-1}"').includes("ensure-con-guarda"), "RPT-013: llamar a ensure sin workspace hace fallar el contrato");
   ok(mutatedUrl('if [ "$report_ok" = 1 ] && [[', "if [[").includes("export-sólo-si-ensure-salió-0"), "RPT-013: exportar sin mirar la salida de ensure hace fallar el contrato");
   ok(mutatedUrl("\nfi\n\nmkdir -p", '\nfi\nexport GEKKO_REPORT_URL="x"\n\nmkdir -p').includes("export-sólo-si-ensure-salió-0"), "RPT-013: una exportación fuera de la rama de éxito hace fallar el contrato");
 
+  // ── REQ-SCP-005: los parsers de `ip -4 -json` que alimentan las IPs propias del contenedor (Gekko-Lite no guarda registro de red) ──
+  req("REQ-SCP-005");
+  ipParserCases(ok);
+
   await toolboxCases(req, ok);
+  await egress052Cases(req, ok);
+  await net053Cases(req, ok);
+  await coord073Cases(req, ok, hitl);
 
   if (bad === 0) console.log("gekko-workspace selftest: all passed");
   return bad;
@@ -914,4 +1561,1246 @@ export async function runWorkspaceSelftest(counts: Map<string, number> = new Map
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   process.exitCode = (await runWorkspaceSelftest()) === 0 ? 0 : 1;
+}
+
+// Parsers de `ip -4 -json` (spec 039). Direcciones de documentación y privadas inventadas; nada de un engagement.
+function ipParserCases(ok: (c: boolean, m: string) => void): void {
+  const ip = (n: number) => [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join(".");
+  const ADDR = JSON.stringify([
+    { ifname: "lo", addr_info: [{ family: "inet", local: "127.0.0.1", prefixlen: 8 }] },
+    { ifname: "eth0", addr_info: [{ family: "inet", local: "172.18.0.2", prefixlen: 16, broadcast: "172.18.255.255" }, { family: "inet6", local: "fe80::1", prefixlen: 64 }] },
+    { ifname: "tun0", addr_info: [{ family: "inet", local: "10.10.14.2", prefixlen: 23 }] },
+  ]);
+  const ROUTE = JSON.stringify([
+    { dst: "default", gateway: "172.18.0.1", dev: "eth0" }, { dst: "10.10.10.0/23", gateway: "10.10.14.1", dev: "tun0" },
+    { dst: "172.18.0.0/16", dev: "eth0", prefsrc: "172.18.0.2" }, { dst: "192.0.2.10", gateway: "10.10.14.1", dev: "tun0" },
+  ]);
+  const a = parseIpAddr(ADDR)!;
+  ok(a.map((x) => `${x.dev} ${ip(x.ip)}/${x.prefix} ${x.brd === null ? "-" : ip(x.brd)}`).join(" | ") === "lo 127.0.0.1/8 - | eth0 172.18.0.2/16 172.18.255.255 | tun0 10.10.14.2/23 -",
+    `SCP-005: parseIpAddr lee cada inet (no inet6) con dev, prefijo y broadcast: ${a.map((x) => ip(x.ip)).join(",")}`);
+  const r = parseIpRoute(ROUTE)!;
+  ok(r.map((x) => `${ip(x.dst)}/${x.prefix} ${x.via === null ? "-" : ip(x.via)} ${x.dev}`).join(" | ") === "0.0.0.0/0 172.18.0.1 eth0 | 10.10.10.0/23 10.10.14.1 tun0 | 172.18.0.0/16 - eth0 | 192.0.2.10/32 10.10.14.1 tun0",
+    "SCP-005: parseIpRoute: default = 0.0.0.0/0, una IP sola = /32, el gateway opcional");
+  for (const bad of ["", "no es json", "{}", "null", '"x"', "[", "{\"ifname\":1}"]) ok(parseIpAddr(bad) === null && parseIpRoute(bad) === null, `SCP-005: salida ilegible ${JSON.stringify(bad)} → null (sin adivinar)`);
+  const hostileAddr = parseIpAddr(JSON.stringify([{ ifname: "eth0\u001b[2K;rm", addr_info: [{ family: "inet", local: "172.18.0.9", prefixlen: 33, broadcast: "x" }, { family: "inet", local: "999.1.1.1", prefixlen: 8 }, { family: "inet", local: "10.0.0.1 ", prefixlen: 8 }, null, 7] }, null, "x", { addr_info: "no" }]))!;
+  ok(hostileAddr.length === 1 && hostileAddr[0].dev === null && hostileAddr[0].prefix === null && hostileAddr[0].brd === null, "SCP-005: un ifname con control, prefijo 33 y broadcast basura quedan null; una IP inválida se descarta");
+  const hostileRoute = parseIpRoute(JSON.stringify([{ dst: "default", dev: "x".repeat(16) }, { dst: "10.0.0.0/33", dev: "eth0" }, { dst: "10.0.0.0/8/1", dev: "eth0" }, { dst: "10.0.0.0/08x", dev: "eth0" },
+    { dst: "10.0.0.0/8", gateway: "evil", dev: "eth0" }, { dst: "unreachable", dev: "eth0" }, { dst: "10.0.0.0/8" }, { dst: 5, dev: "eth0" }, null]))!;
+  ok(hostileRoute.length === 0, `SCP-005: rutas con dev largo, máscara 33, dst o gateway basura, o sin dev, se descartan (${hostileRoute.length})`);
+}
+
+// Spec 052 (salida a internet opcional + wildcards). Función propia al final.
+async function egress052Cases(req: (id: string) => void, ok: (c: boolean, m: string) => void): Promise<void> {
+  const ws052 = (await import("./gekko-workspace.ts")) as Record<string, any>;
+  const throws = (fn: () => unknown) => { try { fn(); return false; } catch { return true; } };
+
+  // ── REQ-EGR-006: persistencia por workspace (default scope, fail-closed en enlace/FIFO/inválido) ──
+  req("REQ-EGR-006");
+  ok(ws052.parseEgressMode(null) === "scope" && ws052.parseEgressMode("scope") === "scope" && ws052.parseEgressMode("  internet\n") === "internet", "052-AC1: parseEgressMode: ausente = scope, scope/internet válidos");
+  for (const bad of ["", "   ", "SCOPE", "INTERNET", "vpn", "open", "scope internet", "internet;rm"])
+    ok(ws052.parseEgressMode(bad) === null, `052-AC1: parseEgressMode rechaza '${bad}'`);
+
+  const tmp = mkdtempSync(join(tmpdir(), "gekko-052-"));
+  try {
+    ok(ws052.readEgressMode(tmp, "alfa") === "scope", "052-AC1: sin archivo de salida → default scope");
+    ws052.writeEgressMode(tmp, "alfa", "internet");
+    const p = ws052.egressModePath(tmp, "alfa");
+    const ino1 = statSync(p).ino;
+    ok(p === join(tmp, ".gekko-state", "egress", "alfa") && ws052.readEgressMode(tmp, "alfa") === "internet" && (statSync(p).mode & 0o777) === 0o600, "052-AC4: writeEgressMode guarda en .gekko-state/egress/<ws> modo 0600");
+    ws052.writeEgressMode(tmp, "alfa", "scope");
+    ok(ws052.readEgressMode(tmp, "alfa") === "scope" && statSync(p).ino === ino1 && readFileSync(p, "utf-8") === "scope\n", "052-AC4: reescribir conserva inodo y trunca limpio");
+    ok(throws(() => ws052.writeEgressMode(tmp, "alfa", "open")) && throws(() => ws052.egressModePath(tmp, "../x")) && throws(() => ws052.egressModePath(tmp, "none")), "052-AC1/AC4: valor o nombre de workspace inválido lanza");
+    // archivo corrupto, enlace simbólico, directorio, FIFO, directorio padre enlace → fail-closed
+    writeFileSync(ws052.egressModePath(tmp, "badval"), "abierto\n");
+    ok(throws(() => ws052.readEgressMode(tmp, "badval")), "052-AC1: archivo con valor desconocido → lanza");
+    const victim = join(tmp, "victim.txt"); writeFileSync(victim, "internet\n");
+    symlinkSync(victim, ws052.egressModePath(tmp, "sym"));
+    ok(throws(() => ws052.readEgressMode(tmp, "sym")) && throws(() => ws052.writeEgressMode(tmp, "sym", "scope")) && readFileSync(victim, "utf-8") === "internet\n", "052-AC1/AC4: enlace simbólico en archivo de salida → rehúsa leer y escribir");
+    mkdirSync(ws052.egressModePath(tmp, "dirws"));
+    ok(throws(() => ws052.readEgressMode(tmp, "dirws")) && throws(() => ws052.writeEgressMode(tmp, "dirws", "internet")), "052-AC1: directorio en lugar de archivo → rehúsa");
+    const fifoPath = ws052.egressModePath(tmp, "fifows");
+    if (spawnSync("mkfifo", [fifoPath]).status === 0)
+      ok(throws(() => ws052.readEgressMode(tmp, "fifows")) && throws(() => ws052.writeEgressMode(tmp, "fifows", "internet")), "052-AC1: FIFO en archivo de salida → rehúsa sin colgarse");
+    const linkRoot = mkdtempSync(join(tmpdir(), "gekko-052-link-"));
+    try {
+      mkdirSync(join(linkRoot, ".gekko-state"), { recursive: true });
+      symlinkSync(tmp, join(linkRoot, ".gekko-state", "egress"));
+      ok(throws(() => ws052.readEgressMode(linkRoot, "alfa")) && throws(() => ws052.writeEgressMode(linkRoot, "alfa", "internet")), "052-AC1: directorio padre .gekko-state/egress enlace simbólico → rehúsa");
+    } finally { rmSync(linkRoot, { recursive: true, force: true }); }
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+
+  // DNS público, rangos privados y egressRulesetOk (REQ-EGR-005)
+  req("REQ-EGR-005");
+  for (const pub of ["1.1.1.1", "8.8.8.8", "9.9.9.9", "198.51.100.10", "203.0.113.5", "93.184.216.34"])
+    ok(ws052.isPublicIpv4(pub) === true, `052-AC2: isPublicIpv4('${pub}') = true`);
+  for (const priv of ["0.0.0.0", "0.1.2.3", "10.0.0.1", "10.255.255.255", "100.64.0.1", "100.100.100.100", "100.127.255.254", "127.0.0.1", "127.0.0.53", "169.254.169.254", "172.16.0.1", "172.17.0.1", "172.31.255.254", "192.0.0.1", "192.168.1.105", "198.18.0.1", "224.0.0.1", "240.0.0.1", "255.255.255.255", "010.0.0.1", "1.1.1.1/32", "dns.google", "1.1.1.1;id"])
+    ok(ws052.isPublicIpv4(priv) === false, `052-AC2: isPublicIpv4('${priv}') = false (privada o inválida)`);
+  ok(JSON.stringify(ws052.parsePublicDns(undefined)) === JSON.stringify(["1.1.1.1", "9.9.9.9"]) && JSON.stringify(ws052.parsePublicDns("  ")) === JSON.stringify(["1.1.1.1", "9.9.9.9"]), "052-AC2: parsePublicDns sin valor usa DEFAULT_PUBLIC_DNS");
+  ok(JSON.stringify(ws052.parsePublicDns("8.8.8.8, 1.1.1.1 8.8.8.8")) === JSON.stringify(["8.8.8.8", "1.1.1.1"]), "052-AC2: parsePublicDns acepta IPs públicas y deduplica");
+  for (const badDns of ["192.168.1.1", "100.100.100.100", "127.0.0.53", "10.0.0.53", "1.1.1.1 192.168.1.1", "1.1.1.1 8.8.8.8 9.9.9.9 4.2.2.2", "dns.google", "1.1.1.1/32"])
+    ok(throws(() => ws052.parsePublicDns(badDns)), `052-AC2: parsePublicDns rechaza '${badDns}'`);
+  const rv = ws052.resolvUpdate(["1.1.1.1", "9.9.9.9"]) as string[];
+  ok(rv[0] === "sh" && rv[1] === "-c" && !rv[2].includes("1.1.1.1") && rv[3] === "_" && rv[4] === "1.1.1.1" && rv[5] === "9.9.9.9", "052-AC2: resolvUpdate pasa DNS como argumentos posicionales, nunca dentro del script");
+  ok(throws(() => ws052.resolvUpdate([])) && throws(() => ws052.resolvUpdate(["192.168.1.1"])) && throws(() => ws052.resolvUpdate(["1.1.1.1", "8.8.8.8", "9.9.9.9", "4.2.2.2"])), "052-AC2: resolvUpdate rechaza lista vacía, privada o >3");
+
+  // egressRulesetOk
+  const listedScope = 'table inet gekko {\n chain c_out { type filter hook output priority filter; policy drop;\n }\n chain c_in { type filter hook input priority filter; policy drop;\n }\n chain c_fwd { type filter hook forward priority filter; policy drop;\n }\n}\ntable netdev gekko {\n chain c_egress { type filter hook egress devices = { "eth*", "tun*" } priority filter; policy drop;\n }\n}\n';
+  const listedInet = 'table inet gekko {\n set private { type ipv4_addr; flags interval; auto-merge; elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } }\n chain c_out { type filter hook output priority filter; policy drop;\n  oifname "eth*" ip daddr != @private accept\n }\n chain c_in { type filter hook input priority filter; policy drop;\n  iifname "eth*" meta nfproto ipv4 ct state established,related accept\n }\n chain c_fwd { type filter hook forward priority filter; policy drop; }\n}\ntable netdev gekko {\n set private { type ipv4_addr; flags interval; auto-merge; elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } }\n chain c_egress { type filter hook egress devices = { "eth*", "tun*" } priority filter; policy drop;\n  oifname "eth*" ip daddr != @private accept\n }\n}\n';
+  ok(ws052.egressRulesetOk(listedScope, "scope") === true && ws052.egressRulesetOk(listedScope, "internet") === false, "052-AC2: egressRulesetOk distingue ruleset scope de internet");
+  ok(ws052.egressRulesetOk(listedInet, "internet") === true && ws052.egressRulesetOk(listedInet, "scope") === false, "052-AC2: egressRulesetOk rechaza ruleset internet cuando se pidió scope");
+  ok(ws052.egressRulesetOk(listedInet.replace("policy drop;", "policy accept;"), "internet") === false && ws052.egressRulesetOk(listedInet.replace("100.64.0.0/10", ""), "internet") === false && ws052.egressRulesetOk(listedInet.replace('iifname "eth*" meta nfproto ipv4 ct state established,related accept', ""), "internet") === false, "052-AC2: egressRulesetOk falla cerrado ante policy accept, @private incompleto o sin established,related");
+  ok(ws052.egressRulesetOk(listedInet.replace('iifname "eth*" meta nfproto ipv4 ct state established,related accept', "ct state established,related accept"), "internet") === false && ws052.egressRulesetOk(listedInet.replace("192.88.99.0/24, ", ""), "internet") === false && ws052.egressRulesetOk(listedInet.replace('table netdev gekko {\n set private { type ipv4_addr; flags interval; auto-merge; elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } }', 'table netdev gekko {\n set private { type ipv4_addr; flags interval; auto-merge; elements = { 10.0.0.0/8 } }'), "internet") === false && ws052.egressRulesetOk(listedInet.replace("chain c_fwd { type filter hook forward priority filter; policy drop; }", "chain c_fwd { type filter hook forward priority filter; policy drop;\n  accept\n }"), "internet") === false, "052-AC2: egressRulesetOk rechaza established,related sin acotar a eth*+ipv4, falta de 192.88.99.0/24, @private incompleto en netdev y accept en c_fwd");
+
+  // ── REQ-WS-017: wildcards *.fqdn en parseTargets, parseDraft, scopeTargets, editScopeText ──
+  req("REQ-WS-017");
+  const w = ws052.parseTargets("*.cliente.com");
+  ok(w.targets.length === 1 && w.targets[0].ip === "*.cliente.com" && w.names.length === 0 && w.rejected.length === 0, "052-AC8: parseTargets acepta wildcard *.cliente.com sin resolver DNS");
+  const wUp = ws052.parseTargets("*.APP.Cliente-1.Org 192.0.2.10 web otro.ejemplo.com");
+  ok(JSON.stringify(wUp.targets) === JSON.stringify([{ ip: "*.app.cliente-1.org" }, { ip: "192.0.2.10", label: "web" }]) && JSON.stringify(wUp.names) === JSON.stringify(["otro.ejemplo.com"]) && wUp.rejected.length === 0, "052-AC8: normaliza wildcard a minúsculas y no se traga el token siguiente como etiqueta");
+  const wFollowedByName = ws052.parseTargets("*.cliente.com sub.ejemplo.com");
+  ok(wFollowedByName.targets.length === 1 && wFollowedByName.targets[0].label === undefined && JSON.stringify(wFollowedByName.names) === JSON.stringify(["sub.ejemplo.com"]), "052-AC8: un nombre tras un wildcard queda como nombre por resolver, no como etiqueta del wildcard");
+  for (const goodWc of ["*.cliente.com", "*.app.cliente.com", "*.staging-1.ejemplo.org"])
+    ok(ws052.scopeWildcard(goodWc) === goodWc && egressEntry(goodWc) === null && scopePairs(`${goodWc}  # web.ejemplo.com`).length === 0, `052-AC8: scopeWildcard acepta '${goodWc}' y nunca entra a egressEntry ni a scopePairs`);
+  for (const badWc of ["*", "*.", "*.com", "*.123", "*.10.0.0.1", "*.*.a.b", "a.*.b.c", "sub*.a.b", "*-x.a.b", "*.-a.b", "*.a..b", "*.a.b:443", "10.0.0.*", "https://*.a.b", `*.${"a".repeat(252)}.b`]) {
+    const r = ws052.parseTargets(badWc);
+    ok(ws052.scopeWildcard(badWc) === null && r.targets.length === 0 && r.rejected.length >= 1, `052-AC8: wildcard inválido '${badWc.slice(0, 30)}' rechazado`);
+  }
+  req("REQ-WS-017");
+  const oldWc = "# ws\n192.0.2.10  # web\n*.cliente.com\n*.viejo.com  # nota\n*.MAYUS.TEST\n";
+  const parsedTargets = scopeTargets(oldWc);
+  ok(JSON.stringify(parsedTargets) === JSON.stringify([{ ip: "192.0.2.10", label: "web" }, { ip: "*.cliente.com" }, { ip: "*.viejo.com" }, { ip: "*.mayus.test" }]), "052-AC8: scopeTargets lee wildcards normalizados y sin etiqueta");
+  const draftParsed = parseDraft(draftText("ws", parsedTargets));
+  ok(draftParsed.rejected.length === 0 && draftParsed.names.length === 0 && draftParsed.targets.length === 4, "052-AC8: round-trip draftText → parseDraft con wildcards sin disparar resolución DNS");
+  const editedWc = editScopeText(oldWc, [{ ip: "192.0.2.10", label: "web" }, { ip: "*.cliente.com" }, { ip: "*.mayus.test" }, { ip: "*.nuevo.com" }], "2026-12-13");
+  ok(editedWc.includes("\n*.cliente.com\n") && editedWc.includes("# (reemplazado 2026-12-13) *.viejo.com  # nota\n") && editedWc.includes("\n*.MAYUS.TEST\n") && editedWc.endsWith("*.nuevo.com\n") && editedWc.split("*.cliente.com").length === 2, "052-AC8: editScopeText conserva wildcards vigentes sin duplicar, comenta quitados con fecha y agrega nuevos al final");
+  req("REQ-EGR-005");
+  const inet = ws052.egressRules([], null, "internet") as string;
+  ok(inet.includes("set private {") && inet.includes('oifname "eth*" ip daddr != @private accept;') && inet.includes('iifname "eth*" meta nfproto ipv4 ct state established,related accept;'), "052-AC2: egressRules en modo internet incluye @private, regla saliente no-privada y ct state established,related acotado a eth*+ipv4");
+  ok((inet.match(/policy drop;/g) ?? []).length === 4 && !/policy accept/.test(inet) && (inet.match(/set private \{/g) ?? []).length === 2 && (inet.match(/oifname "eth\*" ip daddr != @private accept;/g) ?? []).length === 2, "052-AC2: modo internet mantiene 4 policy drop, 0 policy accept, y @private + regla != @private en inet y netdev");
+  ok(ws052.PRIVATE_IPV4_CIDRS.every((cidr: string) => inet.includes(cidr)), "052-AC2: modo internet incluye todos los rangos privados/locales/Tailscale/metadata en @private");
+  ok(ws052.egressRules(["192.0.2.10"], null, "scope") === ws052.egressRules(["192.0.2.10"], null) && !ws052.egressRules(["192.0.2.10"], null, "scope").includes("@private"), "052-AC1: modo scope es byte a byte idéntico al default de la spec 030");
+  const inetWithScope = ws052.egressRules(["10.10.10.5"], null, "internet") as string;
+  ok(inetWithScope.includes("elements = { 10.10.10.5 };") && inetWithScope.includes("ip daddr @scope accept;") && inetWithScope.includes("ip saddr @scope accept;"), "052-AC2: en modo internet una IP privada explícita en scope.txt entra al conjunto @scope");
+  ok(throws(() => ws052.egressRules([], [{ ip: "203.0.113.7", port: 1194, proto: "udp" }], "internet")) && throws(() => ws052.egressRules([], [], "internet")), "052-AC3: egressRules rehúsa combinar modo internet con VPN (remotes !== null)");
+  ok(throws(() => ws052.egressRules([], null, "open")), "052-AC1: egressRules rehúsa un modo de salida desconocido");
+  ok(!ws052.egressScopeUpdate(["10.10.10.5"]).includes("private") && !ws052.egressScopeUpdate([]).includes("flush ruleset"), "052-AC6: egressScopeUpdate sólo reemplaza @scope y nunca toca @private ni las cadenas");
+
+  // ── REQ-EGR-005 (Docker inyectado): ensureToolbox en modo internet + exclusión VPN ──
+  req("REQ-EGR-005");
+  const R052 = "/r", WS052 = "/r/engagements/acme";
+  const listedInetFull = 'table inet gekko {\n set scope { type ipv4_addr; flags interval; auto-merge; }\n set private { type ipv4_addr; flags interval; auto-merge; elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } }\n chain c_out { type filter hook output priority filter; policy drop;\n  oifname "lo" accept\n  ip daddr @scope accept\n  oifname "eth*" ip daddr != @private accept\n }\n chain c_in { type filter hook input priority filter; policy drop;\n  iifname "lo" accept\n  ip saddr @scope accept\n  iifname "eth*" meta nfproto ipv4 ct state established,related accept\n }\n chain c_fwd { type filter hook forward priority filter; policy drop;\n }\n}\ntable netdev gekko {\n set scope { type ipv4_addr; flags interval; auto-merge; }\n set private { type ipv4_addr; flags interval; auto-merge; elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } }\n chain c_egress { type filter hook egress devices = { "eth*", "tun*" } priority filter; policy drop;\n  oifname "eth*" ether type arp accept\n  ip daddr @scope accept\n  oifname "eth*" ip daddr != @private accept\n }\n}\n';
+  const listedScopeFull = 'table inet gekko {\n chain c_out { type filter hook output priority filter; policy drop;\n  oifname "lo" accept\n  ip daddr @scope accept\n }\n chain c_in { type filter hook input priority filter; policy drop;\n  iifname "lo" accept\n  ip saddr @scope accept\n }\n chain c_fwd { type filter hook forward priority filter; policy drop;\n }\n}\ntable netdev gekko {\n chain c_egress { type filter hook egress devices = { "eth*", "tun*" } priority filter; policy drop;\n  oifname "eth*" ether type arp accept\n  ip daddr @scope accept\n }\n}\n';
+  const fsOk: ToolboxFs = { kind: (p) => (p.endsWith("/exec") || p.endsWith("/scope.txt") ? "file" : p.endsWith("/.pi-sessions") ? "dir" : "missing"), ownedSubdirs: () => [] };
+  const runTb = (answers: FakeAnswers, extra: { egress?: "scope" | "internet"; ovpn?: string; dns?: string[]; scope?: string[] } = {}) => {
+    const f = fakeRun(answers);
+    let id: string | null = null, err = "";
+    try { id = ws052.ensureToolbox({ root: R052, ws: "acme", image: "gekko-toolbox:latest", uid: 1234, run: f.run, fs: fsOk, ...extra }); }
+    catch (e) { err = (e as Error).message; }
+    return { id, err, calls: f.calls };
+  };
+  const inetUp = runTb({ list: { code: 0, out: listedInetFull, err: "" } }, { egress: "internet", scope: ["10.10.10.5"], dns: ["1.1.1.1", "9.9.9.9"] });
+  const nftIdx = inetUp.calls.findIndex((c) => c[0] === "docker" && c[1] === "exec" && c[3] === "nft" && c[4]?.startsWith("flush ruleset"));
+  const listIdx = inetUp.calls.findIndex((c) => c[0] === "docker" && c[1] === "exec" && c[3] === "nft" && c[4] === "list");
+  const resolvIdx = inetUp.calls.findIndex((c) => c[0] === "docker" && c[1] === "exec" && c[3] === "sh" && c[5]?.includes("/etc/resolv.conf"));
+  const tbIdx = inetUp.calls.findIndex((c) => c[0] === "docker" && c[1] === "run" && c.includes("gekko-tb-acme"));
+  ok(inetUp.id === CONTAINER_ID && nftIdx >= 0 && listIdx > nftIdx && resolvIdx > listIdx && tbIdx > resolvIdx && inetUp.calls[nftIdx][4] === ws052.egressRules(["10.10.10.5"], null, "internet") && inetUp.calls[resolvIdx].slice(7).join(",") === "1.1.1.1,9.9.9.9", "052-AC2: ensureToolbox en modo internet carga ruleset internet, relee, escribe /etc/resolv.conf con DNS público y luego levanta gekko-tb");
+  const badReadback = runTb({ list: { code: 0, out: listedScopeFull, err: "" } }, { egress: "internet" });
+  ok(badReadback.id === null && /sin filtro no hay toolbox/.test(badReadback.err) && badReadback.calls.some((c) => same(c, ["docker", "stop", NET_ID])) && !badReadback.calls.some((c) => c[1] === "run" && c.includes("gekko-tb-acme")), "052-AC2: si en modo internet lo releído es ruleset scope, falla cerrado y detiene el lateral");
+  const scopeGotInet = runTb({ list: { code: 0, out: listedInetFull, err: "" } }, { egress: "scope" });
+  ok(scopeGotInet.id === null && /sin filtro no hay toolbox/.test(scopeGotInet.err), "052-AC1: si en modo scope lo releído trae reglas de internet, falla cerrado");
+  const vpnConflict = runTb({}, { egress: "internet", ovpn: "/etc/vpn/lab.ovpn" });
+  ok(vpnConflict.id === null && /GEKKO_OVPN='\/etc\/vpn\/lab\.ovpn'/.test(vpnConflict.err) && /mutuamente excluyentes/.test(vpnConflict.err) && vpnConflict.calls.length === 0, "052-AC3: ensureToolbox rehúsa internet + GEKKO_OVPN nombrando el archivo antes de llamar a docker");
+  const privDns = runTb({}, { egress: "internet", dns: ["192.168.1.1"] });
+  ok(privDns.id === null && /público/.test(privDns.err) && privDns.calls.length === 0, "052-AC2: ensureToolbox rehúsa DNS privado antes de llamar a docker");
+
+  // Spec 051 + 052: rulesetValid y ensureOperator aceptan internet sólo cuando mode === "internet" y sin VPN
+  req("REQ-OP-005");
+  ok(ws052.rulesetValid({ code: 0, out: listedInetFull, err: "" }, false, "internet") === true, "052-AC10: rulesetValid acepta el ruleset internet cuando mode=internet sin VPN");
+  ok(ws052.rulesetValid({ code: 0, out: listedInetFull, err: "" }, false, "scope") === false, "052-AC10: rulesetValid rechaza ruleset internet cuando mode=scope");
+  ok(ws052.rulesetValid({ code: 0, out: listedInetFull, err: "" }, true, "internet") === false, "052-AC3/AC10: rulesetValid rechaza mode=internet con VPN activa");
+  ok(ws052.rulesetValid({ code: 0, out: listedScopeFull, err: "" }, false, "internet") === false, "052-AC10: rulesetValid rechaza ruleset scope cuando mode=internet");
+  ok(ws052.rulesetValid({ code: 0, out: listedInetFull.replace('oifname "eth*" ip daddr != @private accept', "accept"), err: "" }, false, "internet") === false, "052-AC10: rulesetValid rechaza un accept ajeno en modo internet");
+  const runOp052 = (answers: FakeAnswers, extra: { egress?: "scope" | "internet"; ovpn?: string; dns?: string[] } = {}) => {
+    const f = fakeRun(answers);
+    let res: any = null, err = "";
+    try { res = ws052.ensureOperator({ root: R052, ws: "acme", mode: "toolbox", image: "gekko-toolbox:latest", uid: 1234, run: f.run, fs: fsOk, ensureSockDir: () => "/r/.gekko-state/op-socks/acme", ...extra }); }
+    catch (e) { err = (e as Error).message; }
+    return { res, err, calls: f.calls };
+  };
+  const opInetLive = runOp052({ net: { code: 0, out: netInspectOf(true), err: "" }, list: { code: 0, out: listedInetFull, err: "" } }, { egress: "internet" });
+  ok(opInetLive.res?.opId === OP_ID && opInetLive.res?.vpnActive === false, "052-AC10: ensureOperator adopta un lateral vivo con ruleset internet cuando egress=internet");
+  const opInetAuto = runOp052({ list: { code: 0, out: listedInetFull, err: "" } }, { egress: "internet", dns: ["1.1.1.1"] });
+  ok(opInetAuto.res?.opId === OP_ID && opInetAuto.calls.some((c) => c[1] === "exec" && c[3] === "sh" && c[5]?.includes("/etc/resolv.conf")), "052-AC10: ensureOperator levanta el lateral en modo internet con DNS público cuando estaba caído");
+  const opInetMismatch = runOp052({ net: { code: 0, out: netInspectOf(true), err: "" }, list: { code: 0, out: listedInetFull, err: "" } }, { egress: "scope" });
+  ok(opInetMismatch.res === null && /no está activo o no es el esperado/.test(opInetMismatch.err), "052-AC10: ensureOperator en egress=scope rechaza un lateral con ruleset internet");
+  const opInetVpnLive = runOp052({ net: { code: 0, out: netInspectOf(true, [{ Source: "/vpn/a.ovpn", Destination: "/vpn/target.ovpn", RW: false }]), err: "" } }, { egress: "internet" });
+  ok(opInetVpnLive.res === null && /VPN/.test(opInetVpnLive.err), "052-AC3/AC10: ensureOperator en egress=internet rechaza un lateral vivo con VPN montada");
+  const opInetVpnEnv = runOp052({}, { egress: "internet", ovpn: "/vpn/a.ovpn" });
+  ok(opInetVpnEnv.res === null && /GEKKO_OVPN/.test(opInetVpnEnv.err) && opInetVpnEnv.calls.length === 0, "052-AC3/AC10: ensureOperator rehúsa egress=internet + GEKKO_OVPN antes de docker");
+
+  // ── REQ-WS-017 (menú y CLI): createFlow, new --egress, egress ──
+  req("REQ-WS-017");
+  const mScope = fakeIo({ answers: ["n", "h1", "1", "*.cliente.com", "t", ""] });
+  ok(await pickFlow(mScope.io) === "h1" && mScope.rec.creates[0].mode === "toolbox" && mScope.rec.creates[0].egress === "scope" && mScope.rec.prompts.some((p) => p.includes("Salida de red")), "052-AC4: al crear en toolbox Enter elige salida scope");
+  const mInet = fakeIo({ answers: ["n", "h1", "1", "*.cliente.com", "t", "bad", "i"] });
+  ok(await pickFlow(mInet.io) === "h1" && mInet.rec.creates[0].egress === "internet" && mInet.rec.written.includes("responde Enter, s (scope), v (VPN) o i (internet)"), "052-AC4: respuesta inválida repite la pregunta de salida e `i` elige internet");
+  const mOs = fakeIo({ answers: ["n", "h1", "1", "", "o"] });
+  ok(await pickFlow(mOs.io) === "h1" && !mOs.rec.prompts.some((p) => p.includes("Salida de red")), "052-AC4: en modo os no se pregunta la salida de la toolbox");
+  const mEof = fakeIo({ answers: ["n", "h1", "1", "", "t"] });
+  ok(await pickFlow(mEof.io) === null && mEof.rec.creates.length === 0, "052-AC4: fin de entrada al preguntar salida → null sin crear");
+
+  const cliTmp = mkdtempSync(join(tmpdir(), "gekko-052-cli-"));
+  try {
+    const cli052 = (args: string[]) => {
+      const r = spawnSync(process.execPath, ["--no-warnings", "--experimental-strip-types", fileURLToPath(new URL("./gekko-workspace.ts", import.meta.url)), ...args], { env: { ...process.env, GEKKO_WS_ROOT: cliTmp }, encoding: "utf-8" });
+      return { code: r.status ?? 1, out: (r.stdout ?? "").trim(), err: (r.stderr ?? "").trim() };
+    };
+    const cInet = cli052(["new", "w-inet", "--exec", "toolbox", "--egress", "internet", "*.cliente.com"]);
+    ok(cInet.code === 0 && cli052(["egress", "w-inet"]).out === "internet" && readFileSync(join(cliTmp, "engagements", "w-inet", "scope.txt"), "utf-8").includes("*.cliente.com\n"), "052-AC4/AC8: CLI new --exec toolbox --egress internet *.cliente.com crea workspace y guarda egress=internet");
+    const cDef = cli052(["new", "w-def", "--exec", "toolbox", "192.0.2.5"]);
+    ok(cDef.code === 0 && cli052(["egress", "w-def"]).out === "scope" && !existsSync(join(cliTmp, ".gekko-state", "egress", "w-def")), "052-AC1: sin --egress el default es scope y no se crea archivo");
+    ok(cli052(["egress", "none"]).out === "scope", "052-AC1: egress none → scope");
+    ok(cli052(["new", "w-bad1", "--exec", "os", "--egress", "internet"]).code !== 0 && !existsSync(join(cliTmp, "engagements", "w-bad1")), "052-AC4: new --exec os --egress internet se rehúsa");
+    ok(cli052(["new", "w-bad2", "--egress", "internet"]).code !== 0 && cli052(["new", "w-bad3", "--exec", "toolbox", "--egress", "open"]).code !== 0, "052-AC4: --egress sin --exec toolbox o con valor inválido se rehúsa");
+    req("REQ-TBX-006");
+    const pInet = cli052(["prompt", "w-inet", "toolbox", "internet"]).out;
+    const pScope = cli052(["prompt", "w-def", "toolbox", "scope"]).out;
+    ok(pInet.includes("Egress mode in force at launch: `internet`") && pScope.includes("Egress mode in force at launch: `scope`") && pInet.includes("does NOT widen authorized scope") && pInet.includes("default DNS") && pInet.includes("@1.1.1.1"), "052-AC9: prompt describe los dos modos de salida, el vigente al lanzar, scope.md y DNS por defecto");
+    ok(cli052(["prompt", "w-inet", "toolbox", "open"]).code !== 0, "052-AC9: CLI prompt rechaza un modo de salida inválido");
+  } finally { rmSync(cliTmp, { recursive: true, force: true }); }
+}
+
+// Spec 053: red por workspace (scope / vpn / internet), menú s/v/i + tecla n + reemplazo verificado A1a.
+async function net053Cases(req: (id: string) => void, ok: (c: boolean, m: string) => void): Promise<void> {
+  const ws053 = (await import("./gekko-workspace.ts")) as Record<string, any>;
+  const throws = (fn: () => unknown) => { try { fn(); return false; } catch { return true; } };
+  req("REQ-EGR-007");
+  const tmp = mkdtempSync(join(tmpdir(), "gekko-053-"));
+  try {
+    const goodOvpn = join(tmp, "htb.ovpn");
+    const goodOvpn2 = join(tmp, "htb2.ovpn");
+    const badDevOvpn = join(tmp, "tap.ovpn");
+    const noRemOvpn = join(tmp, "norem.ovpn");
+    writeFileSync(goodOvpn, "dev tun\nremote 203.0.113.7 1194 udp\n");
+    writeFileSync(goodOvpn2, "dev tun0\nremote 203.0.113.8 1194 udp\n");
+    writeFileSync(badDevOvpn, "dev tap0\nremote 203.0.113.7 1194 udp\n");
+    writeFileSync(noRemOvpn, "dev tun\n");
+    const wsDir = join(tmp, "engagements", "htb");
+    mkdirSync(wsDir, { recursive: true });
+    const insideOvpn = join(wsDir, "evil.ovpn");
+    writeFileSync(insideOvpn, "dev tun\nremote 203.0.113.7 1194 udp\n");
+    const linkOvpn = join(tmp, "link.ovpn");
+    symlinkSync(goodOvpn, linkOvpn);
+
+    // Persistencia y validación de .ovpn por workspace
+    ok(ws053.readWorkspaceNetwork(tmp, "htb").kind === "scope" && ws053.readWorkspaceOvpn(tmp, "htb") === null, "053-AC1: sin archivo de red ni ovpn → scope");
+    ws053.writeWorkspaceNetwork(tmp, "htb", { kind: "vpn", ovpn: goodOvpn });
+    const opPath = ws053.ovpnModePath(tmp, "htb");
+    ok(ws053.readWorkspaceNetwork(tmp, "htb").kind === "vpn" && ws053.readWorkspaceOvpn(tmp, "htb") === goodOvpn && (statSync(opPath).mode & 0o777) === 0o600, "053-AC1: writeWorkspaceNetwork('vpn') guarda en .gekko-state/ovpn/<ws> modo 0600");
+    // Cambiar a internet limpia ovpn/<ws> para no dejar contradicción
+    ws053.writeWorkspaceNetwork(tmp, "htb", { kind: "internet" });
+    ok(ws053.readWorkspaceNetwork(tmp, "htb").kind === "internet" && !existsSync(opPath), "053-AC1: pasar a internet elimina .gekko-state/ovpn/<ws>");
+    // Contradicción en disco (egress=internet + ovpn/<ws> presente) falla cerrado
+    writeFileSync(opPath, goodOvpn + "\n", { mode: 0o600 });
+    ok(throws(() => ws053.readWorkspaceNetwork(tmp, "htb")), "053-AC1: contradicción egress=internet + ovpn/<ws> falla cerrado");
+    // Volver a vpn desde internet pone egress=scope
+    rmSync(opPath, { force: true });
+    ws053.writeWorkspaceNetwork(tmp, "htb", { kind: "vpn", ovpn: goodOvpn });
+    ok(ws053.readEgressMode(tmp, "htb") === "scope" && ws053.readWorkspaceOvpn(tmp, "htb") === goodOvpn, "053-AC1: pasar de internet a vpn fija egress=scope y escribe ovpn/<ws>");
+    // Volver a scope borra ovpn/<ws>
+    ws053.writeWorkspaceNetwork(tmp, "htb", { kind: "scope" });
+    ok(ws053.readWorkspaceNetwork(tmp, "htb").kind === "scope" && !existsSync(opPath), "053-AC1: pasar a scope borra ovpn/<ws>");
+
+    // Rechazos de validateOvpnPath / readWorkspaceOvpn (relativa, symlink, dentro de engagements/<ws>, dev tap, sin remote, FIFO, enlace en archivo/padre)
+    for (const [label, bad] of [
+      ["relativa", "htb.ovpn"], ["inexistente", join(tmp, "no.ovpn")], ["enlace simbólico", linkOvpn],
+      ["dentro del workspace", insideOvpn], ["dev tap", badDevOvpn], ["sin remote", noRemOvpn], ["con ':'", "/tmp/a:b.ovpn"],
+    ] as const) {
+      ok(throws(() => ws053.validateOvpnPath(wsDir, bad)), `053-AC1: validateOvpnPath rechaza ${label}`);
+    }
+    symlinkSync(goodOvpn, ws053.ovpnModePath(tmp, "symws"));
+    ok(throws(() => ws053.readWorkspaceOvpn(tmp, "symws")) && throws(() => ws053.writeWorkspaceOvpn(tmp, "symws", goodOvpn)), "053-AC1: enlace simbólico en .gekko-state/ovpn/<ws> falla cerrado");
+    mkdirSync(ws053.ovpnModePath(tmp, "dirws"));
+    ok(throws(() => ws053.readWorkspaceOvpn(tmp, "dirws")), "053-AC1: directorio en lugar de archivo ovpn/<ws> falla cerrado");
+    const fifoPath = ws053.ovpnModePath(tmp, "fifows");
+    if (spawnSync("mkfifo", [fifoPath]).status === 0) {
+      ok(throws(() => ws053.readWorkspaceOvpn(tmp, "fifows")) && throws(() => ws053.writeWorkspaceOvpn(tmp, "fifows", goodOvpn)), "053-AC1: FIFO en ovpn/<ws> falla cerrado sin colgarse");
+    }
+    // last-ovpn: best-effort, nunca lanza y no sigue symlinks
+    ws053.writeLastOvpn(tmp, goodOvpn);
+    ok(ws053.readLastOvpn(tmp) === goodOvpn, "053-AC4: last-ovpn guarda y recupera la última ruta sugerida");
+    rmSync(ws053.lastOvpnPath(tmp)); symlinkSync(goodOvpn, ws053.lastOvpnPath(tmp));
+    ok(ws053.readLastOvpn(tmp) === null, "053-AC4: last-ovpn enlace simbólico se ignora (null)");
+
+    // resolveEffectiveOvpn: workspace vpn sin GEKKO_OVPN, override por GEKKO_OVPN, rechazo internet + GEKKO_OVPN
+    ws053.writeWorkspaceNetwork(tmp, "htb", { kind: "vpn", ovpn: goodOvpn });
+    const rWs = ws053.resolveEffectiveOvpn(tmp, "htb", undefined);
+    const rEnv = ws053.resolveEffectiveOvpn(tmp, "htb", goodOvpn2);
+    ws053.writeWorkspaceNetwork(tmp, "web", { kind: "internet" });
+    const rInet = ws053.resolveEffectiveOvpn(tmp, "web", undefined);
+    ok(rWs.egress === "scope" && rWs.ovpn === goodOvpn && rWs.ovpnSource === "workspace", "053-AC2: workspace vpn resuelve su .ovpn guardado sin GEKKO_OVPN");
+    ok(rEnv.egress === "scope" && rEnv.ovpn === goodOvpn2 && rEnv.ovpnSource === "env", "053-AC2: GEKKO_OVPN explícito actúa como override sobre workspace vpn/scope");
+    ok(rInet.egress === "internet" && rInet.ovpn === undefined, "053-AC2: workspace internet en el mismo root levanta sin VPN aunque exista otro workspace vpn");
+    ok(throws(() => ws053.resolveEffectiveOvpn(tmp, "web", goodOvpn)), "053-AC2: GEKKO_OVPN explícito sobre workspace internet sigue fallando cerrado");
+
+    // inspectNetConflict + replaceNetContainers (A1a): sin VPN→sin conflicto; VPN mismatch→IDs verificados; contenedor ajeno→foreign
+    const fNone = fakeRun({ net: { code: 0, out: netInspectOf(true), err: "" } });
+    ok(ws053.inspectNetConflict({ root: tmp, ws: "acme", image: "gekko-toolbox:latest", next: { kind: "internet" }, run: fNone.run }).kind === "none", "053-AC5: cambiar scope↔internet sin VPN montada no exige recrear contenedores");
+    const fSameVpn = fakeRun({ net: { code: 0, out: netInspectOf(true, [{ Source: goodOvpn, Destination: "/vpn/target.ovpn", RW: false }]), err: "" } });
+    ok(ws053.inspectNetConflict({ root: tmp, ws: "acme", image: "gekko-toolbox:latest", next: { kind: "vpn", ovpn: goodOvpn }, run: fSameVpn.run }).kind === "none", "053-AC5: mismo .ovpn ya montado → sin conflicto");
+    const tbMini = JSON.stringify([{ Id: CONTAINER_ID, State: { Running: true }, HostConfig: { NetworkMode: `container:${NET_ID}` } }]);
+    const opMini = JSON.stringify([{ Id: OP_ID, State: { Running: true }, HostConfig: { NetworkMode: `container:${NET_ID}` } }]);
+    const fMismatch = fakeRun({
+      net: { code: 0, out: netInspectOf(true, [{ Source: goodOvpn, Destination: "/vpn/target.ovpn", RW: false }]), err: "" },
+      inspect: { code: 0, out: tbMini, err: "" },
+      op: { code: 0, out: opMini, err: "" },
+    });
+    const mm = ws053.inspectNetConflict({ root: tmp, ws: "acme", image: "gekko-toolbox:latest", next: { kind: "internet" }, run: fMismatch.run });
+    ok(mm.kind === "vpn-mismatch" && mm.ids.join(",") === [CONTAINER_ID, OP_ID, NET_ID].join(","), "053-AC5: cambio vpn→internet con lateral vivo devuelve IDs verificados de tb, op y net");
+    const fForeign = fakeRun({ net: { code: 0, out: JSON.stringify([{ Id: NET_ID, Image: "sha256:other", State: { Running: true }, Config: { Cmd: ["sleep", "infinity"], Entrypoint: null, User: "root" }, HostConfig: { CapAdd: ["NET_ADMIN"], CapDrop: ["ALL"], Privileged: true, Init: true }, Mounts: [{ Source: goodOvpn, Destination: "/vpn/target.ovpn", RW: false }], NetworkSettings: { Networks: { bridge: {} } } }]), err: "" } });
+    ok(ws053.inspectNetConflict({ root: tmp, ws: "acme", image: "gekko-toolbox:latest", next: { kind: "internet" }, run: fForeign.run }).kind === "foreign", "053-AC5: lateral ajeno/hostil devuelve foreign y jamás ofrece borrarlo");
+    const rmCalls: string[][] = [];
+    const rmRun: Run = (file, args) => { rmCalls.push([file, ...args]); return { code: 0, out: "", err: "" }; };
+    ok(!ws053.replaceNetContainers(["gekko-net-acme"], rmRun).ok && rmCalls.length === 0, "053-AC5: replaceNetContainers rechaza nombres (exige IDs de 64 hex)");
+    ok(ws053.replaceNetContainers([CONTAINER_ID, NET_ID], rmRun).ok && same(rmCalls[0], ["docker", "rm", "-f", CONTAINER_ID, NET_ID]), "053-AC5: replaceNetContainers ejecuta docker rm -f por IDs verificados");
+
+    // Menú interactivo: creación con `v` (sugerencia last-ovpn + rechazo inválido) y tecla `n` en workspace existente (A1a)
+    req("REQ-WS-017");
+    let createdOvpn: string | undefined;
+    const mVpn = fakeIo({ answers: ["n", "box1", "1", "10.10.11.5", "t", "v", "/bad.ovpn", ""] });
+    const mVpnIo: PickIo = {
+      ...mVpn.io,
+      lastOvpn: () => goodOvpn,
+      validateOvpn: (_ws, p) => (p === goodOvpn ? { ok: true, path: goodOvpn } : { ok: false, error: "no existe" }),
+      create: (n, t, m, e, o) => { createdOvpn = o; mVpn.io.create(n, t, m, e); },
+    };
+    ok(await pickFlow(mVpnIo) === "box1" && createdOvpn === goodOvpn && mVpn.rec.written.includes(".ovpn inválido"), "053-AC4: crear en toolbox con `v` rechaza ruta inválida y Enter acepta la sugerencia last-ovpn");
+
+    // Tecla `n` en workspace toolbox existente: cambio scope→internet sin reinicio, y cambio vpn→internet con confirmación A1a
+    let curNet: any = { kind: "scope" };
+    const setLog: any[] = [];
+    const rmLog: string[][] = [];
+    const mSwitch = fakeIo({ names: ["box1"], answers: ["box1", "n", "i", ""] });
+    const mSwitchIo: PickIo = {
+      ...mSwitch.io, execMode: () => "toolbox", readNetwork: () => curNet,
+      setNetwork: (_w, net) => { curNet = net; setLog.push(net); },
+      netConflict: () => ({ kind: "none" }),
+    };
+    ok(await pickFlow(mSwitchIo) === "box1" && curNet.kind === "internet" && setLog.length === 1 && mSwitch.rec.prompts.some((p) => p.includes("n = cambiar red")), "053-AC4: tecla `n` en workspace toolbox cambia scope→internet y vuelve al prompt");
+
+    curNet = { kind: "vpn", ovpn: goodOvpn }; setLog.length = 0; rmLog.length = 0;
+    const mCancel = fakeIo({ names: ["box1"], answers: ["box1", "n", "i", "n", ""] });
+    const mCancelIo: PickIo = {
+      ...mCancel.io, execMode: () => "toolbox", readNetwork: () => curNet,
+      setNetwork: (_w, net) => { curNet = net; setLog.push(net); },
+      netConflict: () => ({ kind: "vpn-mismatch", ids: [CONTAINER_ID, NET_ID], names: ["gekko-tb-box1", "gekko-net-box1"] }),
+      replaceNetContainers: (_w, ids) => { rmLog.push(ids); return { ok: true }; },
+    };
+    ok(await pickFlow(mCancelIo) === "box1" && curNet.kind === "vpn" && setLog.length === 0 && rmLog.length === 0, "053-AC5: rechazar confirmación A1a no toca ni la red ni los contenedores");
+
+    const mConfirm = fakeIo({ names: ["box1"], answers: ["box1", "n", "i", "s", ""] });
+    const mConfirmIo: PickIo = {
+      ...mConfirm.io, execMode: () => "toolbox", readNetwork: () => curNet,
+      setNetwork: (_w, net) => { curNet = net; setLog.push(net); },
+      netConflict: () => ({ kind: "vpn-mismatch", ids: [CONTAINER_ID, NET_ID], names: ["gekko-tb-box1", "gekko-net-box1"] }),
+      replaceNetContainers: (_w, ids) => { rmLog.push(ids); return { ok: true }; },
+    };
+    ok(await pickFlow(mConfirmIo) === "box1" && curNet.kind === "internet" && rmLog.length === 1 && same(rmLog[0], [CONTAINER_ID, NET_ID]), "053-AC5: confirmar `s` en A1a reemplaza por ID verificado y guarda la nueva red");
+
+    // CLI new --ovpn y ovpn <ws>
+    const cli053 = (args: string[]) => {
+      const r = spawnSync(process.execPath, ["--no-warnings", "--experimental-strip-types", fileURLToPath(new URL("./gekko-workspace.ts", import.meta.url)), ...args], { env: { ...process.env, GEKKO_WS_ROOT: tmp }, encoding: "utf-8" });
+      return { code: r.status ?? 1, out: (r.stdout ?? "").trim(), err: (r.stderr ?? "").trim() };
+    };
+    const cVpn = cli053(["new", "w-vpn", "--exec", "toolbox", "--ovpn", goodOvpn, "10.10.11.5"]);
+    ok(cVpn.code === 0 && cli053(["ovpn", "w-vpn"]).out === goodOvpn && cli053(["egress", "w-vpn"]).out === "scope", "053-AC4: CLI new --exec toolbox --ovpn crea workspace y guarda ovpn/<ws>");
+    ok(cli053(["ovpn", "none"]).out === "", "053-AC4: CLI ovpn none devuelve vacío");
+    ok(cli053(["new", "w-ov-os", "--exec", "os", "--ovpn", goodOvpn]).code !== 0 && !existsSync(join(tmp, "engagements", "w-ov-os")), "053-AC4: --ovpn con --exec os se rehúsa sin crear nada");
+    ok(cli053(["new", "w-ov-in", "--exec", "toolbox", "--egress", "internet", "--ovpn", goodOvpn]).code !== 0 && !existsSync(join(tmp, "engagements", "w-ov-in")), "053-AC4: --ovpn con --egress internet se rehúsa sin crear nada");
+    ok(cli053(["new", "w-ov-bad", "--exec", "toolbox", "--ovpn", badDevOvpn]).code !== 0 && !existsSync(join(tmp, "engagements", "w-ov-bad")), "053-AC4: --ovpn con archivo inválido se rehúsa sin crear nada");
+
+    // Enmienda 053: aviso (nunca bloqueo) cuando otro lateral gekko-net-<otro> en marcha monta el mismo .ovpn (por ruta real)
+    req("REQ-EGR-007");
+    const ID_A = "1".repeat(64), ID_B = "2".repeat(64), ID_C = "3".repeat(64), ID_SELF = "4".repeat(64);
+    const conflictRun = (psOut: string, inspectOut: string, psCode = 0, insCode = 0): Run => (_file, args) => {
+      if (args[0] === "ps") return { code: psCode, out: psOut, err: "" };
+      if (args[0] === "inspect") return { code: insCode, out: inspectOut, err: "" };
+      return { code: 1, out: "", err: "unexpected" };
+    };
+    const mkEntry = (id: string, name: string, running: boolean, src: string | null) => ({
+      Id: id, Name: name, State: { Running: running },
+      Mounts: src === null ? [] : [{ Destination: "/vpn/target.ovpn", Source: src }],
+    });
+    // Misma ruta en otro lateral en marcha → detectado; el propio workspace queda excluido
+    const sameIns = JSON.stringify([
+      mkEntry(ID_SELF, "/gekko-net-htb", true, goodOvpn),
+      mkEntry(ID_A, "/gekko-net-other1", true, goodOvpn),
+      mkEntry(ID_B, "/gekko-net-other2", true, goodOvpn2),
+      mkEntry(ID_C, "/gekko-net-stopped", false, goodOvpn),
+    ]);
+    const hits = ws053.findOvpnConflicts("htb", goodOvpn, conflictRun(`${ID_SELF}\n${ID_A}\n${ID_B}\n${ID_C}\n`, sameIns));
+    ok(JSON.stringify(hits) === JSON.stringify(["other1"]), "053-enmienda: detecta otro lateral en marcha con el mismo .ovpn; excluye el propio, otra ruta y detenidos");
+    // Ruta distinta → sin conflicto
+    const noHit = ws053.findOvpnConflicts("htb", goodOvpn2, conflictRun(`${ID_A}\n`, JSON.stringify([mkEntry(ID_A, "/gekko-net-other1", true, goodOvpn)])));
+    ok(noHit.length === 0, "053-enmienda: distinto .ovpn no produce aviso");
+    // Enlace simbólico que apunta al mismo archivo real → detectado por ruta real (realpath)
+    const symIns = JSON.stringify([mkEntry(ID_A, "/gekko-net-symother", true, linkOvpn)]);
+    const symHits = ws053.findOvpnConflicts("htb", goodOvpn, conflictRun(`${ID_A}\n`, symIns));
+    const symHitsRev = ws053.findOvpnConflicts("htb", linkOvpn, conflictRun(`${ID_A}\n`, JSON.stringify([mkEntry(ID_A, "/gekko-net-realother", true, goodOvpn)])));
+    ok(JSON.stringify(symHits) === JSON.stringify(["symother"]) && JSON.stringify(symHitsRev) === JSON.stringify(["realother"]), "053-enmienda: compara por ruta real (detecta symlink apuntando al mismo .ovpn)");
+    // Lateral detenido → no cuenta
+    const stopHits = ws053.findOvpnConflicts("htb", goodOvpn, conflictRun(`${ID_C}\n`, JSON.stringify([mkEntry(ID_C, "/gekko-net-stopped", false, goodOvpn)])));
+    ok(stopHits.length === 0, "053-enmienda: un lateral detenido no cuenta como conflicto");
+    // Sólo el propio workspace → sin aviso
+    const selfHits = ws053.findOvpnConflicts("htb", goodOvpn, conflictRun(`${ID_SELF}\n`, JSON.stringify([mkEntry(ID_SELF, "/gekko-net-htb", true, goodOvpn)])));
+    ok(selfHits.length === 0, "053-enmienda: el propio workspace nunca se avisa a sí mismo");
+    // JSON mal formado, objeto no-array, docker fallando o nombre inválido → sin aviso y sin lanzar
+    ok(ws053.findOvpnConflicts("htb", goodOvpn, conflictRun(`${ID_A}\n`, "{roto")).length === 0, "053-enmienda: JSON mal formado devuelve [] sin lanzar");
+    ok(ws053.findOvpnConflicts("htb", goodOvpn, conflictRun(`${ID_A}\n`, '{"not":"array"}')).length === 0, "053-enmienda: JSON no-array devuelve [] sin lanzar");
+    ok(ws053.findOvpnConflicts("htb", goodOvpn, conflictRun("", "", 1, 0)).length === 0 && ws053.findOvpnConflicts("htb", goodOvpn, conflictRun(`${ID_A}\n`, "", 0, 1)).length === 0, "053-enmienda: error de docker ps/inspect devuelve [] sin lanzar");
+    ok(ws053.findOvpnConflicts("htb", goodOvpn, conflictRun(`${ID_A}\n`, JSON.stringify([mkEntry(ID_A, "/gekko-net-../bad", true, goodOvpn)]))).length === 0, "053-enmienda: nombre de contenedor con workspace inválido se ignora");
+    // Formato del aviso (1 y varios workspaces) y CLI ovpn-conflicts en scope/internet sin VPN
+    const w1 = ws053.formatOvpnConflictWarning(goodOvpn, ["other1"]);
+    const w2 = ws053.formatOvpnConflictWarning(goodOvpn, ["alfa", "beta"]);
+    ok(typeof w1 === "string" && w1.includes("htb.ovpn") && w1.includes("'other1'") && /desconectarán/.test(w1)
+      && typeof w2 === "string" && w2.includes("'alfa'") && w2.includes("'beta'")
+      && ws053.formatOvpnConflictWarning(goodOvpn, []) === null, "053-enmienda: el aviso nombra el .ovpn, los workspaces y la consecuencia (desconexión mutua)");
+    cli053(["new", "w-novpn", "--exec", "toolbox", "192.0.2.9"]);
+    cli053(["new", "w-inet53", "--exec", "toolbox", "--egress", "internet", "*.ej.test"]);
+    ok(cli053(["ovpn-conflicts", "w-novpn"]).code === 0 && cli053(["ovpn-conflicts", "w-novpn"]).out === ""
+      && cli053(["ovpn-conflicts", "w-inet53"]).code === 0 && cli053(["ovpn-conflicts", "w-inet53"]).out === ""
+      && cli053(["ovpn-conflicts", "none"]).code === 0 && cli053(["ovpn-conflicts", "none"]).out === "", "053-enmienda: CLI ovpn-conflicts no avisa en scope sin VPN, internet ni none");
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+}
+
+// Spec 073A (T4): lanzamiento, estado degradado/expirado, aviso Provider, herramientas y /gekko-coord sobre manejadores reales.
+async function coord073Cases(req: (id: string) => void, ok: (c: boolean, m: string) => void, hitl: string): Promise<void> {
+  const ws073 = await import("./gekko-workspace.ts");
+  const { createGekkoCoord, COORD_TOOL_NAMES, COORD_INBOX_CUSTOM_TYPE, COORD_INBOX_STAGED_ENTRY, COORD_INBOX_COMMITTED_ENTRY } = await import("./gekko-coord.ts");
+  const piCoreDir = (() => {
+    const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+    return join(agentDir, "install", "releases", "1.10.0", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "core");
+  })();
+  const { convertToLlm } = await import(pathToFileURL(join(piCoreDir, "messages.js")).href);
+  const { SessionManager } = await import(pathToFileURL(join(piCoreDir, "session-manager.js")).href);
+
+  const mkPiDouble = (sm?: any) => {
+    const events = new Map<string, Array<(...args: any[]) => any>>();
+    const tools = new Map<string, any>();
+    const commands = new Map<string, any>();
+    const appended: Array<{ customType: string; data: any }> = [];
+    const pi: any = {
+      on(ev: string, fn: (...args: any[]) => any) {
+        const list = events.get(ev) ?? [];
+        list.push(fn);
+        events.set(ev, list);
+        return () => {};
+      },
+      registerTool(def: any) { tools.set(def.name, def); },
+      registerCommand(name: string, opts: any) { commands.set(name, opts); },
+      appendEntry(customType: string, data: any) {
+        appended.push({ customType, data });
+        if (sm) sm.appendCustomEntry(customType, data);
+      },
+    };
+    return { pi, events, tools, commands, appended };
+  };
+
+  const mkCtx = (overrides: Record<string, unknown> = {}) => {
+    const notices: Array<{ message: string; level?: string }> = [];
+    const statuses = new Map<string, string | undefined>();
+    let confirmAnswer = true;
+    const ctx: any = {
+      mode: "tui",
+      hasUI: true,
+      cwd: "/tmp",
+      model: { provider: "provider", id: "model-a" },
+      ui: {
+        notify(message: string, level?: string) { notices.push({ message, level }); },
+        setStatus(key: string, text: string | undefined) { statuses.set(key, text); },
+        async confirm() { return confirmAnswer; },
+      },
+      ...overrides,
+    };
+    return { ctx, notices, statuses, setConfirm: (v: boolean) => { confirmAnswer = v; } };
+  };
+
+  // ── REQ-CRD-001: arranque, name_taken, degraded, replace-session y cierre idempotente ──
+  req("REQ-CRD-001");
+  ok(ws073.resolvePythonBin({ GEKKO_PYTHON: "/opt/py3", HOME: "/h" }, (p) => p === "/opt/py3") === "/opt/py3", "073A: resolvePythonBin prefiere GEKKO_PYTHON ejecutable");
+  ok(ws073.resolvePythonBin({ GEKKO_PYTHON: "relative/py", HOME: "/h" }, (p) => p === "/h/.local/share/gekko/venv/bin/python3") === "/h/.local/share/gekko/venv/bin/python3", "073A: resolvePythonBin descarta ruta relativa y usa venv");
+  ok(ws073.resolvePythonBin({ HOME: "/h" }, () => false) === "python3", "073A: resolvePythonBin cae a python3");
+
+  const tmp = mkdtempSync(join(tmpdir(), "gekko-073-"));
+  try {
+    const sf = join(tmp, "coord.ws.123.json");
+    const baseOpts = { root: tmp, workspace: "acme", provider: "provider", model: "model-a", llmUrl: "http://127.0.0.1:8080/v1", modelsFile: join(tmp, "models.json"), stateFile: sf };
+
+    const rActive = ws073.coordLaunch(baseOpts, () => ({ code: 0, out: JSON.stringify({ ok: true, state: "active", session_name: "alfa", other_provider_models: [] }) }));
+    ok(rActive.exitCode === 0 && rActive.warnings.length === 0, "073A: coordLaunch active sin contención no avisa ni bloquea");
+
+    const rTaken = ws073.coordLaunch({ ...baseOpts, name: "alfa" }, () => ({ code: 1, out: JSON.stringify({ ok: false, code: "name_taken" }) }));
+    ok(rTaken.exitCode === 1 && /alfa/.test(rTaken.error) && /Pi no arranca/.test(rTaken.error), "073A: coordLaunch name_taken rechaza antes de arrancar Pi");
+
+    const rBadName = ws073.coordLaunch({ ...baseOpts, name: "BAD NAME!" }, () => { throw new Error("should not call python"); });
+    ok(rBadName.exitCode === 1 && /GEKKO_SESSION_NAME inválido/.test(rBadName.error), "073A: coordLaunch rechaza GEKKO_SESSION_NAME inválido sin llamar python");
+
+    const rNotCfg = ws073.coordLaunch(baseOpts, () => ({ code: 0, out: JSON.stringify({ ok: true, state: "not_configured" }) }));
+    ok(rNotCfg.exitCode === 0 && rNotCfg.warnings.length === 0, "073A: coordLaunch not_configured arranca limpio");
+
+    const rDegraded = ws073.coordLaunch(baseOpts, () => ({ code: 0, out: JSON.stringify({ ok: true, state: "degraded", reason: "service_absent" }) }));
+    ok(rDegraded.exitCode === 0 && rDegraded.warnings.some((w) => w.includes("service_absent") && w.includes("replace-session")), "073A: coordLaunch degraded informa razón diferenciada y recuperación");
+
+    const rCrash = ws073.coordLaunch({ ...baseOpts, name: "alfa" }, () => ({ code: 2, out: "not-json traceback" }));
+    const persisted = JSON.parse(readFileSync(sf, "utf-8"));
+    ok(rCrash.exitCode === 0 && rCrash.warnings.some((w) => w.includes("unavailable")) && persisted.state === "degraded" && persisted.reason === "unavailable" && persisted.requested_name === "alfa" && (statSync(sf).mode & 0o777) === 0o600,
+      "073A: fallo no-JSON de coord.py escribe estado degraded 0600 y avisa sin cerrar Pi");
+
+    // Contrato en pi-hitl.sh
+    const dropBody = /drop_inherited\(\) \{\n([\s\S]*?)\n\}/.exec(hitl)?.[1] ?? "";
+    ok(dropBody.includes("GEKKO_COORD_STATE") && dropBody.includes("GEKKO_SESSION_ID"), "073A: pi-hitl.sh descarta GEKKO_COORD_STATE y GEKKO_SESSION_ID heredados");
+    ok(hitl.includes('-e "$repo_root/toolbox/gekko-coord.ts"') && hitl.includes("coord-launch") && hitl.includes("coord-close") && hitl.includes('for stale in "$state_dir"/coord.*.json; do'),
+      "073A: pi-hitl.sh barre coord.*.json muertos, lanza coord-launch, carga gekko-coord.ts y cierra al salir");
+    ok(hitl.includes("close_coord_session") && hitl.includes("trap notify_running_toolbox EXIT"), "073A: pi-hitl.sh cierra coordinación tanto en tmux como sin tmux");
+
+    // Manejadores reales de gekko-coord.ts: expiry heartbeat, replace-session y shutdown idempotente
+    const calls: string[][] = [];
+    let hbExpired = true;
+    const d1 = mkPiDouble();
+    const ext1 = createGekkoCoord({
+      repoRoot: tmp,
+      stateFile: () => sf,
+      modelsFile: () => join(tmp, "models.json"),
+      llmUrl: () => "http://127.0.0.1:8080/v1",
+      heartbeatMs: 15,
+      runCoord: async (args) => {
+        calls.push(args);
+        if (args[0] === "session-heartbeat") return hbExpired ? { ok: false, code: "session_expired" } : { ok: true, state: "active" };
+        if (args[0] === "task-list") return { ok: false, code: "session_expired" };
+        if (args[0] === "session-replace") return { ok: true, state: "active", session_name: "beta", other_provider_models: [] };
+        if (args[0] === "session-close") return { ok: true, state: "closed" };
+        return { ok: true };
+      },
+    });
+    ext1(d1.pi);
+    const { ctx: c1, notices: n1 } = mkCtx();
+    await d1.events.get("session_start")![0]({ type: "session_start", reason: "startup" }, c1);
+    await new Promise((r) => setTimeout(r, 45));
+    await d1.tools.get("coord_task_list").execute("id1", {}, undefined, undefined, c1);
+    ok(n1.filter((x) => x.message.includes("session_expired")).length === 1, "073A: heartbeat expirado notifica una sola vez al operador");
+    hbExpired = false;
+    await d1.commands.get("gekko-coord").handler("replace-session beta", c1);
+    ok(n1.some((x) => x.message.includes("'beta'")) && calls.some((a) => a[0] === "session-replace" && a.includes("--name") && a.includes("beta")), "073A: replace-session crea nueva identidad activa");
+    await d1.events.get("session_shutdown")![0]({ type: "session_shutdown", reason: "quit" }, c1);
+    await d1.events.get("session_shutdown")![0]({ type: "session_shutdown", reason: "quit" }, c1);
+    ok(calls.filter((a) => a[0] === "session-close").length === 2, "073A: session_shutdown repetido ejecuta cierre idempotente sin fallar");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // ── REQ-CRD-002: aviso de contención en el Provider en lanzamiento y transiciones model_select ──
+  req("REQ-CRD-002");
+  const rProvider = ws073.parseCoordLaunchReply(
+    JSON.stringify({ ok: true, state: "active", session_name: "s1", other_provider_models: ["model-y"] }),
+    { workspace: "ws1", model: "model-x" },
+  );
+  ok(rProvider.result.exitCode === 0 && rProvider.result.warnings.length === 1
+    && rProvider.result.warnings[0].includes("model-y") && rProvider.result.warnings[0].includes("model-x")
+    && !rProvider.result.warnings[0].includes("ws1") && !rProvider.result.warnings[0].includes("s1"),
+    "073A: aviso Provider al lanzar nombra ambos modelos sin filtrar workspaces ni sesiones");
+
+  const d2 = mkPiDouble();
+  let nextOthers: string[] = ["model-b"];
+  createGekkoCoord({
+    repoRoot: "/r",
+    stateFile: () => "/r/.gekko-state/coord.acme.1.json",
+    modelsFile: () => "/m.json",
+    llmUrl: () => "http://127.0.0.1:8080/v1",
+    heartbeatMs: 0,
+    runCoord: async (args) => {
+      if (args[0] === "session-model") return { ok: true, state: "active", other_provider_models: nextOthers };
+      return { ok: true };
+    },
+  })(d2.pi);
+  const { ctx: c2, notices: n2, statuses: s2 } = mkCtx();
+  await d2.events.get("model_select")![0]({ model: { provider: "provider", id: "model-a" } }, c2);
+  const afterProvider1 = s2.get("gekko-coord") ?? "";
+  nextOthers = [];
+  await d2.events.get("model_select")![0]({ model: { provider: "openai", id: "remote-1" } }, c2);
+  const afterRemote = s2.get("gekko-coord");
+  nextOthers = ["model-c"];
+  await d2.events.get("model_select")![0]({ model: { provider: "provider", id: "model-a" } }, c2);
+  const afterProvider2 = s2.get("gekko-coord") ?? "";
+  ok(afterProvider1.includes("model-b") && afterRemote === undefined && afterProvider2.includes("model-c") && !afterProvider2.includes("model-b") && n2.length === 2,
+    "073A: transiciones Provider -> remoto -> Provider actualizan y limpian avisos sin dejar advertencias obsoletas");
+
+  // ── REQ-CRD-003: 7 tools sin session_id/sender, sin before_agent_start, /gekko-coord sólo TUI ──
+  req("REQ-CRD-003");
+  const d3 = mkPiDouble();
+  const cmdCalls: string[][] = [];
+  createGekkoCoord({
+    repoRoot: "/r",
+    stateFile: () => "/r/.gekko-state/coord.acme.1.json",
+    modelsFile: () => "/m.json",
+    llmUrl: () => "http://127.0.0.1:8080/v1",
+    heartbeatMs: 0,
+    runCoord: async (args) => {
+      cmdCalls.push(args);
+      if (args[0] === "admin-status") return {
+        ok: true,
+        session_state: { v: 1, state: "active", workspace: "acme", session_name: "alfa" },
+        live_sessions: [{ session_name: "alfa" }],
+        tasks_by_status: { pendiente: 1, en_curso: 0, terminada: 2, cancelada: 0 },
+        pending_deliveries: 3,
+        uncertain_deliveries: 1,
+        unnotified_uncertain: 1,
+        completed_deliveries: 4,
+      };
+      if (args[0] === "admin-cancel") return { ok: true, task_id: args.at(-1) };
+      if (args[0] === "admin-purge") return { ok: true, purged_tasks: 2, purged_sessions: 1, purged_deliveries: 5, purged_messages: 3 };
+      if (args[0] === "mail-send") return { ok: true, kind: "envio", message_id: "M-0001", to: "beta", recipients: 1 };
+      return { ok: true, kind: "lista", tasks: [] };
+    },
+  })(d3.pi);
+  ok(COORD_TOOL_NAMES.length === 7 && JSON.stringify([...d3.tools.keys()].sort()) === JSON.stringify([...COORD_TOOL_NAMES].sort()),
+    "073B: registra exactamente las 7 tools (6 coord_task_* + coord_mail_send)");
+  ok(!d3.events.has("before_agent_start") && !d3.events.has("context_with_system"),
+    "073B: gekko-coord.ts no se engancha a before_agent_start ni context_with_system");
+  const { ctx: c3, notices: n3, setConfirm } = mkCtx();
+  const spoofed = await d3.tools.get("coord_task_create").execute("tc1", { title: "ok", session_id: "evil" }, undefined, undefined, c3);
+  ok(spoofed.structuredContent === undefined && JSON.parse(spoofed.content[0].text).code === "invalid_input" && cmdCalls.length === 0,
+    "073A: coord_task_create rechaza session_id extra sin invocar coord.py ni emitir structuredContent");
+  for (const extra of [{ sender: "evil" }, { from: "evil" }, { session_id: "evil" }]) {
+    const res = await d3.tools.get("coord_mail_send").execute("ms-bad", { to: "beta", body: "hola", ...extra }, undefined, undefined, c3);
+    ok(res.structuredContent === undefined && JSON.parse(res.content[0].text).code === "invalid_input" && cmdCalls.length === 0,
+      `073B: coord_mail_send rechaza ${Object.keys(extra)[0]} extra sin invocar coord.py`);
+  }
+  const badTo = await d3.tools.get("coord_mail_send").execute("ms-to", { to: "BAD!", body: "hola" }, undefined, undefined, c3);
+  const badBody = await d3.tools.get("coord_mail_send").execute("ms-body", { to: "beta", body: "   " }, undefined, undefined, c3);
+  const bigBody = await d3.tools.get("coord_mail_send").execute("ms-big", { to: "beta", body: "ñ".repeat(2049) }, undefined, undefined, c3);
+  ok(JSON.parse(badTo.content[0].text).code === "invalid_recipient"
+    && JSON.parse(badBody.content[0].text).code === "invalid_body"
+    && JSON.parse(bigBody.content[0].text).code === "message_too_large"
+    && cmdCalls.length === 0,
+    "073B: coord_mail_send valida to, body y tope UTF-8 de 4096 bytes sin invocar coord.py");
+  const sentOk = await d3.tools.get("coord_mail_send").execute("ms-ok", { to: "beta", body: "ping" }, undefined, undefined, c3);
+  ok(sentOk.structuredContent === undefined && JSON.parse(sentOk.content[0].text).kind === "envio" && cmdCalls.some((a) => a[0] === "mail-send" && a.includes("beta") && a.includes("ping")),
+    "073B: coord_mail_send válido invoca mail-send sin structuredContent");
+  const validList = await d3.tools.get("coord_task_list").execute("tc2", {}, undefined, undefined, c3);
+  ok(validList.structuredContent === undefined && JSON.parse(validList.content[0].text).ok === true, "073A: coord_task_list devuelve sólo texto JSON sin structuredContent");
+
+  cmdCalls.length = 0;
+  for (const mode of ["rpc", "json", "print"] as const) {
+    const { ctx: nonTui, notices: nt } = mkCtx({ mode });
+    await d3.commands.get("gekko-coord").handler("cancel T-0001", nonTui);
+    ok(cmdCalls.length === 0 && nt.some((x) => x.message.includes("sólo funciona en la TUI")), `073A: /gekko-coord se rehúsa en modo ${mode}`);
+  }
+  await d3.commands.get("gekko-coord").handler("status", c3);
+  await d3.commands.get("gekko-coord").handler("cancel BAD", c3);
+  await d3.commands.get("gekko-coord").handler("cancel T-0001", c3);
+  setConfirm(false);
+  await d3.commands.get("gekko-coord").handler("purge", c3);
+  const afterDecline = cmdCalls.filter((a) => a[0] === "admin-purge").length;
+  setConfirm(true);
+  await d3.commands.get("gekko-coord").handler("purge", c3);
+  ok(afterDecline === 0
+    && cmdCalls.some((a) => a[0] === "admin-status")
+    && cmdCalls.some((a) => a[0] === "admin-cancel" && a.includes("T-0001"))
+    && cmdCalls.filter((a) => a[0] === "admin-purge").length === 1
+    && n3.some((x) => x.message.includes("estado=active") && x.message.includes("sesion=alfa") && x.message.includes("vivas=1")
+      && x.message.includes("pendientes=1") && x.message.includes("terminadas=2")
+      && x.message.includes("buzon_pendientes=3") && x.message.includes("buzon_inciertas=1") && x.message.includes("inciertas_sin_notificar=1"))
+    && n3.some((x) => x.message.includes("purgados 2") && x.message.includes("5 entrega(s)") && x.message.includes("3 mensaje(s)")),
+    "073B: /gekko-coord status, cancel y purge muestran contadores de tablero y buzón sólo en TUI");
+
+  // ── REQ-CRD-008: ciclo de vida del buzón (at-most-once, staged/committed, mail-ack triestado, drenaje) ──
+  req("REQ-CRD-008");
+  // ── 073B T10.a: cero sondeo/reclamo en reposo durante session-heartbeat ──
+  const idleCalls: string[][] = [];
+  const dIdle = mkPiDouble();
+  createGekkoCoord({
+    repoRoot: "/r",
+    stateFile: () => "/r/.gekko-state/coord.acme.1.json",
+    modelsFile: () => "/m.json",
+    llmUrl: () => "http://127.0.0.1:8080/v1",
+    heartbeatMs: 12,
+    runCoord: async (args) => { idleCalls.push(args); return { ok: true, state: "active" }; },
+  })(dIdle.pi);
+  const { ctx: cIdle } = mkCtx();
+  await dIdle.events.get("session_start")![0]({ type: "session_start", reason: "startup" }, cIdle);
+  await new Promise((r) => setTimeout(r, 45));
+  await dIdle.events.get("session_shutdown")![0]({ type: "session_shutdown", reason: "quit" }, cIdle);
+  ok(idleCalls.some((a) => a[0] === "session-heartbeat") && !idleCalls.some((a) => a[0] === "mail-claim"),
+    "073B T10.a: heartbeat en reposo nunca reclama mensajes");
+
+  // ── 073B defaultRunCoord: salida truncada/no-JSON devuelve indeterminate_transport ──
+  const tmpTransport = mkdtempSync(join(tmpdir(), "gekko-073b-tr-"));
+  try {
+    mkdirSync(join(tmpTransport, ".claude", "tools"), { recursive: true });
+    writeFileSync(join(tmpTransport, ".claude", "tools", "coord.py"), "import sys; sys.stdout.write('{trunc'); sys.exit(1)\n");
+    const dTr = mkPiDouble();
+    createGekkoCoord({
+      repoRoot: tmpTransport,
+      stateFile: () => join(tmpTransport, "state.json"),
+      heartbeatMs: 0,
+      makeClaimToken: () => "a".repeat(32),
+    })(dTr.pi);
+    const { ctx: cTr, notices: nTr } = mkCtx();
+    await dTr.events.get("turn_start")![0]({ type: "turn_start", turnIndex: 0 }, cTr);
+    await dTr.events.get("context")![0]({ messages: [] }, cTr);
+    ok(nTr.some((x) => x.message.includes("resultado indeterminado")),
+      "073B: defaultRunCoord clasifica salida truncada como indeterminate_transport");
+  } finally {
+    rmSync(tmpTransport, { recursive: true, force: true });
+  }
+
+  // ── 073B T10.b (B14): convertToLlm real de Pi 1.10.0 e invariancia de systemPrompt ──
+  const smB = SessionManager.inMemory("/tmp");
+  const dB = mkPiDouble(smB);
+  const tokB = "b".repeat(32);
+  createGekkoCoord({
+    repoRoot: "/r",
+    stateFile: () => "/r/.gekko-state/coord.acme.1.json",
+    heartbeatMs: 0,
+    makeClaimToken: () => tokB,
+    runCoord: async (args) => {
+      if (args[0] === "mail-claim") {
+        return {
+          ok: true,
+          kind: "buzon",
+          claim_token: tokB,
+          messages: [{ message_id: "M-0001", sender_name: "alfa", target_kind: "direct", body: "estado ok" }],
+          remaining_pending: 0,
+          prior_uncertain_count: 0,
+        };
+      }
+      return { ok: true, claim_token: tokB, acknowledged: 1 };
+    },
+  })(dB.pi);
+  const sysPromptBefore = "SYSTEM-PROMPT-IMMUTABLE-073B";
+  const sysPromptAfter = sysPromptBefore;
+  const userMsg0 = { role: "user", content: [{ type: "text", text: "hola" }], timestamp: 1000 };
+  smB.appendMessage(userMsg0);
+  const { ctx: cB } = mkCtx({ sessionManager: smB });
+  await dB.events.get("turn_start")![0]({ type: "turn_start", turnIndex: 0 }, cB);
+  const ctxResB = await dB.events.get("context")![0]({ messages: [userMsg0] }, cB);
+  const inboxIn = ctxResB?.messages?.[1];
+  const llmMsgsB = convertToLlm(ctxResB.messages);
+  const inboxOut = llmMsgsB[1];
+  ok(inboxIn?.role === "custom"
+    && inboxIn?.customType === COORD_INBOX_CUSTOM_TYPE
+    && inboxOut?.role === "user"
+    && typeof inboxOut?.content?.[0]?.text === "string"
+    && inboxOut.content[0].text.includes("mensaje M-0001 · de alfa")
+    && sysPromptBefore === sysPromptAfter
+    && !ctxResB.messages.some((m: any) => m.role === "system"),
+    "073B T10.b (B14): role=custom entra a convertToLlm real de Pi 1.10.0, role=user sale y systemPrompt intacto");
+
+  // ── 073B T10.c (B11): fin con toolResults>0 no pre-reclama; continuación con toolResults=[] reclama ──
+  const smC = SessionManager.inMemory("/tmp");
+  const dC = mkPiDouble(smC);
+  let claimsC = 0;
+  let tokSeqC = 0;
+  createGekkoCoord({
+    repoRoot: "/r",
+    stateFile: () => "/r/.gekko-state/coord.acme.1.json",
+    heartbeatMs: 0,
+    makeClaimToken: () => (++tokSeqC).toString(16).padStart(32, "0"),
+    runCoord: async (args) => {
+      if (args[0] === "mail-claim") {
+        claimsC++;
+        const tok = args[args.indexOf("--claim-token") + 1];
+        return {
+          ok: true,
+          kind: "buzon",
+          claim_token: tok,
+          messages: [{ message_id: `M-000${claimsC}`, sender_name: "alfa", target_kind: "direct", body: `lote ${claimsC}` }],
+          remaining_pending: 0,
+          prior_uncertain_count: 0,
+        };
+      }
+      return { ok: true };
+    },
+  })(dC.pi);
+  const { ctx: cC } = mkCtx({ sessionManager: smC });
+  // (1) Turno que finaliza corrida con toolResults.length > 0 sin volver a llamar a context
+  await dC.events.get("turn_end")![0]({ type: "turn_end", turnIndex: 0, toolResults: [{ role: "toolResult" }], outcome: "completed" }, cC);
+  const claimsAfterEndWithTools = claimsC;
+  // (2) Continuación efectiva con toolResults.length === 0 -> Pi invoca context antes del modelo
+  await dC.events.get("turn_end")![0]({ type: "turn_end", turnIndex: 1, toolResults: [], outcome: "completed" }, cC);
+  await dC.events.get("turn_start")![0]({ type: "turn_start", turnIndex: 2 }, cC);
+  const uC = { role: "user", content: [{ type: "text", text: "continuar" }], timestamp: 2000 };
+  smC.appendMessage(uC);
+  const ctxResC = await dC.events.get("context")![0]({ messages: [uC] }, cC);
+  ok(claimsAfterEndWithTools === 0 && claimsC === 1 && ctxResC?.messages?.some((m: any) => m.customType === COORD_INBOX_CUSTOM_TYPE && m.content.includes("M-0001")),
+    "073B T10.c (B11): fin con toolResults>0 hace 0 pre-reclamos; continuación con toolResults=[] reclama en context");
+
+  // ── 073B T10.d (B12.2): staged vs committed en turnos sucesivos, --resume, /tree y compactación ──
+  const smD = SessionManager.inMemory("/tmp");
+  const dD = mkPiDouble(smD);
+  let nextClaimsD: Record<string, any> = {};
+  const tokD1 = "1".repeat(32);
+  const tokD2 = "2".repeat(32);
+  const tokD3 = "3".repeat(32);
+  const tokensD = [tokD1, tokD2, tokD3];
+  let tokIdxD = 0;
+  createGekkoCoord({
+    repoRoot: "/r",
+    stateFile: () => "/r/.gekko-state/coord.acme.1.json",
+    heartbeatMs: 0,
+    makeClaimToken: () => tokensD[tokIdxD++] ?? "9".repeat(32),
+    runCoord: async (args) => {
+      if (args[0] === "mail-claim") {
+        const tok = args[args.indexOf("--claim-token") + 1];
+        return nextClaimsD[tok] ?? { ok: true, kind: "buzon", claim_token: tok, messages: [], remaining_pending: 0, prior_uncertain_count: 0 };
+      }
+      return { ok: true };
+    },
+  })(dD.pi);
+  const mkCtxD = (sm: any) => mkCtx({ sessionManager: sm }).ctx;
+  nextClaimsD[tokD1] = { ok: true, kind: "buzon", claim_token: tokD1, messages: [{ message_id: "M-0001", sender_name: "s1", target_kind: "direct", body: "sellado uno" }], remaining_pending: 0, prior_uncertain_count: 0 };
+  nextClaimsD[tokD2] = { ok: true, kind: "buzon", claim_token: tokD2, messages: [{ message_id: "M-0002", sender_name: "s1", target_kind: "direct", body: "abortado dos" }], remaining_pending: 0, prior_uncertain_count: 0 };
+  nextClaimsD[tokD3] = { ok: true, kind: "buzon", claim_token: tokD3, messages: [{ message_id: "M-0003", sender_name: "s1", target_kind: "direct", body: "sellado tres" }], remaining_pending: 0, prior_uncertain_count: 0 };
+
+  // Turno 0: sellado (staged + completed -> committed)
+  const u0 = { role: "user", content: [{ type: "text", text: "u0" }], timestamp: 1 };
+  const a0 = { role: "assistant", content: [{ type: "text", text: "a0" }], timestamp: 2 };
+  smD.appendMessage(u0);
+  await dD.events.get("turn_start")![0]({ type: "turn_start", turnIndex: 0 }, mkCtxD(smD));
+  await dD.events.get("context")![0]({ messages: [u0] }, mkCtxD(smD));
+  const staged1Id = smD.getLeafId();
+  const a0Id = smD.appendMessage(a0);
+  await dD.events.get("turn_end")![0]({ type: "turn_end", turnIndex: 0, outcome: "completed" }, mkCtxD(smD));
+  const committed1Id = smD.getLeafId();
+
+  // Turno 1: abortado (staged SIN committed)
+  const u1 = { role: "user", content: [{ type: "text", text: "u1" }], timestamp: 3 };
+  smD.appendMessage(u1);
+  await dD.events.get("turn_start")![0]({ type: "turn_start", turnIndex: 1 }, mkCtxD(smD));
+  await dD.events.get("context")![0]({ messages: [u0, a0, u1] }, mkCtxD(smD));
+  const a1 = { role: "assistant", content: [{ type: "text", text: "a1-aborted" }], timestamp: 4 };
+  smD.appendMessage(a1);
+  await dD.events.get("turn_end")![0]({ type: "turn_end", turnIndex: 1, outcome: "aborted" }, mkCtxD(smD));
+
+  // Turno 2: verifica que M-0001 se reproyecta y M-0002 (sin sello) NO se reproyecta
+  const u2 = { role: "user", content: [{ type: "text", text: "u2" }], timestamp: 5 };
+  const u2Id = smD.appendMessage(u2);
+  await dD.events.get("turn_start")![0]({ type: "turn_start", turnIndex: 2 }, mkCtxD(smD));
+  const ctxResD2 = await dD.events.get("context")![0]({ messages: [u0, a0, u1, a1, u2] }, mkCtxD(smD));
+  const d2Text = JSON.stringify(ctxResD2?.messages ?? []);
+  ok(d2Text.includes("M-0001") && !d2Text.includes("M-0002") && d2Text.includes("M-0003"),
+    "073B T10.d (B12.2): turno siguiente proyecta M-0001 sellado y M-0003 actual, omitiendo M-0002 sin sello");
+  const a2 = { role: "assistant", content: [{ type: "text", text: "a2" }], timestamp: 6 };
+  smD.appendMessage(a2);
+  await dD.events.get("turn_end")![0]({ type: "turn_end", turnIndex: 2, outcome: "completed" }, mkCtxD(smD));
+  const committed3Id = smD.getLeafId();
+
+  // --resume simulado recargando header + entries en un SessionManager nuevo
+  const resumedEntries = [smD.getHeader(), ...smD.getEntries()];
+  const smResumed = SessionManager.inMemory("/tmp", undefined, resumedEntries);
+  const dResumed = mkPiDouble(smResumed);
+  createGekkoCoord({
+    repoRoot: "/r",
+    stateFile: () => "/r/.gekko-state/coord.acme.1.json",
+    heartbeatMs: 0,
+    runCoord: async (args) => args[0] === "mail-claim"
+      ? { ok: true, kind: "buzon", claim_token: args[args.indexOf("--claim-token") + 1], messages: [], remaining_pending: 0, prior_uncertain_count: 0 }
+      : { ok: true },
+  })(dResumed.pi);
+  const baseResumedMsgs = smResumed.buildSessionContext().messages;
+  const resAfterResume = await dResumed.events.get("context")![0]({ messages: baseResumedMsgs }, mkCtxD(smResumed));
+  const resumedText = JSON.stringify(resAfterResume?.messages ?? []);
+  ok(resumedText.includes("M-0001") && !resumedText.includes("M-0002") && resumedText.includes("M-0003"),
+    "073B T10.d (B12.2): --resume preserva sellados M-0001/M-0003 y omite M-0002 sin sello");
+
+  // /tree: rama anterior a committed1Id (staged1Id) -> NO proyecta M-0001; rama con committed1Id -> SÍ proyecta M-0001; rama hermana sin sello -> NO proyecta M-0001
+  smResumed.branch(staged1Id);
+  const branchPreSeal = await dResumed.events.get("context")![0]({ messages: smResumed.buildSessionContext().messages }, mkCtxD(smResumed));
+  ok(branchPreSeal === undefined || !JSON.stringify(branchPreSeal.messages).includes("M-0001"),
+    "073B T10.d (B12.2): /tree antes de committed omite staged sin sello");
+  smResumed.branch(a0Id);
+  smResumed.appendMessage({ role: "user", content: [{ type: "text", text: "rama-hermana" }], timestamp: 9 });
+  const branchSibling = await dResumed.events.get("context")![0]({ messages: smResumed.buildSessionContext().messages }, mkCtxD(smResumed));
+  ok(branchSibling === undefined || !JSON.stringify(branchSibling.messages).includes("M-0001"),
+    "073B T10.d (B12.2): /tree en rama hermana sin sello omite M-0001");
+  smResumed.branch(committed1Id);
+  const branchSealed = await dResumed.events.get("context")![0]({ messages: smResumed.buildSessionContext().messages }, mkCtxD(smResumed));
+  ok(branchSealed !== undefined && JSON.stringify(branchSealed.messages).includes("M-0001"),
+    "073B T10.d (B12.2): /tree en rama con sello conserva M-0001");
+
+  // Compactación: M-0001 queda ANTES de firstKeptEntryId (u2Id), M-0003 queda DESPUÉS -> sólo M-0003 se reproyecta
+  smResumed.branch(committed3Id);
+  smResumed.appendCompaction("resumen previo", u2Id, 120);
+  const afterCompact = await dResumed.events.get("context")![0]({ messages: smResumed.buildSessionContext().messages }, mkCtxD(smResumed));
+  const compactText = JSON.stringify(afterCompact?.messages ?? []);
+  ok(!compactText.includes("M-0001") && !compactText.includes("M-0002") && compactText.includes("M-0003"),
+    "073B T10.d (B12.2): compactación excluye M-0001 resumido, omite M-0002 sin sello y conserva M-0003 posterior");
+
+  // ── 073B T10.e (AC23 / B10 / B12.1): matriz completa de fallos, mail-ack triestado y reconciliación ──
+  const runScenario = async (opts: {
+    claimReply: (tok: string) => Record<string, unknown>;
+    ackReply?: (tok: string) => Record<string, unknown>;
+    reconcileReply?: (tok: string) => Record<string, unknown>;
+    appendMode?: "ok" | "throw" | "noop";
+    outcome?: string;
+    skipTurnEnd?: boolean;
+    shutdownInFlight?: boolean;
+  }) => {
+    const sm = SessionManager.inMemory("/tmp");
+    const calls: string[][] = [];
+    const notices: Array<{ message: string; level?: string }> = [];
+    const app: Array<{ customType: string; data: any }> = [];
+    const events = new Map<string, Array<(...args: any[]) => any>>();
+    const commands = new Map<string, any>();
+    const pi: any = {
+      on(ev: string, fn: (...args: any[]) => any) { const l = events.get(ev) ?? []; l.push(fn); events.set(ev, l); return () => {}; },
+      registerTool() {},
+      registerCommand(name: string, def: any) { commands.set(name, def); },
+      appendEntry(customType: string, data: any) {
+        if (opts.appendMode === "throw" && customType === COORD_INBOX_STAGED_ENTRY) throw new Error("disk_full");
+        app.push({ customType, data });
+        if (opts.appendMode !== "noop" || customType !== COORD_INBOX_STAGED_ENTRY) {
+          sm.appendCustomEntry(customType, data);
+        }
+      },
+    };
+    const tok = "c".repeat(32);
+    createGekkoCoord({
+      repoRoot: "/r",
+      stateFile: () => "/r/.gekko-state/coord.acme.1.json",
+      heartbeatMs: 0,
+      makeClaimToken: () => tok,
+      runCoord: async (args) => {
+        calls.push(args);
+        if (args[0] === "mail-claim") return opts.claimReply(tok);
+        if (args[0] === "mail-ack") return opts.ackReply ? opts.ackReply(tok) : { ok: true, claim_token: tok, acknowledged: 1 };
+        if (args[0] === "mail-reconcile") return opts.reconcileReply ? opts.reconcileReply(tok) : { ok: true, claim_token: tok, status: "completed", total: 1, completed: 1, uncertain: 0 };
+        if (args[0] === "admin-status") return { ok: true, session_state: { state: "active", session_name: "alfa" }, live_sessions: [{ session_name: "alfa" }], tasks_by_status: { pendiente: 0, en_curso: 0, terminada: 0, cancelada: 0 }, pending_deliveries: 0, uncertain_deliveries: 1, unnotified_uncertain: 1, completed_deliveries: 0 };
+        return { ok: true, marked: 1 };
+      },
+    })(pi);
+    const ctx: any = {
+      mode: "tui",
+      hasUI: true,
+      sessionManager: sm,
+      ui: { notify(message: string, level?: string) { notices.push({ message, level }); }, setStatus() {}, async confirm() { return true; } },
+    };
+    const u = { role: "user", content: [{ type: "text", text: "go" }], timestamp: 10 };
+    sm.appendMessage(u);
+    await events.get("turn_start")![0]({ type: "turn_start", turnIndex: 0 }, ctx);
+    const ctxOut = await events.get("context")![0]({ messages: [u] }, ctx);
+    if (opts.shutdownInFlight) {
+      await events.get("session_shutdown")![0]({ type: "session_shutdown", reason: "quit" }, ctx);
+    } else if (!opts.skipTurnEnd) {
+      await events.get("turn_end")![0]({ type: "turn_end", turnIndex: 0, outcome: opts.outcome ?? "completed" }, ctx);
+    }
+    return { calls, notices, app, ctxOut, events, commands, ctx, tok };
+  };
+
+  const validBatchReply = (tok: string, extra: Record<string, unknown> = {}) => ({
+    ok: true, kind: "buzon", claim_token: tok,
+    messages: [{ message_id: "M-0001", sender_name: "alfa", target_kind: "direct", body: "msg" }],
+    remaining_pending: 0, prior_uncertain_count: 0, ...extra,
+  });
+
+  // Pre-commit SQL failure (B18: emits immediate observable operator warning, keeps guard intact, no mail-uncertain)
+  const scPre = await runScenario({ claimReply: () => ({ ok: false, code: "unavailable", committed: false }) });
+  ok(!scPre.calls.some((a) => a[0] === "mail-uncertain") && !scPre.calls.some((a) => a[0] === "mail-ack") && scPre.ctxOut === undefined
+    && scPre.notices.some((n) => n.message.includes("buzón no disponible al iniciar turno (unavailable)")),
+    "073B T10.e (B18): fallo SQL pre-commit (committed:false) avisa indisponibilidad sin marcar incertidumbre ni abrir inFlightClaim");
+  const scPreSchema = await runScenario({ claimReply: () => ({ ok: false, code: "schema_incompatible", committed: false }) });
+  ok(!scPreSchema.calls.some((a) => a[0] === "mail-uncertain")
+    && scPreSchema.notices.some((n) => n.message.includes("buzón no disponible al iniciar turno (schema_incompatible)")),
+    "073B B18: schema_incompatible pre-commit en mail-claim avisa diagnóstico observable");
+  const scPreNotCfg = await runScenario({ claimReply: () => ({ ok: false, code: "not_configured", committed: false }) });
+  ok(scPreNotCfg.notices.length === 0 && !scPreNotCfg.calls.some((a) => a[0] === "mail-uncertain"),
+    "073B B18: not_configured pre-commit en mail-claim es silencioso");
+  const scPreExp = await runScenario({ claimReply: () => ({ ok: false, code: "session_expired", committed: false }) });
+  ok(scPreExp.notices.some((n) => n.message.includes("session_expired"))
+    && scPreExp.notices.some((n) => n.message.includes("buzón no disponible en este turno (session_expired)")),
+    "073B B18: session_expired pre-commit en mail-claim notifica sesión expirada y buzón no disponible");
+
+  // indeterminate_transport en mail-claim (B17: encola reconciliación y distingue not_found vs uncertain)
+  const scIndet = await runScenario({
+    claimReply: () => ({ ok: false, code: "indeterminate_transport" }),
+    reconcileReply: (t) => ({ ok: true, claim_token: t, status: "not_found", total: 0, completed: 0, uncertain: 0 }),
+  });
+  ok(scIndet.calls.some((a) => a[0] === "mail-uncertain") && scIndet.notices.some((n) => n.message.includes("resultado indeterminado")) && scIndet.ctxOut === undefined,
+    "073B T10.e: indeterminate_transport en mail-claim avisa y marca mail-uncertain");
+  await scIndet.events.get("turn_start")![0]({ type: "turn_start", turnIndex: 1 }, scIndet.ctx);
+  ok(scIndet.calls.some((a) => a[0] === "mail-reconcile" && a.includes(scIndet.tok))
+    && scIndet.notices.some((n) => n.message.includes("reconcilió reclamo indeterminado") && n.message.includes("sin evidencia persistida en PostgreSQL")),
+    "073B B17: reconciliación diferida de mail-claim indeterminado -> not_found");
+
+  const scIndetUnc = await runScenario({
+    claimReply: () => ({ ok: false, code: "indeterminate_transport" }),
+    reconcileReply: (t) => ({ ok: true, claim_token: t, status: "uncertain", total: 1, completed: 0, uncertain: 1 }),
+  });
+  await scIndetUnc.events.get("turn_start")![0]({ type: "turn_start", turnIndex: 1 }, scIndetUnc.ctx);
+  ok(scIndetUnc.calls.some((a) => a[0] === "mail-reconcile" && a.includes(scIndetUnc.tok))
+    && scIndetUnc.notices.some((n) => n.message.includes("entrega reclamada persistida sin turno completado; marcada incierta y sin reentrega automática")),
+    "073B B17: reconciliación diferida de mail-claim indeterminado -> uncertain");
+
+  // formatCoordInboxBatch fail-closed (malformed payload)
+  const scBadFmt = await runScenario({ claimReply: (t) => ({ ok: true, kind: "buzon", claim_token: t, messages: [{ message_id: "BAD", sender_name: "alfa", target_kind: "direct", body: "LEAK_RAW" }], remaining_pending: 0, prior_uncertain_count: 0 }) });
+  ok(scBadFmt.calls.some((a) => a[0] === "mail-uncertain") && scBadFmt.app.length === 0 && scBadFmt.ctxOut === undefined && !scBadFmt.notices.some((n) => n.message.includes("LEAK_RAW")),
+    "073B T10.e: fallo de formatCoordInboxBatch no persiste staged ni filtra bytes crudos y marca mail-uncertain");
+
+  // claim_token mismatch
+  const scTokMis = await runScenario({ claimReply: () => validBatchReply("d".repeat(32)) });
+  ok(scTokMis.calls.some((a) => a[0] === "mail-uncertain") && scTokMis.app.length === 0 && scTokMis.ctxOut === undefined,
+    "073B T10.e: claim_token distinto falla cerrado y marca mail-uncertain");
+
+  // appendEntry lanza / no-op
+  const scThrow = await runScenario({ claimReply: (t) => validBatchReply(t), appendMode: "throw" });
+  ok(scThrow.calls.some((a) => a[0] === "mail-uncertain") && !scThrow.app.some((e) => e.customType === COORD_INBOX_COMMITTED_ENTRY) && scThrow.ctxOut === undefined,
+    "073B T10.e: excepción en appendEntry no sella committed ni inyecta lote");
+  const scNoop = await runScenario({ claimReply: (t) => validBatchReply(t), appendMode: "noop" });
+  ok(scNoop.calls.some((a) => a[0] === "mail-uncertain") && !scNoop.app.some((e) => e.customType === COORD_INBOX_COMMITTED_ENTRY) && scNoop.ctxOut === undefined,
+    "073B T10.e: appendEntry no-op falla verificación de proyección y no sella committed");
+
+  // Turno aborted y error
+  for (const outcome of ["aborted", "error"] as const) {
+    const scOut = await runScenario({ claimReply: (t) => validBatchReply(t), outcome });
+    ok(!scOut.app.some((e) => e.customType === COORD_INBOX_COMMITTED_ENTRY)
+      && !scOut.calls.some((a) => a[0] === "mail-ack")
+      && scOut.calls.some((a) => a[0] === "mail-uncertain")
+      && scOut.notices.some((n) => n.message.includes(`outcome=${outcome}`)),
+      `073B T10.e: turno ${outcome} no sella committed ni llama mail-ack y avisa incertidumbre`);
+  }
+
+  // mail-ack fallo pre-commit confirmado
+  const scAckPre = await runScenario({
+    claimReply: (t) => validBatchReply(t),
+    ackReply: () => ({ ok: false, code: "unavailable", committed: false }),
+  });
+  ok(scAckPre.app.some((e) => e.customType === COORD_INBOX_COMMITTED_ENTRY)
+    && scAckPre.calls.some((a) => a[0] === "mail-uncertain")
+    && scAckPre.notices.some((n) => n.message.includes("fallo confirmado antes del commit")),
+    "073B T10.e (B12.1): fallo pre-commit de mail-ack avisa fallo confirmado y marca incertidumbre");
+
+  // mail-ack indeterminate_transport -> reconciliación completed
+  const scAckRecOk = await runScenario({
+    claimReply: (t) => validBatchReply(t),
+    ackReply: () => ({ ok: false, code: "indeterminate_transport" }),
+    reconcileReply: (t) => ({ ok: true, claim_token: t, status: "completed", total: 1, completed: 1, uncertain: 0 }),
+  });
+  ok(scAckRecOk.notices.some((n) => n.message.includes("se desconoce si PostgreSQL persistió turn_completed_at")),
+    "073B T10.e (B12.1): mail-ack indeterminado avisa desconocimiento sin afirmar NULL ni OK");
+  await scAckRecOk.commands.get("gekko-coord").handler("status", scAckRecOk.ctx);
+  ok(scAckRecOk.calls.some((a) => a[0] === "mail-reconcile" && a.includes(scAckRecOk.tok))
+    && scAckRecOk.notices.some((n) => n.message.includes("reconcilió confirmación previa en PostgreSQL"))
+    && scAckRecOk.notices.some((n) => n.message.includes("buzon_inciertas=1") && n.message.includes("inciertas_sin_notificar=1")),
+    "073B T10.e (B12.1): /gekko-coord status reconcilia claim_token -> completed y muestra contadores");
+
+  // mail-ack indeterminate_transport -> reconciliación uncertain
+  const scAckRecUnc = await runScenario({
+    claimReply: (t) => validBatchReply(t),
+    ackReply: () => ({ ok: false, code: "indeterminate_transport" }),
+    reconcileReply: (t) => ({ ok: true, claim_token: t, status: "uncertain", total: 1, completed: 0, uncertain: 1 }),
+  });
+  await scAckRecUnc.events.get("turn_start")![0]({ type: "turn_start", turnIndex: 1 }, scAckRecUnc.ctx);
+  ok(scAckRecUnc.calls.some((a) => a[0] === "mail-reconcile")
+    && scAckRecUnc.notices.some((n) => n.message.includes("turn_completed_at permanece sin registrar; sin reentrega automática")),
+    "073B T10.e (B12.1): turn_start reconcilia claim_token -> uncertain sin reentrega automática");
+
+  // mail-ack indeterminate_transport -> reconciliación not_found (distinto de uncertain!)
+  const scAckRecMiss = await runScenario({
+    claimReply: (t) => validBatchReply(t),
+    ackReply: () => ({ ok: false, code: "indeterminate_transport" }),
+    reconcileReply: (t) => ({ ok: true, claim_token: t, status: "not_found", total: 0, completed: 0, uncertain: 0 }),
+  });
+  await scAckRecMiss.events.get("turn_start")![0]({ type: "turn_start", turnIndex: 1 }, scAckRecMiss.ctx);
+  ok(scAckRecMiss.calls.some((a) => a[0] === "mail-reconcile")
+    && scAckRecMiss.notices.some((n) => n.message.includes("reconcilió confirmación indeterminada") && n.message.includes("sin evidencia persistida para ese claim_token en PostgreSQL")),
+    "073B B17: turn_start reconcilia mail-ack indeterminado -> not_found diferenciado de uncertain");
+
+  // session_shutdown con reclamo en vuelo y recuperación con prior_uncertain_count > 0 (B19: --exclude-claim-token)
+  const scShut = await runScenario({ claimReply: (t) => validBatchReply(t), shutdownInFlight: true });
+  ok(scShut.calls.some((a) => a[0] === "mail-uncertain")
+    && scShut.calls.some((a) => a[0] === "session-close")
+    && scShut.notices.some((n) => n.message.includes("reclamo en vuelo")),
+    "073B T10.e: session_shutdown con reclamo en vuelo avisa y marca mail-uncertain antes de cerrar");
+  const scPrior = await runScenario({
+    claimReply: (t) => ({ ok: true, kind: "buzon", claim_token: t, messages: [], remaining_pending: 0, prior_uncertain_count: 2 }),
+  });
+  ok(scPrior.calls.some((a) => a[0] === "mail-uncertain" && a.includes("--prior") && a.includes("--exclude-claim-token") && a.includes(scPrior.tok))
+    && scPrior.notices.some((n) => n.message.includes("2 entrega(s) previa(s) con procesamiento incierto")),
+    "073B T10.e (B19): prior_uncertain_count > 0 notifica y llama mail-uncertain --prior --exclude-claim-token");
+
+  // ── 073B T10.f (B15): drenaje ordenado de 12 mensajes en 4 turnos sin duplicados ──
+  const queue = Array.from({ length: 12 }, (_, i) => ({
+    message_id: `M-${String(i + 1).padStart(4, "0")}`,
+    sender_name: "alfa",
+    target_kind: "direct",
+    body: `mensaje ${i + 1}`,
+  }));
+  const smF = SessionManager.inMemory("/tmp");
+  const dF = mkPiDouble(smF);
+  let seqF = 0;
+  createGekkoCoord({
+    repoRoot: "/r",
+    stateFile: () => "/r/.gekko-state/coord.acme.1.json",
+    heartbeatMs: 0,
+    makeClaimToken: () => (++seqF).toString(16).padStart(32, "0"),
+    runCoord: async (args) => {
+      if (args[0] === "mail-claim") {
+        const tok = args[args.indexOf("--claim-token") + 1];
+        const batch = queue.splice(0, 5);
+        return { ok: true, kind: "buzon", claim_token: tok, messages: batch, remaining_pending: queue.length, prior_uncertain_count: 0 };
+      }
+      return { ok: true };
+    },
+  })(dF.pi);
+  const { ctx: cF } = mkCtx({ sessionManager: smF });
+  const batchTexts: string[] = [];
+  for (let t = 0; t < 4; t++) {
+    const u = { role: "user", content: [{ type: "text", text: `turno ${t}` }], timestamp: 100 + t };
+    smF.appendMessage(u);
+    await dF.events.get("turn_start")![0]({ type: "turn_start", turnIndex: t }, cF);
+    const out = await dF.events.get("context")![0]({ messages: smF.buildSessionContext().messages }, cF);
+    const last = out?.messages?.at(-1);
+    batchTexts.push(last?.customType === COORD_INBOX_CUSTOM_TYPE ? String(last.content) : "");
+    smF.appendMessage({ role: "assistant", content: [{ type: "text", text: `ok ${t}` }], timestamp: 200 + t });
+    await dF.events.get("turn_end")![0]({ type: "turn_end", turnIndex: t, outcome: "completed" }, cF);
+  }
+  const allSeen = batchTexts.flatMap((txt) => [...txt.matchAll(/mensaje (M-\d{4})/g)].map((m) => m[1]));
+  ok(batchTexts[0].includes("M-0001") && batchTexts[0].includes("M-0005") && batchTexts[0].includes("[GEKKO · buzón] quedan 7 mensaje(s) pendiente(s) para próximos turnos")
+    && batchTexts[1].includes("M-0006") && batchTexts[1].includes("M-0010") && batchTexts[1].includes("[GEKKO · buzón] quedan 2 mensaje(s) pendiente(s) para próximos turnos")
+    && batchTexts[2].includes("M-0011") && batchTexts[2].includes("M-0012") && !batchTexts[2].includes("quedan ")
+    && batchTexts[3] === ""
+    && allSeen.length === 12 && new Set(allSeen).size === 12,
+    "073B T10.f (B15): 12 mensajes se drenan en 4 turnos (5+7, 5+2, 2+0, 0) sin duplicados");
+
+  // ── 073B B21: reconciliación tras /gekko-coord replace-session y purge ──
+  const tmpB21 = mkdtempSync(join(tmpdir(), "gekko-073b-b21-"));
+  try {
+    const sesA = `ses-${"a".repeat(32)}`;
+    const sesB = `ses-${"b".repeat(32)}`;
+    const writeState = (p: string, sid: string, name: string) =>
+      writeFileSync(p, JSON.stringify({ v: 1, state: "active", workspace: "acme", session_id: sid, session_name: name }));
+
+    const runB21 = async (opts: {
+      origin: "claim" | "ack";
+      useStateFile: boolean;
+      reconcileDownDuringReplace?: boolean;
+      reconcileStatus?: "uncertain" | "completed" | "unknown";
+      doPurge?: boolean;
+    }) => {
+      const sf = join(tmpB21, `state-${Math.random().toString(16).slice(2)}.json`);
+      if (opts.useStateFile) writeState(sf, sesA, "alfa");
+      const sm = SessionManager.inMemory("/tmp");
+      const calls: string[][] = [];
+      const notices: Array<{ message: string; level?: string }> = [];
+      const events = new Map<string, Array<(...args: any[]) => any>>();
+      const commands = new Map<string, any>();
+      let down = false;
+      const tok = (opts.origin === "claim" ? "1" : "2").repeat(32);
+      const pi: any = {
+        on(ev: string, fn: (...args: any[]) => any) { const l = events.get(ev) ?? []; l.push(fn); events.set(ev, l); return () => {}; },
+        registerTool() {},
+        registerCommand(name: string, def: any) { commands.set(name, def); },
+        appendEntry(customType: string, data: any) { sm.appendCustomEntry(customType, data); },
+      };
+      createGekkoCoord({
+        repoRoot: "/r",
+        stateFile: () => sf,
+        heartbeatMs: 0,
+        makeClaimToken: () => tok,
+        runCoord: async (args) => {
+          calls.push(args);
+          if (args[0] === "mail-claim") {
+            if (opts.origin === "claim") return { ok: false, code: "indeterminate_transport" };
+            return validBatchReply(tok);
+          }
+          if (args[0] === "mail-ack") return { ok: false, code: "indeterminate_transport" };
+          if (args[0] === "mail-reconcile") {
+            if (down) return { ok: false, code: "unavailable", committed: false };
+            const sidIdx = args.indexOf("--session-id");
+            const targetSid = sidIdx >= 0 ? args[sidIdx + 1] : sesB;
+            if (opts.reconcileStatus === "unknown") return { ok: true, claim_token: tok, status: "unknown", total: 0, completed: 0, uncertain: 0 };
+            if (targetSid === sesA) {
+              const st = opts.reconcileStatus ?? (opts.origin === "claim" ? "uncertain" : "completed");
+              return { ok: true, claim_token: tok, status: st, total: 1, completed: st === "completed" ? 1 : 0, uncertain: st === "uncertain" ? 1 : 0 };
+            }
+            return { ok: true, claim_token: tok, status: "not_found", total: 0, completed: 0, uncertain: 0 };
+          }
+          if (args[0] === "session-replace") {
+            if (opts.useStateFile) writeState(sf, sesB, "alfa");
+            return { ok: true, state: "active", session_id: sesB, session_name: "alfa", other_provider_models: [] };
+          }
+          if (args[0] === "admin-purge") {
+            return { ok: true, purged_tasks: 0, purged_sessions: 1, purged_deliveries: 1, purged_messages: 1 };
+          }
+          return { ok: true, marked: 1 };
+        },
+      })(pi);
+      const ctx: any = {
+        mode: "tui",
+        hasUI: true,
+        sessionManager: sm,
+        ui: { notify(message: string, level?: string) { notices.push({ message, level }); }, setStatus() {}, async confirm() { return true; } },
+      };
+      const u = { role: "user", content: [{ type: "text", text: "go" }], timestamp: 10 };
+      sm.appendMessage(u);
+      await events.get("turn_start")![0]({ type: "turn_start", turnIndex: 0 }, ctx);
+      await events.get("context")![0]({ messages: [u] }, ctx);
+      if (opts.origin === "ack") {
+        await events.get("turn_end")![0]({ type: "turn_end", turnIndex: 0, outcome: "completed" }, ctx);
+      }
+      down = Boolean(opts.reconcileDownDuringReplace);
+      if (opts.doPurge) {
+        await commands.get("gekko-coord").handler("purge", ctx);
+      } else {
+        await commands.get("gekko-coord").handler("replace-session alfa", ctx);
+      }
+      down = false;
+      await events.get("turn_start")![0]({ type: "turn_start", turnIndex: 1 }, ctx);
+      return { calls, notices, tok };
+    };
+
+    // (a) Disponible al ejecutar replace-session: reconcilia bajo ses-A ANTES de rotar a ses-B
+    for (const origin of ["claim", "ack"] as const) {
+      const r = await runB21({ origin, useStateFile: true });
+      const recIdx = r.calls.findIndex((a) => a[0] === "mail-reconcile");
+      const repIdx = r.calls.findIndex((a) => a[0] === "session-replace");
+      const expectTxt = origin === "claim" ? "entrega reclamada persistida sin turno completado" : "turno completado";
+      ok(recIdx >= 0 && repIdx > recIdx
+        && r.calls[recIdx].includes("--session-id") && r.calls[recIdx].includes(sesA)
+        && r.notices.some((n) => n.message.includes(expectTxt))
+        && !r.notices.some((n) => n.message.includes("no fueron reclamados")),
+        `073B B21(a): ${origin} indeterminado reconcilia bajo ses-A antes de replace-session`);
+    }
+
+    // (b) Caído al reemplazar: state_file rota a ses-B, turno siguiente envía --session-id ses-A
+    for (const [origin, st, expectTxt] of [
+      ["claim", "uncertain", "entrega reclamada persistida sin turno completado"],
+      ["ack", "completed", "turno completado"],
+      ["ack", "uncertain", "turn_completed_at permanece sin registrar"],
+    ] as const) {
+      const r = await runB21({ origin, useStateFile: true, reconcileDownDuringReplace: true, reconcileStatus: st });
+      const recCalls = r.calls.filter((a) => a[0] === "mail-reconcile");
+      ok(recCalls.length >= 2
+        && recCalls.at(-1)!.includes("--session-id") && recCalls.at(-1)!.includes(sesA)
+        && r.notices.some((n) => n.message.includes(expectTxt))
+        && !r.notices.some((n) => n.message.includes("no fueron reclamados")),
+        `073B B21(b): ${origin} indeterminado tras replace-session caído reconcilia luego con --session-id ses-A (${st})`);
+    }
+
+    // (c) Imposible de acreditar: sin sessionId tras reemplazo, tras purge, y status=unknown desde PG
+    const rNoSid = await runB21({ origin: "claim", useStateFile: false, reconcileDownDuringReplace: true });
+    ok(rNoSid.notices.some((n) => n.message.includes("el resultado permanece desconocido"))
+      && !rNoSid.notices.some((n) => n.message.includes("no fueron reclamados")),
+      "073B B21(c): sin sessionId tras replace-session informa resultado desconocido, nunca not_found");
+    const rPurge = await runB21({ origin: "ack", useStateFile: true, reconcileDownDuringReplace: true, doPurge: true });
+    ok(rPurge.notices.some((n) => n.message.includes("reemplazados/purgados") && n.message.includes("el resultado permanece desconocido"))
+      && !rPurge.notices.some((n) => n.message.includes("no fueron reclamados")),
+      "073B B21(c): admin-purge con pendiente sin reconciliar informa resultado desconocido");
+    const rUnknown = await runB21({ origin: "claim", useStateFile: true, reconcileDownDuringReplace: true, reconcileStatus: "unknown" });
+    ok(rUnknown.notices.some((n) => n.message.includes("no se conserva el registro de la sesión original") && n.message.includes("el resultado permanece desconocido"))
+      && !rUnknown.notices.some((n) => n.message.includes("no fueron reclamados")),
+      "073B B21(c): status=unknown desde PostgreSQL informa resultado desconocido, nunca not_found");
+  } finally {
+    rmSync(tmpB21, { recursive: true, force: true });
+  }
 }

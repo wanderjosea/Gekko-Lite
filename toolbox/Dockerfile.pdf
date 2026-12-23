@@ -1,0 +1,93 @@
+# Debian forky-slim, published linux/amd64 manifest for 2026-11-23.
+FROM docker.io/library/debian@sha256:532db59ad86eca09993d85f10a77e61c835597f45abaa9167d31ae2be0b83079 AS packages
+
+# --no-hosts and --dns=none preserve these files during RUN.
+COPY --chmod=0644 build-hosts /etc/hosts
+COPY --chmod=0644 build-resolv.conf /etc/resolv.conf
+COPY build-hosts build-resolv.conf snapshot-ca.pem /var/tmp/gekko-pdf-build/
+
+# The dated Debian snapshot and its signed index fix transitive package hashes.
+ARG B_RUN_CGROUP_INO
+RUN set -eu; \
+    expected=${B_RUN_CGROUP_INO:-}; \
+    membership=$(cat "/proc/$$/cgroup") || membership=unavailable; \
+    fs=$(stat -f -c %T /sys/fs/cgroup) || fs=unavailable; \
+    inode=$(stat -c %i /sys/fs/cgroup) || inode=unavailable; \
+    start=$(awk '{sub(/^.*\) /, ""); print $20}' "/proc/$$/stat") || start=unavailable; \
+    pidns=$(readlink "/proc/$$/ns/pid") || pidns=unavailable; \
+    printf 'B-DIAG identity pid=%s start=%s pidns=%s\n' "$$" "$start" "$pidns"; \
+    printf 'B-DIAG expected=%s actual=%s membership=%s fs=%s\n' "$expected" "$inode" "$membership" "$fs"; \
+    awk '$5 == "/sys/fs/cgroup" { for (i=7; i<NF; i++) if ($i=="-") { print "B-DIAG cgroup mount root=" $4, "type=" $(i+1); break } }' "/proc/$$/mountinfo"; \
+    failed=0; \
+    check() { \
+        name=$1; \
+        shift; \
+        if "$@"; then \
+            printf 'B-DIAG %s PASS\n' "$name"; \
+        else \
+            printf 'B-DIAG %s FAIL\n' "$name"; \
+            failed=1; \
+        fi; \
+    }; \
+    check P1-arg-present test -n "$expected"; \
+    check P2-private-root test "$membership" = '0::/'; \
+    check P3-cgroup2-fs test "$fs" = cgroup2fs; \
+    if [ "$failed" -ne 0 ]; then exit 78; fi; \
+    if [ "$inode" != "$expected" ] && [ "$inode" != 1 ]; then printf 'B-DIAG P4-inode-match FAIL\n'; exit 78; fi; \
+    if [ "$inode" = "$expected" ]; then printf 'B-DIAG P4-inode-match PASS\n'; else printf 'B-DIAG P4-inode-match HOST-PROOF-REQUIRED\n'; fi; \
+    ack=0; \
+    trap 'ack=1' USR1; \
+    sleep 8 & timer=$!; \
+    printf 'B-DIAG awaiting-pidfd-ack\n'; \
+    if [ "$ack" -eq 0 ]; then wait "$timer" || :; fi; \
+    if [ "$ack" -ne 1 ]; then printf 'B-DIAG pidfd-ack timeout\n' >&2; exit 78; fi; \
+    wait "$timer" 2>/dev/null || :; \
+    trap - USR1; \
+    printf 'B-DIAG pidfd-ack received\n'; \
+    cmp /etc/hosts /var/tmp/gekko-pdf-build/build-hosts; \
+    cmp /etc/resolv.conf /var/tmp/gekko-pdf-build/build-resolv.conf; \
+    test ! -e /run/secrets; \
+    test ! -L /run/secrets; \
+    awk '$5 ~ /^\/run\/secrets(\/|$)/ || $5 == "/etc/hosts" || $5 == "/etc/resolv.conf" { unexpected = 1 } END { exit unexpected }' /proc/self/mountinfo; \
+    env | awk -F= 'tolower($1) ~ /_proxy$/ { unexpected = 1 } END { exit unexpected }'; \
+    sha256sum /etc/hosts /etc/resolv.conf; \
+    awk '{ for (i = 7; i < NF; i++) if ($i == "-") { print "build mount", $5, $(i + 1); break } }' /proc/self/mountinfo; \
+    cp /etc/nsswitch.conf /var/tmp/gekko-pdf-build/nsswitch.original; \
+    sed -i 's/^hosts:.*/hosts: files/' /etc/nsswitch.conf; \
+    test "$(grep '^hosts:' /etc/nsswitch.conf)" = 'hosts: files'; \
+    expected_ip=$(awk '$2 == "snapshot.debian.org" { print $1 }' /etc/hosts); \
+    setpriv --reuid=_apt --regid="$(id -g _apt)" --clear-groups -- /bin/sh -ec 'test -r /etc/hosts && test -r /etc/resolv.conf'; \
+    actual_ip=$(setpriv --reuid=_apt --regid="$(id -g _apt)" --clear-groups -- getent ahostsv4 snapshot.debian.org | awk '{ print $1 }' | sort -u); \
+    test -n "$expected_ip"; \
+    test "$actual_ip" = "$expected_ip"; \
+    printf 'B APT snapshot.debian.org pinned IPv4=%s (_apt, NSS files)\n' "$actual_ip"; \
+    rm -f /etc/apt/sources.list /etc/apt/sources.list.d/* /etc/apt/apt.conf.d/docker-clean; \
+    printf '%s\n' 'deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://snapshot.debian.org/archive/debian/20261215T000000Z/ forky main' >/etc/apt/sources.list; \
+    printf '%s\n' 'Acquire::EnableSrvRecords "false";' 'Acquire::https::Proxy "DIRECT";' 'Acquire::https::Verify-Peer "true";' 'Acquire::https::Verify-Host "true";' 'Acquire::https::AllowRedirect "true";' 'Dir::Bin::Methods::http "false";' 'Acquire::https::CAInfo "/var/tmp/gekko-pdf-build/snapshot-ca.pem";' >/etc/apt/apt.conf.d/99gekko-snapshot; \
+    apt-get -o APT::Update::Error-Mode=any update; \
+    apt-get -y --download-only --no-install-recommends install weasyprint=70.0-1 fonts-dejavu-core=2.37-9 fontconfig; \
+    cd /var/cache/apt/archives; \
+    printf '%s\n' 'a94dd01a796d5f390c19738688914baeefd8d39a29f1a0100eb568c38513f0ca  weasyprint_70.0-1_all.deb' | sha256sum -c -; \
+    install -d /usr/share/gekko-pdf; \
+    sha256sum ./*.deb >/usr/share/gekko-pdf/packages.sha256; \
+    apt-get -y --no-download --no-install-recommends install weasyprint=70.0-1 fonts-dejavu-core=2.37-9 fontconfig; \
+    fc-cache -f; \
+    sha256sum /usr/share/fonts/truetype/dejavu/*.ttf >/usr/share/gekko-pdf/fonts.sha256; \
+    dpkg-query -W >/usr/share/gekko-pdf/packages.txt; \
+    mv /var/tmp/gekko-pdf-build/nsswitch.original /etc/nsswitch.conf; \
+    rm -f /etc/apt/sources.list /etc/apt/apt.conf.d/99gekko-snapshot /etc/resolv.conf; \
+    rm -rf /var/tmp/gekko-pdf-build /var/lib/apt/lists/* /var/cache/apt/* /usr/lib/apt/methods; \
+    for tool in curl wget nc netcat ncat socat ssh scp sftp ping busybox gcc g++ cc ghostscript gs; do ! command -v "$tool" || exit 1; done; \
+    install -d -o 0 -g 0 -m 0755 /usr/lib/gekko-pdf; \
+    rm -f /usr/bin/apt* /usr/bin/weasyprint /usr/bin/bash /usr/bin/dash /usr/bin/sh /usr/bin/bashbug
+
+FROM scratch
+COPY --from=packages / /
+COPY --chmod=0644 hosts /etc/hosts
+COPY --chmod=0644 empty /etc/resolv.conf
+COPY --chown=0:0 --chmod=0644 diagnostic.py render.py resources.py /usr/lib/gekko-pdf/
+ENV HOME=/tmp LANG=C.UTF-8
+USER 10001:10001
+WORKDIR /
+# Only synthetic probes override this entry point.
+ENTRYPOINT ["/usr/bin/python3", "-IB", "/usr/lib/gekko-pdf/render.py"]

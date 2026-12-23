@@ -12,12 +12,13 @@ import {
 const PATH = process.env.GEKKO_PANEL_STATE || ".gekko-state/panel.json";
 const ALIVE = PATH + ".alive"; // heartbeat: el guard sabe que el rail está dibujado mientras este mtime esté fresco
 const UI_PATH = join(dirname(PATH), "panel.ui.json");
-const POLL_MS = Number(process.env.GEKKO_SIDEBAR_POLL_MS) || 400;
+const POLL_MS = Number(process.env.GEKKO_SIDEBAR_POLL_MS) || 120;
 const STALE = Number(process.env.GEKKO_STALE_MS) || STALE_MS; // ventana de caducidad (pruebas); la aplica renderRail
 const out = (s) => process.stdout.write(s);
 
 const rd = (p) => { try { return readFileSync(p, "utf-8"); } catch { return null; } };
-let ui = parseUi(rd(UI_PATH) ?? "");
+let lastUiRaw = rd(UI_PATH) ?? "";
+let ui = parseUi(lastUiRaw);
 let good = null;      // último estado válido
 let bad = false;      // el último archivo leído no validó
 let hits = [];
@@ -26,11 +27,13 @@ let lastDims = "";
 
 function persistUi() {
   // tmp + rename: un sidebar que arranca a mitad de la escritura nunca lee un JSON a medias
-  try { writeFileSync(UI_PATH + ".tmp", serializeUi(ui)); renameSync(UI_PATH + ".tmp", UI_PATH); } catch { /* best-effort */ }
+  try { lastUiRaw = serializeUi(ui); writeFileSync(UI_PATH + ".tmp", lastUiRaw); renameSync(UI_PATH + ".tmp", UI_PATH); } catch { /* best-effort */ }
 }
 
 function draw() {
   try { writeFileSync(ALIVE, ""); } catch { /* el heartbeat nunca rompe el render */ }
+  const curUiRaw = rd(UI_PATH);
+  if (curUiRaw !== null && curUiRaw !== lastUiRaw) { lastUiRaw = curUiRaw; ui = parseUi(curUiRaw); }
   const raw = rd(PATH);
   if (raw !== null) {
     const p = parsePanelState(raw);

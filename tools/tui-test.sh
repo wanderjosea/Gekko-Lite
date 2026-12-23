@@ -50,7 +50,7 @@ click() { # click X Y ABS 1-based del cliente
   tmux -L "$OUT" send-keys -t out -l $'\e[<0;'"$1;$2"$'M'; sleep 0.03
   tmux -L "$OUT" send-keys -t out -l $'\e[<0;'"$1;$2"$'m'; sleep "${3:-0.05}"
 }
-header_row() { cap | awk -v n="$1" '$0 ~ /^[▾▸]/ && index($0,n){print NR; exit}'; } # fila 1-based dentro del pane
+header_row() { cap | awk -v n="$1" '$0 ~ /^[ ]*(› )?[▾▸]/ && index($0,n){print NR; exit}'; } # fila 1-based dentro del pane
 click_header() { # click_header NOMBRE [pausa]
   local sb row left; sb="$(sb_pane)"; row="$(header_row "$1")"; [ -n "$row" ] || return 1
   left="$(t display-message -p -t "$sb" '#{pane_left}')"
@@ -81,7 +81,7 @@ pcheck "AC6: el pane del rail pide mouse SGR-1006" '[ "$(t display-message -p -t
 # --- AC6: click real en el encabezado colapsa y no roba el foco ---
 t select-pane -t "$MAIN"
 click_header SCOPE 0.2
-pcheck "AC6: click en encabezado colapsa la card (▸ SCOPE)" 'cap | grep -q "^▸.*SCOPE"'
+pcheck "AC6: click en encabezado colapsa la card (▸ SCOPE)" 'cap | grep -qE "^ ?(› )?▸.*SCOPE"'
 check "AC6: el foco sigue en el pane de Pi tras el click" '[ "$(active "$MAIN")" = 1 ]'
 fast_ok=1
 for i in 1 2 3 4 5 6 7 8 9 10; do click_header GUARD 0.02; [ "$(active "$MAIN")" = 1 ] || fast_ok=0; done
@@ -111,29 +111,29 @@ tmux -L "$NEG" kill-server 2>/dev/null
 # el sidebar guarda el plegado en memoria: para partir de defaults se reabre el rail sin panel.ui.json
 gen_state 0 ""; t kill-pane -t "$SB"; rm -f "$UI"
 t run-shell "$REPO/tools/gekko-sidebar.sh" >/dev/null
-poll 'cap | grep -q "^▾.*SCOPE"'; SB="$(sb_pane)"
+poll 'cap | grep -qE "^ ?▾.*SCOPE"'; SB="$(sb_pane)"
 t select-pane -t "$SB"
 t send-keys -t "$SB" 2
-pcheck "AC7: tecla 2 colapsa SCOPE (id fijo)" 'cap | grep -q "^▸.*SCOPE"'
+pcheck "AC7: tecla 2 colapsa SCOPE (id fijo)" 'cap | grep -qE "^ ?▸.*SCOPE"'
 t send-keys -t "$SB" 2
-pcheck "AC7: tecla 2 de nuevo lo expande" 'cap | grep -q "^▾.*SCOPE"'
+pcheck "AC7: tecla 2 de nuevo lo expande" 'cap | grep -qE "^ ?▾.*SCOPE"'
 t send-keys -t "$SB" z
-pcheck "AC7: z colapsa todas (con guard ON también el GUARD; solo AUSENTE/FALLÓ lo fija, AC3)" '! cap | grep -q "^▾.*SCOPE" && cap | grep -q "GUARD"'
+pcheck "AC7: z colapsa todas (con guard ON también el GUARD; solo AUSENTE/FALLÓ lo fija, AC3)" '! cap | grep -qE "^ ?▾.*SCOPE" && cap | grep -q "GUARD"'
 t send-keys -t "$SB" a
-pcheck "AC7: a expande todas" 'cap | grep -q "^▾.*SCOPE"'
+pcheck "AC7: a expande todas" 'cap | grep -qE "^ ?▾.*SCOPE"'
 t send-keys -t "$SB" j Enter
-pcheck "AC7: j+Enter alterna la card del cursor" 'cap | grep -qE "^▸.*(SCOPE|TÉCNICAS)"'
+pcheck "AC7: j+Enter alterna la card del cursor" 'cap | grep -qE "^ ?(› )?▸.*(SCOPE|TÉCNICAS)"'
 
 # --- AC19: plegado persiste al reabrir; ui corrupto -> defaults ---
 pcheck "AC19: existe panel.ui.json con JSON válido" 'node -e "JSON.parse(require(\"fs\").readFileSync(\"$UI\",\"utf8\"))"'
 t send-keys -t "$SB" z   # estado conocido: todo colapsado salvo guard
-poll 'cap | grep -q "^▸.*SCOPE"'
+poll 'cap | grep -qE "^ ?(› )?▸.*SCOPE"'
 t kill-pane -t "$SB"
 t run-shell "$REPO/tools/gekko-sidebar.sh" >/dev/null
-pcheck "AC19: al reabrir el rail el plegado se conserva" 'cap | grep -q "^▸.*SCOPE"'
+pcheck "AC19: al reabrir el rail el plegado se conserva" 'cap | grep -qE "^ ?(› )?▸.*SCOPE"'
 t kill-pane -t "$(sb_pane)"; printf '{{{ not json' > "$UI"
 t run-shell "$REPO/tools/gekko-sidebar.sh" >/dev/null
-pcheck "AC19: panel.ui.json corrupto -> defaults, sin romperse" 'cap | grep -q "^▾.*SCOPE"'
+pcheck "AC19: panel.ui.json corrupto -> defaults, sin romperse" 'cap | grep -qE "^ ?(› )?▾.*SCOPE"'
 SB="$(sb_pane)"
 
 # --- AC14: sha256 de panel.json y scope.txt intactos tras ráfaga de clicks y teclas ---
@@ -182,45 +182,63 @@ pcheck "toggle: reabierto, el redimensionado vuelve a gestionarlo" '[ -n "$(sb_p
 # --- lanzado en ventana angosta: no abre, pero al agrandar el rail aparece solo y con el ancho correcto ---
 t kill-pane -t "$(sb_pane)"; t set-hook -u -t in window-resized
 t resize-window -x 100 -y 40
+t set -t in mouse off
+t run-shell "GEKKO_MOUSE=0 $REPO/tools/gekko-sidebar.sh" >/dev/null 2>&1
+t resize-window -x 160 -y 50
+pcheck "angosta: GEKKO_MOUSE=0 conserva el mouse desactivado al ampliar" '[ -n "$(sb_pane)" ] && [ "$(t show -t in -v mouse)" = off ]'
+t resize-window -x 100 -y 40
+poll '[ -z "$(sb_pane)" ]'
 t run-shell "$REPO/tools/gekko-sidebar.sh" >/dev/null 2>&1
 check "angosta: a 100 columnas no abre el rail" '[ -z "$(sb_pane)" ]'
 t resize-window -x 184 -y 50
 pcheck "angosta: al agrandar a 184 el rail aparece solo" '[ -n "$(sb_pane)" ]'
 pcheck "ancho: a 184 columnas el rail mide 46 (25 %)" '[ "$(t display-message -p -t "$(sb_pane)" "#{pane_width}")" = 46 ]'
+# SGR usa coordenadas desde 1. El borde queda justo antes de pane_left.
+border="$(t display-message -p -t "$(sb_pane)" '#{pane_left}')"
+tmux -L "$OUT" send-keys -t out -l $'\e[<0;'"$border;5M"$'\e[<32;'"$((border-5));5M"$'\e[<0;'"$((border-5));5m"
+pcheck "angosta: arrastrar el borde cinco columnas ensancha el panel" '[ "$(t display-message -p -t "$(sb_pane)" "#{pane_width}")" = 51 ]'
+poll '[ "$(t show -wqv -t in: "@gekko_sidebar_manual_w")" = 51 ]'
+t resize-window -x 160 -y 50
+pcheck "ancho: al redimensionar a 160 se conserva el ancho manual (51)" '[ "$(t display-message -p -t "$(sb_pane)" "#{pane_width}")" = 51 ]'
+t run-shell "$REPO/tools/gekko-sidebar.sh --apply-prefs left narrow violet 1" >/dev/null
+pcheck "prefs: --apply-prefs mueve el panel a la izquierda" '[ "$(t display-message -p -t "$(sb_pane)" "#{pane_left}")" = 0 ]'
+t run-shell "$REPO/tools/gekko-sidebar.sh --apply-prefs right normal dark 1" >/dev/null
+pcheck "prefs: --apply-prefs devuelve el panel a la derecha" '[ "$(t display-message -p -t "$(sb_pane)" "#{pane_left}")" -gt 0 ]'
 t resize-window -x 150 -y 50
-pcheck "ancho: al achicar a 150 se re-ajusta a 37" '[ "$(t display-message -p -t "$(sb_pane)" "#{pane_width}")" = 37 ]'
+pcheck "ancho: sin ancho manual, al achicar a 150 se re-ajusta a 37" '[ "$(t display-message -p -t "$(sb_pane)" "#{pane_width}")" = 37 ]'
 t resize-window -x 180 -y 50
 
 # --- AC11 (GAP-61): un ts futuro no se dibuja vigente aunque GEKKO_STALE_MS sea largo; uno fresco vuelve a ON ---
-pcheck "AC11: con estado fresco el rail muestra GUARD ON" 'cap | grep -q "GUARD  ON"'
+t send-keys -t "$(sb_pane)" a
+pcheck "AC11: con estado fresco el rail muestra GUARD ON" 'cap | grep -qE "GUARD {2,}ON"'
 node -e 'const fs=require("fs"),p=process.env.GEKKO_PANEL_STATE,s=JSON.parse(fs.readFileSync(p,"utf8"));s.ts=Date.now()+3600e3;fs.writeFileSync(p+".tmp",JSON.stringify(s));fs.renameSync(p+".tmp",p)'
-pcheck "AC11: panel.json con ts una hora adelante se dibuja guard ?" 'cap | grep -q "GUARD  guard ?" && ! cap | grep -q "guard  ON"'
+pcheck "AC11: panel.json con ts una hora adelante se dibuja guard ?" 'cap | grep -qE "GUARD {2,}guard \?" && ! cap | grep -qE "guard {2,}ON"'
 gen_state 0 ""
-pcheck "AC11: un estado fresco vuelve a ON" 'cap | grep -q "GUARD  ON"'
+pcheck "AC11: un estado fresco vuelve a ON" 'cap | grep -qE "GUARD {2,}ON"'
 
 # --- AC7: una tecla con modificador o de función no pliega nada (su secuencia no se lee como dígitos sueltos) ---
 SB="$(sb_pane)"; t send-keys -t "$SB" a
-poll 'cap | grep -q "^▾.*CAMBIOS"'
+poll 'cap | grep -qE "^ ?▾.*CAMBIOS"'
 t send-keys -t "$SB" -l $'\e[1;2A'; t send-keys -t "$SB" -l $'\e[17~'   # Shift+Arriba, F6
 t send-keys -t "$SB" 8   # punto de sincronía: la tecla siguiente sí llega
-poll 'cap | grep -q "^▸.*CAMBIOS"'
-check "AC7: Shift+Arriba y F6 no pliegan SCOPE ni SESIÓN" 'cap | grep -q "^▾.*SCOPE" && cap | grep -q "^▾.*SESIÓN"'
+poll 'cap | grep -qE "^ ?▸.*CAMBIOS"'
+check "AC7: Shift+Arriba y F6 no pliegan SCOPE ni SESIÓN" 'cap | grep -qE "^ ?▾.*SCOPE" && cap | grep -qE "^ ?▾.*SESIÓN"'
 
 # --- AC1: con el frame tan alto como el pane se dibuja la última fila, y un panel.json rechazado se avisa ---
 t resize-window -x 180 -y 12
 pcheck "AC1: a 12 filas la última fila del rail (CAMBIOS) se dibuja" 'cap | sed -n 12p | grep -q "CAMBIOS"'
 bad_state() { node -e 'const fs=require("fs"),p=process.env.GEKKO_PANEL_STATE,s=JSON.parse(fs.readFileSync(p,"utf8"));s.bar.guard="FALLÓ";fs.writeFileSync(p+".tmp",JSON.stringify(s));fs.renameSync(p+".tmp",p)'; }
 bad_state
-pcheck "AC1: panel.json incoherente -> el rail conserva el último frame y lo avisa en la última fila" 'cap | sed -n 12p | grep -q "^! último estado válido" && cap | sed -n 1p | grep -q "GUARD  ON"'
+pcheck "AC1: panel.json incoherente -> el rail conserva el último frame y lo avisa en la última fila" 'cap | sed -n 12p | grep -q "^! último estado válido" && cap | sed -n 1p | grep -qE "GUARD {2,}ON"'
 gen_state 0 ""
 pcheck "AC1: con un estado válido el aviso desaparece" '! cap | grep -q "último estado" && cap | sed -n 12p | grep -q "CAMBIOS"'
 t resize-window -x 150 -y 12   # rail de 37 columnas: el aviso (41 caracteres) no cabe entero
 poll '[ "$(t display-message -p -t "$(sb_pane)" "#{pane_width}")" = 37 ]'
 bad_state
-pcheck "AC1: a 37 columnas el aviso se recorta: sigue en la última fila y el encabezado GUARD en la primera" 'cap | sed -n 12p | grep -q "^! último estado" && cap | sed -n 1p | grep -q "GUARD  ON"'
+pcheck "AC1: a 37 columnas el aviso se recorta: sigue en la última fila y el encabezado GUARD en la primera" 'cap | sed -n 12p | grep -q "^! último estado" && cap | sed -n 1p | grep -qE "GUARD {2,}ON"'
 gen_state 0 ""
 t resize-window -x 180 -y 50
-poll '[ -n "$(sb_pane)" ] && cap | grep -q "GUARD  ON"'
+poll '[ -n "$(sb_pane)" ] && cap | grep -qE "GUARD {2,}ON"'
 
 # --- spec 014 (AC1, AC2): la fila «ejecución» del rail y su click inerte; el rail sólo muestra ---
 gen_exec() { # gen_exec MODO ESTADO MOTIVO -> panel.json fresco con `exec`
@@ -234,11 +252,11 @@ gen_exec() { # gen_exec MODO ESTADO MOTIVO -> panel.json fresco con `exec`
 exec_row() { cap | grep -m1 "ejecución"; }
 no_clear_screen() { ! cap_e | grep -qF $'\x1b[2J'; }
 gen_exec os ""
-pcheck "014 AC1: modo os -> la fila «ejecución» dice os" 'exec_row | grep -qE "ejecución  os *$"'
+pcheck "014 AC1: modo os -> la fila «ejecución» dice os" 'exec_row | grep -qE "ejecución {2,}os *$"'
 gen_exec toolbox lista
-pcheck "014 AC1: toolbox lista -> la fila dice toolbox · lista" 'exec_row | grep -q "ejecución  toolbox · lista"'
+pcheck "014 AC1: toolbox lista -> la fila dice toolbox · lista" 'exec_row | grep -qE "ejecución {2,}toolbox · lista"'
 gen_exec toolbox caída $'no hay imagen\x1b[2J gekko-toolbox:latest'
-pcheck "014 AC1: toolbox caída -> la fila dice caída y el motivo, sin escapes" 'exec_row | grep -q "ejecución  toolbox · caída · no hay ima" && no_clear_screen'
+pcheck "014 AC1: toolbox caída -> la fila dice caída y el motivo, sin escapes" 'exec_row | grep -qE "ejecución {2,}toolbox · caída · no hay" && no_clear_screen'
 check "014 AC1: la fila cabe en el ancho del rail" '[ "$(exec_row | awk "{print length}")" -le "$(t display-message -p -t "$(sb_pane)" "#{pane_width}")" ]'
 gen_exec toolbox lista
 poll 'exec_row | grep -q "toolbox · lista"'

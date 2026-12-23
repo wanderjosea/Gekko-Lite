@@ -14,12 +14,14 @@ a security boundary and must not be confused with the contained toolbox.
 
 - Git, Node.js, npm, tmux and the Pi agent.
 
-**Shortcut (new box):** from the repo root, `./setup.sh` gets everything ready — it
-detects the config dir (`PI_CODING_AGENT_DIR` or `~/.pi/agent`), pins Pi to 1.10.0,
-installs the extensions (pi-subagents + modealias) and configures `models.json`,
-`modealias.json` and `subagents.json` (foreground/background slots at one, subagents
-foreground-only and nested delegation disabled). It leaves other providers intact and
-makes a backup before changing an existing file. The `.pi/agents/` roster is not
+**First install.** Follow the [install and update guide](install-update.md).
+From the repo root, `./setup.sh` detects the profile (`PI_CODING_AGENT_DIR` or `~/.pi/agent`),
+pins Pi to 1.10.0 and configures `models.json`, `modealias.json`, `settings.json` and
+`subagents.json` (foreground/background slots at one, subagents foreground-only and nested
+delegation disabled). It keeps other providers and records its changes in a private
+journal. The pi-subagents and modealias extensions are managed separately. To update, use
+`./setup.sh --update`, which keeps the saved model unless you pass another with
+`GEKKO_MODEL`. The `.pi/agents/` roster is not
 copied: it is discovered when Pi is launched from the repo root. Credentials are kept
 in `.gekko-state/env` (0600, gitignored) and `./tools/pi-hitl.sh` loads them at each
 launch, without `source`: they fill in what is missing, and what is already exported in
@@ -75,6 +77,23 @@ one GPU and model, so the parent waits instead of competing for context. If sche
 tasks were enabled in Pi, disable them in `/agents` → **Settings** → **Scheduling**,
 since scheduled triggers can bypass the concurrency queue.
 
+**Subagent tools are blocked by default.** A subagent builds its own resource loader and does not receive the guard
+loaded with `-e`: its `bash` would run with no scope, DoS or limit checks. The guard denies the four `pi-subagents` tools
+(`Agent`, `SubagentWorkflow`, `get_subagent_result`, `steer_subagent`) unless you launch with `GEKKO_ALLOW_SUBAGENTS=1` or
+enable them in the TUI with `/gekko-agents [on|off]` (asks for confirmation when enabling); the banner and the GUARD card
+show the state. **An `@agent` mention typed in the TUI and the schedules in `.pi/subagent-schedules/` do not go through
+those tools and start an unguarded subagent anyway**: do not use them during an engagement.
+The same applies to `GEKKO_ALLOW_SELF_EDIT=1`: without it the model does not write to `.pi/`, `~/.pi/`, `toolbox/`, `tools/`,
+`.githooks/`, `.claude/`, `.gekko-state/`, `.git/`, `CLAUDE.md`, `AGENTS.md`, `setup.sh`, the workspaces' `exec` and
+`AUTHORIZATION.md` (and the `scope.txt` of non-active workspaces), nor to what you load at launch (`~/.bashrc` and other
+shell startup files, `~/.tmux.conf`, `~/.ssh/rc`, `~/.local/bin`, `~/bin`, `~/.config/gekko`, `~/.gitconfig`; best effort).
+Enable it only if you use Pi to develop Gekko. Both are read once from the launcher's environment, at load. The model's
+`bash` and `session_new` command also do not run `docker`, `podman`, `nft`, `iptables`, `nsenter` or `unshare` on the host,
+nor seed the next launch's environment with `tmux set-environment`, `set-hook` or the `update-environment`/`default-command`/
+`default-shell` options (REQ-BRK-008/009): the operator does that from their own terminal. Inside a target shell
+(`session_send`, `ssh … '…'`) those commands are allowed. The launcher drops inherited `GIT_CONFIG_*` (also
+`GIT_CONFIG_GLOBAL`): if you rely on one, the model's `git commit` does not see it (REQ-WS-015).
+
 ## 3. Engagement
 
 Create `engagements/<codename>/` with the `engagement-init` skill and fill in at least:
@@ -83,7 +102,8 @@ Create `engagements/<codename>/` with the `engagement-init` skill and fill in at
 - `AUTHORIZATION.md` when it is a client;
 - window, restrictions, brute-force and rate limits.
 
-`scope.txt` guides the agent, but on the host it does not enforce egress. A discovered
+`scope.txt` guides the agent. On the host (mode `os`) it does not enforce egress; in toolbox
+mode it does: it is all the container can reach (§5). A discovered
 hostname or address stays out of scope until explicitly authorized.
 
 ## 4. Start Pi HITL on the host
@@ -117,9 +137,11 @@ host change and stop the session if dubious behaviour appears.
 - From the workspace are derived `GEKKO_WORKSPACE_DIR`, `GEKKO_SCOPE` (`<dir>/scope.txt`), `GEKKO_FINDINGS` (`<dir>/findings.jsonl`) and the
   Pi sessions (`<dir>/.pi-sessions`, no longer `.gekko-state/pi-sessions`). A previous `GEKKO_SCOPE`/`GEKKO_FINDINGS` in the environment is
   overridden and the banner says so.
-- When creating a workspace, the menu asks where shells are born: Enter/`o` = OS; `t` = toolbox. The choice is stored in `engagements/<name>/exec`; if the file is missing, OS is used. Existing workspaces are not asked again.
+- In `n) nuevo`, after the name, choose `1) CTF` (lab) or `2) CLIENT` (real client). The menu remembers the type and shows a privacy notice for CLIENT. If you see `[Sin clasificar]`, press `t` when picking that workspace to set the type, or Enter to carry on as before. The private file `workspace-type` keeps the type and the UTC date next to the workspace. The type is informative: it grants no permission and does not replace the client's authorization.
+- When creating a workspace, the menu asks where shells are born: Enter/`o` = OS; `t` = toolbox. The choice is stored in `engagements/<name>/exec`; if the file is missing, OS is used. Existing workspaces are not asked again. In toolbox mode it then asks for the network: Enter/`s` = only `scope.txt`, `v` = a VPN `.ovpn`, `i` = `internet` (§5).
+- Targets by name: when you give a hostname the menu resolves it, shows all its addresses (up to 8) and, with your confirmation, writes one `IP  # name` line per address. In toolbox mode those pairs go to the container's `/etc/hosts` (there is no DNS) and follow scope additions and removals with Pi open. `scope.txt` also accepts `*.<fqdn>` wildcards (accepted without DNS; they never reach the egress filter, which works on IPs).
 - In OS mode, `session_*` shells are born on the host. In toolbox mode, `tools/pi-hitl.sh` creates or reuses `gekko-tb-<name>` and the shells are born inside it, in the workspace. The container mounts only that workspace (writable) and `.claude/tools/` (read-only); `bash` and Pi's read tools stay on the host to reach the repo and KB. The guard requires using a shell for bash commands against scope hosts; the `findings.py` CLI has a strict exception.
-- The container stays up when Pi closes, and the launcher says so on exit if it is still running. To stop it from Pi: `/gekko-toolbox off` (§5); to delete it: `docker rm -f gekko-tb-<name>`. If it was created with `GEKKO_OVPN`, keep that same path exported on relaunch so the existing mount is validated.
+- The containers stay up when Pi closes, and the launcher says so on exit if they are still running. To stop them from Pi: `/gekko-toolbox off` (§5); to delete them: `docker rm -f gekko-tb-<name> gekko-net-<name>` (there are two: the model's and its network sidecar). If it was created with `GEKKO_OVPN`, keep that same path exported on relaunch so the existing mount is validated.
 - The model prompt (`.gekko-state/pi-hitl.prompt.<workspace>.md`; the banner also carries the workspace name, so two engagements launched at once do not clash) describes both modes and says which one rules at launch (the operator can change it with Pi open, §5; the banner shows the mode "at launch"). Panel state is per launch (`.gekko-state/panel.<workspace>.<pid>.json`): two Pi sessions on the same workspace each have their own rail, and what a dead launch leaves behind is deleted by the next one.
 - The shell mirror (§10) works in both modes: a toolbox shell's window drops you inside the container.
 - A workspace whose directory is a symbolic link does not start: replace it with the real directory.
@@ -135,6 +157,11 @@ A local web server to view the findings of **all** workspaces under the root: wo
   the workspace URL (`…/w/<name>/`) and the FINDINGS card the base URL. With `GEKKO_REPORT=0` or `GEKKO_WORKSPACE=none` it neither
   starts nor uses it.
 - **It stays up** when Pi and tmux close. To stop it: `pkill -f 'findings_web.py serve'`.
+- **PDF with a table of contents (optional).** On a new machine, copy `render.oci.tar` next to `setup.sh` and accept the PDF
+  option during setup, or run `./setup.sh --pdf ["/path/to/render.oci.tar"]` later. The assistant verifies the local image
+  before installing packages (on Kali x86_64, APT may need network and admin rights if Podman is missing), loads it as a
+  normal user and tests it with a sample document. Read `./setup.sh --pdf-help` before using real data. In the report,
+  open **⋮ → Descargar PDF (con índice)**; **Exportar PDF** (browser print) stays available without the image.
 - **Without Pi:** `python3 .claude/tools/findings_web.py serve` (foreground, Ctrl-C stops it) or `… ensure` (background).
 - **New workspace:** it shows up in the index by itself, which reloads every 15 s. Nothing to register.
 - **Report:** from the list or the detail open `/w/<name>/reporte`. Switch between Technical/Executive, Document/Markdown and English/Spanish; from there download Markdown or self-contained HTML, or press "Export PDF": it opens the print view in another tab (the same bytes as the HTML, no server-side PDF) and you save with Ctrl+P → Save as PDF, unchecking "Headers and footers". Downloads land wherever your browser saves files, outside the workspace and the engagement's retention. The CLI accepts `--lang en|es` and by default omits `confirmed` findings without non-empty corroboration.
@@ -271,18 +298,51 @@ strings are Spanish and are quoted as they appear:
   `session_list` say where it lives.
 - **What is stored:** the mode is saved in `engagements/<name>/exec` when the switch to toolbox reaches `lista` and when you
   confirm going back to `os`. A failed start does not change it.
-- **Switch off:** `/gekko-toolbox off` stops (does not delete) this workspace's container, after confirming: every shell inside
-  it dies, any VPN it carries goes down, and the mode becomes `os`.
-- **VPN:** the container brought up live carries a VPN only if you launched Pi with `GEKKO_OVPN`. Do not use the same `.ovpn`
-  in two tunnels at once.
+- **Switch off:** `/gekko-toolbox off` stops (does not delete) this workspace's two containers, after confirming: every shell inside
+  dies, any VPN goes down, and the mode becomes `os`.
+- **Filtered egress (default `scope`):** `gekko-tb-<name>` has no network of its own and no `NET_ADMIN`; it leaves through
+  the network of the sidecar `gekko-net-<name>`, whose nftables filter drops everything except loopback and the IPv4/CIDR
+  entries of `scope.txt` (no DNS and no internet; vhosts go through `/etc/hosts`). Removing a line from `scope.txt` reaches
+  the filter on the model's next tool call; adding one asks for your confirmation. Whatever creates interfaces or routes
+  (`ligolo-ng`, a second tunnel) does not work there: pivot through SOCKS. A container created before the filter existed is
+  not adopted: delete it once with the command above. The rail says `salida filtrada · N en scope`.
+- **Optional `internet` egress:** for engagements reached over the internet without a VPN, choose `internet` when creating a
+  toolbox workspace (`--egress internet`, stored in `.gekko-state/egress/<name>`, outside the container) or toggle it live from
+  `/gekko-policy` or `/gekko-internet [on|off]` (TUI only, confirm with `s`, open shells survive). It opens public IPv4 and
+  DNS (`1.1.1.1`/`9.9.9.9`, or `GEKKO_DNS` validated as a public IPv4) and **keeps blocking** private and LAN ranges
+  (`10/8`, `172.16/12`, `192.168/16`, the Docker bridge), CGNAT (`100.64/10`), link-local/metadata (`169.254/16`), IPv6 and
+  unsolicited inbound traffic (except `@scope`). It is **mutually exclusive with a VPN**. The guard (`decide()`) does not
+  loosen: literal IPv4s outside `scope.txt` stay blocked. The rail shows `salida internet (LAN bloq.)` as a warning.
+- **VPN per workspace:** attach a `.ovpn` to a toolbox workspace when creating it (`v` or `--ovpn /path/to/file.ovpn`) or
+  when reopening it from the launcher menu (key `n` changes the network `s`/`v`/`i`; stored under
+  `.gekko-state/ovpn/<name>`, outside the container). `tools/pi-hitl.sh` and `tools/gekko-op.sh` read it on their own;
+  `GEKKO_OVPN` in the environment is only an explicit override. OpenVPN runs in `gekko-net-<name>` and starts by itself;
+  the model neither sees nor stops it. With a VPN the scope is reachable only through the tunnel (if it drops, nothing leaves
+  through the host network). Do not use the same `.ovpn` in two tunnels at once: the banner warns when two running
+  sidecars mount the same file.
+- **Operator access without Kali (`tools/gekko-op.sh`):** connects your local tools to the workspace's filtered network and
+  VPN through an own container `gekko-op-<name>` (same image, no `NET_ADMIN`/`tun`/`MKNOD`, isolated in processes, `$HOME`,
+  `/tmp` and tmux from `gekko-tb-<name>`):
+  - `tools/gekko-op.sh socks <ws> [--port 1080]` opens a SOCKS5 bridge only on `127.0.0.1:<port>` (same local UID) over a
+    private Unix socket unreachable from `gekko-tb-<ws>`. In Burp or Caido point the upstream SOCKS proxy at
+    `127.0.0.1:1080` with DNS lookups over SOCKS (names resolve from the sidecar's `/etc/hosts`, no DNS leak); it also serves
+    a browser, `xfreerdp` or `vncviewer`. It adds no egress of its own and rejects loopback, `0/8`, link-local, IPv6 and the
+    container's own addresses. Keep Burp bound strictly to `127.0.0.1`.
+  - `tools/gekko-op.sh shell <ws> [cmd…]` opens an isolated CLI shell in `gekko-op-<ws>` (it starts in `/root`, with the
+    workspace in `$GEKKO_WORKSPACE_DIR`) for inbound or raw traffic SOCKS5 cannot carry (listeners, reverse shells,
+    `nmap -sS`). Do not run untrusted workspace code inside it, and remember that `gekko-tb-<ws>` shares the same network
+    namespace with `CAP_NET_RAW` (it can observe cleartext traffic).
+  - `tools/gekko-op.sh status <ws>` and `tools/gekko-op.sh stop <ws> [--all]` query or stop `gekko-op-<ws>`. It works with
+    Pi open (it keeps the scope Pi approved) and without Pi (it brings `gekko-net-<ws>` up on its own from `scope.txt`).
+    Closing the bridge or leaving the shell stops neither `gekko-net-<ws>` nor `gekko-tb-<ws>`; `/gekko-toolbox off` stops
+    them all by ID.
 - **Limits:** the model has `bash` on the host: it can write `exec` (changes the next launch's mode), use
-  `docker`, and type into Pi's TUI with `tmux send-keys` (GAP-78 of the living spec). The confirmations stop a
+  `docker`, and type into Pi's TUI with `tmux send-keys`. The confirmations stop a
   model that makes a mistake, not one that attacks its own harness.
 
-To build the image: `make -C toolbox build`. The container keeps its own network and
-supports restricted VPN with an optional `.ovpn` (`GEKKO_OVPN`, mounted only at creation).
-The container and the guard are not an egress allowlist: do not claim scope containment;
-that allowlist is the operator's to set up.
+To build the image: `make -C toolbox build`. In toolbox mode the egress allowlist is the
+sidecar's filter (only `scope.txt`, above, unless you chose `internet`); mode `os` and the Pi
+process itself have none. The guard is not containment: the filter and the container are.
 
 ## 6. Evidence, secrets and injection
 

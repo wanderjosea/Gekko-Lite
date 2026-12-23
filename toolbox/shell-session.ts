@@ -26,11 +26,12 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   creationResult, createdResult, killResult, sendKeysText, mirrorDecision, mirrorWindowArgs, mirrorDetachArgs, sendArgs, switchVerdict,
+  MIRROR_LIST_FORMAT, mirrorSidMark, reopenMirrorsRun, mirrorReopenText,
   registerShell, touchShell, runtime, validSocketLabel, socketsToProbe, execSessionDecision, execStateAtLoad, containerIdentityVerdict,
   samePlace, placesToProbe, otherPlaceShells, CONTAINER_ID_RE,
   type AliveResult, type OpResult, type ShellPlace,
 } from "./gekko-panel.ts";
-import { newSessionArgs, cwdVerdict, tmuxCommand, parseExecMode, socketDir, toolboxName, SHELL_NAME_RE } from "./gekko-workspace.ts";
+import { newSessionArgs, cwdVerdict, tmuxCommand, parseExecMode, socketDir, toolboxName, SHELL_NAME_RE, osAttachCommand, posixQuote } from "./gekko-workspace.ts";
 
 type Tmux = { ok: boolean; stdout: string; stderr: string; timedOut: boolean; code: number | null; noExec: boolean };
 // Multi-socket (AC09): a session is identified by (socket, name). `socket` is an optional LABEL — a
@@ -179,16 +180,56 @@ async function closeMirrorWindowsAsync(): Promise<void> {
 
 // The window goes to the OPERATOR's server: tmux without -S/-t inherits $TMUX/$TMUX_PANE from Pi, so it lands in Pi's
 // own session without taking the focus. Read at call time, never at load. Only the argv from the pure function is used.
-async function openMirrorWindow(name: string, socketPath: string, sessionId: string, tui: boolean, epochAtCall: number, place: ShellPlace): Promise<void> {
+// Spec 058: dos marcas (`@gekko_mirror` = pid, `@gekko_mirror_sid` = servidor:sesión) para que /gekko-mirrors reconozca lo ya abierto;
+// `force` = acción explícita del operador (/gekko-mirrors): no mira el check `runtime.mirror`. Devuelve si la ventana quedó abierta.
+const mirrorOpening = new Set<string>(); // sid de las ventanas que se están abriendo ahora: /gekko-mirrors no las duplica
+async function openMirrorWindow(name: string, socketPath: string, sessionId: string, tui: boolean, epochAtCall: number, place: ShellPlace, force = false): Promise<boolean> {
   const inTmux = !!process.env.TMUX && !!process.env.TMUX_PANE;
-  if (!mirrorDecision({ created: true, inTmux, tui, enabled: runtime.mirror, socketPath, sessionId }).open) return;
-  const win = await hostTmux(mirrorWindowArgs(name, socketPath, sessionId, place.mode === "toolbox" ? place.container : undefined));
-  const windowId = win.stdout.trim();
-  if (!win.ok || !/^@\d+$/.test(windowId)) return;
-  // Pi cambió de sesión mientras se abría: el barrido de session_start ya pasó y no la conoce, así que se cierra aquí.
-  if (!switchVerdict(epochAtCall, sessionEpoch).ok) { await closeMirrorWindow({ windowId, place, socketPath, sessionId }); return; }
-  mirrorWindows.push({ windowId, place, socketPath, sessionId });
-  await hostTmux(["set-option", "-w", "-t", windowId, "@gekko_mirror", String(process.pid)]);
+  if (!mirrorDecision({ created: true, inTmux, tui, enabled: force ? true : runtime.mirror, socketPath, sessionId }).open) return false;
+  const sid = mirrorSidMark(socketPath, sessionId);
+  mirrorOpening.add(sid);
+  try {
+    const win = await hostTmux(mirrorWindowArgs(name, socketPath, sessionId, place.mode === "toolbox" ? place.container : undefined));
+    const windowId = win.stdout.trim();
+    if (!win.ok || !/^@\d+$/.test(windowId)) return false;
+    // Pi cambió de sesión mientras se abría: el barrido de session_start ya pasó y no la conoce, así que se cierra aquí.
+    if (!switchVerdict(epochAtCall, sessionEpoch).ok) { await closeMirrorWindow({ windowId, place, socketPath, sessionId }); return false; }
+    mirrorWindows.push({ windowId, place, socketPath, sessionId });
+    // El pid primero: si el segundo set-option falla, el barrido de ventanas stale (REQ-TMUX-014) sigue viendo la ventana de este Pi
+    // y la cierra al salir; al revés quedaría una ventana marcada sólo con el sid y jamás barrida.
+    await hostTmux(["set-option", "-w", "-t", windowId, "@gekko_mirror", String(process.pid)]);
+    await hostTmux(["set-option", "-w", "-t", windowId, "@gekko_mirror_sid", sid]);
+    return true;
+  } finally { mirrorOpening.delete(sid); }
+}
+
+// Spec 058: la comprobación de identidad del contenedor de una shell de la toolbox (ID de 64 hex + `docker inspect`). Devuelve el motivo del rechazo o null.
+async function containerRefusal(place: ShellPlace): Promise<string | null> {
+  if (!place.container || !CONTAINER_ID_RE.test(place.container)) return "GEKKO_TOOLBOX no es un ID de contenedor de 64 caracteres hexadecimales";
+  const probe = await run("docker", ["inspect", "--type", "container", "--format", "{{.Id}} {{.State.Running}}", place.container], 5000);
+  const identity = probe.ok ? containerIdentityVerdict(probe.stdout, place.container) : { ok: false as const, note: `docker inspect falló (${probe.timedOut ? "timeout" : probe.stderr.trim() || probe.code})` };
+  return identity.ok ? null : identity.note;
+}
+
+// Spec 058, /gekko-mirrors (SÓLO la invoca el comando del operador, nunca una tool del modelo): re-abre la ventana espejo de cada shell
+// propia y viva que ya no la tiene. Cada shell se revalida (ours() y, en toolbox, el contenedor) y se mira `list-windows` antes de abrir:
+// una ventana con las marcas de este Pi cubre su shell (no se duplica); ninguna otra se toca, ni siquiera se cierra.
+async function reopenMirrors(epoch: number): Promise<string> {
+  const result = await reopenMirrorsRun<Owned>({
+    inTmux: !!(process.env.TMUX && process.env.TMUX_PANE), shells: Array.from(owned.values()), pid: process.pid, opening: mirrorOpening,
+    key: (o) => ownKey(o.socket, o.name), name: (o) => o.name, sid: (o) => mirrorSidMark(o.serverId, o.sessionId),
+    verify: async (own) => {
+      try {
+        if (own.place.mode === "toolbox") { const refused = await containerRefusal(own.place); if (refused) return refused; }
+        return (await ours(sockPath(own.socket, own.place), own)) ? null : "ya no es la shell de esta corrida";
+      } catch (e) { return (e as Error).message; }
+    },
+    list: async () => { const listed = await hostTmux(["list-windows", "-a", "-F", MIRROR_LIST_FORMAT], 5000); return listed.ok ? listed.stdout : null; },
+    open: (own) => openMirrorWindow(own.name, own.serverId, own.sessionId, true, epoch, own.place, true),
+    switched: () => switchVerdict(epoch, sessionEpoch),
+    present: (ids) => { for (let i = mirrorWindows.length - 1; i >= 0; i--) if (!ids.has(mirrorWindows[i].windowId)) mirrorWindows.splice(i, 1); }, // el operador las cerró: nada que cerrar al salir
+  });
+  return mirrorReopenText(result);
 }
 
 export default function (pi: ExtensionAPI) {
@@ -199,6 +240,18 @@ export default function (pi: ExtensionAPI) {
   // session_start reset; done here too so it holds even if the guard is not loaded).
   pi.on("session_start", () => { sessionEpoch++; owned.clear(); runtime.shells.shells = []; return closeMirrorWindowsAsync(); });
   pi.on("session_shutdown", () => closeMirrorWindows());
+  // Spec 058: comando SÓLO del operador (nunca una tool del modelo: execPathViolations lo verifica por texto). Re-abre las ventanas
+  // espejo cerradas de las shells propias vivas, aunque el check «abrir una ventana por cada shell nueva» esté destildado.
+  pi.registerCommand("gekko-mirrors", {
+    description: "GEKKO: re-abre las ventanas espejo cerradas de tus shells vivas (sólo TUI; no duplica ni toca ventanas ajenas)",
+    handler: async (_args, ctx) => {
+      const say = (t: string, level: "info" | "warning" | "error" = "info") => { if (ctx.hasUI) ctx.ui.notify(t, level); };
+      try {
+        if (ctx.mode !== "tui") { say("GEKKO: /gekko-mirrors sólo funciona en la TUI de Pi: abrir ventanas es del operador", "warning"); return; }
+        say(`GEKKO: ${await reopenMirrors(sessionEpoch)}`);
+      } catch (e) { say(`GEKKO: /gekko-mirrors falló: ${(e as Error).message}`, "error"); }
+    },
+  });
   // Spec 014 (D3): el estado de la toolbox al cargar; el guard hace lo mismo con la misma función (idempotente).
   try { runtime.exec = execStateAtLoad(runtime.exec, placeInForce().mode, process.env.GEKKO_TOOLBOX); } catch { /* GEKKO_EXEC inválido: session_new y tmux() lo rehúsan con su propio mensaje */ }
 
@@ -220,8 +273,8 @@ export default function (pi: ExtensionAPI) {
       try { place = placeInForce(); } catch (e: any) { return text(`FAIL: ${e.message}. No se creó ninguna sesión.`); }
       const stateDecision = execSessionDecision(place.mode, runtime.exec);
       if (!stateDecision.ok) return text(stateDecision.note);
-      // In toolbox mode the name is echoed into a copy-pasteable attach command: only the label charset goes through.
-      if (place.mode === "toolbox" && !SHELL_NAME_RE.test(p.name)) return text("FAIL: nombre de sesión inválido en modo toolbox (usá [A-Za-z0-9_@-], máx 64, sin empezar con '-'). No se creó ninguna sesión.");
+      // The name is echoed into a copy-pasteable attach command (os and toolbox alike): only the label charset goes through (spec 058 D2).
+      if (typeof p.name !== "string" || !SHELL_NAME_RE.test(p.name)) return text("FAIL: nombre de sesión inválido (usá [A-Za-z0-9_@-], máx 64, sin empezar con '-'). No se creó ninguna sesión.");
       // Workspace (spec 010): read on EVERY call — subagent sessions run in-process and tests change it —
       // and read it HERE, before the first await: the call's workspace is the one in force when it was
       // made, not whatever the environment holds after a concurrent call yielded (found under stress).
@@ -241,10 +294,8 @@ export default function (pi: ExtensionAPI) {
       if (p.socket) { try { sockDirFor(place); } catch (e: any) { return text(`FAIL: ${e.message}. No se creó ninguna sesión.`); } }
       const sp = sockPath(p.socket, place); // resolved, confined socket PATH (undefined = default server)
       if (place.mode === "toolbox") {
-        if (!place.container || !CONTAINER_ID_RE.test(place.container)) return text("FAIL: GEKKO_TOOLBOX no es un ID de contenedor de 64 caracteres hexadecimales. No se creó ninguna sesión.");
-        const probe = await run("docker", ["inspect", "--type", "container", "--format", "{{.Id}} {{.State.Running}}", place.container], 5000);
-        const identity = probe.ok ? containerIdentityVerdict(probe.stdout, place.container) : { ok: false as const, note: `docker inspect falló (${probe.timedOut ? "timeout" : probe.stderr.trim() || probe.code})` };
-        if (!identity.ok) return text(`FAIL: ${identity.note}. No se creó ninguna sesión, ni en el contenedor ni en el host. Detente y avisa al operador.`);
+        const refused = await containerRefusal(place);
+        if (refused) return text(refused.startsWith("GEKKO_TOOLBOX") ? `FAIL: ${refused}. No se creó ninguna sesión.` : `FAIL: ${refused}. No se creó ninguna sesión, ni en el contenedor ni en el host. Detente y avisa al operador.`);
       }
       // El nombre es el asa del modelo: no se crean dos con el mismo nombre en lugares distintos mientras la otra siga viva.
       for (const other of otherPlaceShells(Array.from(owned.values()), p.name, place)) {
@@ -314,7 +365,9 @@ export default function (pi: ExtensionAPI) {
       let runNote = "";
       if (p.command) { const ic = await tmux(["send-keys", "-t", paneId, "--", ...sendKeysText(p.command), "Enter"], 15000, sp, place); runNote = ic.ok ? ` · running: ${p.command}` : ` · (comando inicial no se pudo enviar: ${ic.stderr || ic.code})`; }
       const where = (p.socket ? ` socket=${p.socket}` : "") + (wsDir ? ` cwd=${wsDir}` : "") + ` lugar=${place.mode}`;
-      const attach = place.mode === "toolbox" ? ` Para mirar la shell a mano: docker exec -it ${process.env.GEKKO_WORKSPACE ? toolboxName(process.env.GEKKO_WORKSPACE) : place.container} tmux${sp ? ` -S ${sp}` : ""} attach -t ${p.name}` : "";
+      const attachOs = place.mode === "os" ? osAttachCommand(p.name, sp, !!process.env.TMUX) : null; // spec 058: por nombre validado, nunca -t $N
+      // El socket va entre comillas POSIX y el target es `-t '=<nombre>'` (igual que en os): copiable tal cual, sin coincidencia por prefijo.
+      const attach = place.mode === "toolbox" ? ` Para mirar la shell a mano: docker exec -it ${process.env.GEKKO_WORKSPACE ? toolboxName(process.env.GEKKO_WORKSPACE) : place.container} tmux${sp ? ` -S ${posixQuote(sp)}` : ""} attach -t '=${p.name}'` : attachOs ? ` Para mirar la shell a mano: ${attachOs}` : "";
       return result(created, `id=${sessionId} pane=${paneId}${where}${runNote}. Use session_read (with 'until' to await a callback) and session_send (pasá el mismo 'socket').${attach}`);
     },
   });

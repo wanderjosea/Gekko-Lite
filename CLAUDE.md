@@ -16,8 +16,10 @@
   adherence).
 
 ## Operating principles (KISS: Keep it simple, stupid)
-- Prefer the simplest path that produces evidence. No speculative refactors.
-- Do not invent dependencies between tasks — verify each assumption empirically.
+- Start with the operator-visible outcome. Check callers, existing helpers and
+  tests before proposing a new layer. Verify dependencies and measure bottlenecks.
+- Keep one implementation of each rule. Add dependencies, flags or abstractions
+  only for a current requirement. Remove superseded paths within the change.
 - When a vector fails 2–3 times **on the same condition** (a fix or a materially-distinct
   variant doesn't count), stop and re-plan; do not grind. Re-plan ≠ auto-discard — abandon
   only when material variants are exhausted and the diagnosis is spent.
@@ -43,7 +45,7 @@ CLAUDE.md                  ← this contract (AGENTS.md = Pi/Codex entrypoint; k
 .claude/
 ├── agents/                ← subagents (see roster below; mirrored in .pi/agents, .codex/agents)
 ├── rules/                 ← modular rules (scope/ROE, style)
-├── skills/                ← on-demand procedures (pentest-cycle, ai-redteam-cycle, agent-harness-audit, engagement-init, spec-new, toolbox-up, tui-design)
+├── skills/                ← on-demand procedures (pentest-cycle, ai-redteam-cycle, agent-harness-audit, engagement-init, spec-new, sysreptor-report, toolbox-up, tui-design)
 └── tools/                 ← repo-internal helpers (findings.py ledger, findings_web.py report module, sanitize_target_content.py)
 kb/                        ← sample knowledge base (a few example entries; bring your own)
 specs/                     ← living guardrails spec + one dir per feature (spec-anchored)
@@ -123,7 +125,7 @@ container with only the workspace and read-only `.claude/tools/` mounted.
   hot-reloads one-way:** `scope.txt` is re-read when its mtime changes — removals apply
   by themselves, an ADDED host needs the operator (TUI confirm; refused headless) — within
   one process only: a restart loads the file as-is (REQ-SCP-002 limit). It is **not** a containment
-  boundary; that stays the **container + egress allowlist** (the hard guarantee) (the allowlist is the operator's to set up: `gekko-tb-<ws>` runs on the default bridge with open egress, GAP-79). From Claude Code / Codex the extension is not loaded (it is a Pi
+  boundary; that stays the **container + egress filter** (the hard guarantee): in toolbox mode `gekko-tb-<ws>` has no network of its own and no `NET_ADMIN`, and leaves only through `gekko-net-<ws>`, which drops everything but `scope.txt` by default (spec 030, REQ-EGR-001..003; optional per-workspace `internet` egress opens public IPv4 + DNS while keeping private/LAN/Tailscale/metadata/bridge and IPv6 blocked, mutually exclusive with `GEKKO_OVPN`, spec 052, REQ-EGR-005..006; per-workspace VPN `.ovpn` under `.gekko-state/ovpn/<ws>` with menu key `n` and `/gekko-internet` live toggle, spec 053, REQ-EGR-007; `scope.txt` also accepts `*.<fqdn>` wildcards, REQ-WS-017); `tools/gekko-op.sh` (spec 051) lets the operator attach native host tools (Burp/browser/`xfreerdp` via a loopback-only same-UID SOCKS5 bridge) and an isolated CLI container (`gekko-op-<ws>`) to `gekko-net-<ws>` without adding egress or sharing processes with `gekko-tb-<ws>`. Mode `os` has no filter. From Claude Code / Codex the extension is not loaded (it is a Pi
   extension) — there the contract + rules govern (Claude Code adds `.claude/settings.json`
   permissions and `.claude/hooks` for file protection/format; no code broker), backed by the same container boundary.
 Commands (run from repo root):
@@ -137,6 +139,23 @@ bash tools/report-test.sh
 Pi talks to any OpenAI-compatible endpoint: `GEKKO_LLM_URL` (base URL) and
 `GEKKO_LLM_KEY` (Bearer token, required, never committed). The report module's
 per-finding chat uses provider id `provider` and `GEKKO_PROVIDER_KEY`.
+
+## Planning and regression tests
+- In the existing spec or plan, state what changes for the operator, what stays
+  out, and which code or tests this replaces. If nothing retires, say so briefly.
+  Keep small changes outside the trust boundary lightweight.
+- Sequence work by verified dependencies. Check the riskiest assumption first.
+  Give shared files and integration points one owner at a time. Replan when a
+  prerequisite changes. Reuse the existing review stages.
+- Each test must catch a distinct failure. Extend an existing fixture or case
+  first. Test rules in the smallest reliable layer and use integration tests for
+  failures unique to the boundary. Include interactions such as a pending edit
+  changing preview while downloads still reflect the saved draft.
+- Test observable behavior. Reserve source checks for explicit constraints such
+  as an approved API allowlist. Renaming a local variable should leave functional
+  tests green. Keep required security checks, hashes and REQ coverage intact.
+- Review the diff for redundant helpers, stale instructions and obsolete
+  assertions. Keep currently required gates and report any unverified behavior.
 
 ## Spec-anchored development (`specs/`)
 Two speeds, split by the **trust boundary** — everything that decides what the model

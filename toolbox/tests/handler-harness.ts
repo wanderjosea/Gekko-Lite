@@ -31,8 +31,9 @@ process.env.GEKKO_TMUX_DIR = DIR;
 const sh = (await import("../shell-session.ts")).default;
 
 const tools: Record<string, any> = {};
+const commands: Record<string, any> = {}; // spec 058: /gekko-mirrors es registerCommand, no registerTool
 const handlers: Record<string, Function[]> = {};
-const mockPi: any = { on(event: string, fn: Function) { (handlers[event] ??= []).push(fn); }, registerTool(def: any) { tools[def.name] = def; } };
+const mockPi: any = { on(event: string, fn: Function) { (handlers[event] ??= []).push(fn); }, registerTool(def: any) { tools[def.name] = def; }, registerCommand(name: string, def: any) { (commands[name] ??= def); } };
 sh(mockPi);
 
 const txt = (r: any): string => r.content[0].text;

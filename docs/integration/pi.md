@@ -64,11 +64,16 @@ In toolbox mode the `session_*` shells use tmux inside `gekko-tb-<name>`. Only t
 workspace (writable) and `.claude/tools/` (read-only) are mounted, at their absolute
 host paths. Pi's `bash` and read tools stay on the host; the guard blocks from `bash`
 the commands that name scope hosts, except an isolated invocation of the ledger CLI.
-The toolbox does not configure an egress allowlist and is not declared containment.
+The model's container has no network of its own and no `NET_ADMIN`: it joins the
+network namespace of a sidecar `gekko-net-<name>` whose nftables filter drops everything
+except loopback and the IPv4/CIDR entries of `scope.txt` (optionally a VPN per workspace,
+or a public-internet egress that still blocks private ranges and IPv6). See
+`docs/pi-hitl.md` §5 and REQ-EGR-001..007 in the living spec.
 
 Build the image: `make -C toolbox build`. To attach:
-`docker exec -it gekko-tb-<name> tmux attach`. The container stays up when Pi exits;
-stop it with `docker rm -f gekko-tb-<name>`.
+`docker exec -it gekko-tb-<name> tmux attach`. The containers stay up when Pi exits;
+stop them with `/gekko-toolbox off` or delete them with
+`docker rm -f gekko-tb-<name> gekko-net-<name>`.
 
 ## OS mode
 
