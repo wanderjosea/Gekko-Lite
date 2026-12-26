@@ -167,13 +167,13 @@ win=""; [ "$mode" = "--fit" ] && win="${2:-}"
 if [ -n "$win" ]; then
   # desde el hook (run-shell) no hay cliente: la sesión "actual" sería la de más actividad, no la dueña de la ventana
   sess="$(tmux display-message -p -t "$win" '#{session_name}')"
-  # buscar-y-abrir en serie por ventana: dos --fit solapados no pueden abrir cada uno su rail
-  tmux wait-for -L "gekko-fit-$win"
-  trap 'tmux wait-for -U "gekko-fit-$win"' EXIT
 else
   sess="$(tmux display-message -p '#{session_name}')"
   win="$(tmux display-message -p '#{window_id}')"
 fi
+# Cambiar la barra de tmux en F3 puede disparar --fit durante la misma vista previa.
+tmux wait-for -L "gekko-fit-$win"
+trap 'tmux wait-for -U "gekko-fit-$win"' EXIT
 cols="$(tmux display-message -p -t "$win" '#{window_width}')"
 
 # ancho: 25 % de la ventana acotado a 36–48 (o preset Estrecho/Normal/Amplio); GEKKO_SIDEBAR_WIDTH lo pisa sin acotar
@@ -265,11 +265,14 @@ if [ "$mode" = "--apply-prefs" ]; then
   if [ "$pref_tmux_status" = "on" ] || [ "$pref_tmux_status" = "off" ]; then
     tmux set -t "$sess" status "$pref_tmux_status" 2>/dev/null || true
   fi
-  prev_pos="$(tmux show -wqv -t "$win" '@gekko_sidebar_pos' 2>/dev/null || echo right)"
+  prev_pos="$(tmux show -wv -t "$win" '@gekko_sidebar_pos' 2>/dev/null || echo right)"
   tmux set -w -t "$win" '@gekko_sidebar_preset' "$pref_width" 2>/dev/null || true
   if [ "$pref_pos" = "hidden" ]; then
     tmux set -w -t "$win" '@gekko_sidebar_hidden' 1 2>/dev/null || true
-    [ -z "$existing" ] || tmux kill-pane -t "$existing" 2>/dev/null || true
+    # Oculto también retira los duplicados de una sesión anterior.
+    while [ -n "$existing" ] && tmux kill-pane -t "$existing" 2>/dev/null; do
+      existing="$(find_sb)"
+    done
     exit 0
   fi
   tmux set -wu -t "$win" '@gekko_sidebar_hidden' 2>/dev/null || true

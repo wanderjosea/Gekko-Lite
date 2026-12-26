@@ -213,11 +213,15 @@ MUST dibujar entre comillas el título o la etiqueta que empieza por la palabra 
 - **THEN** the real text meets the contract and each mutation makes its violation appear.
 - Code: `toolbox/gekko-panel.ts` `navBindings`, `NAV_KEYS`; `tools/gekko-sidebar.sh` `--keys`, `--keys-restore`; `tools/pi-hitl.sh`; `toolbox/gekko-workspace-selftest.ts` `keysViolations`
 
-### REQ-TUI-026 — `--fit` derives the session from the window id and does not stack rails
-`tools/gekko-sidebar.sh --fit <window>` MUST take the session from that window (`display-message -p -t "$win" '#{session_name}'`, not from a `display-message` without context) and MUST serialize the find-and-open per window with `tmux wait-for -L`, released in an exit trap (`wait-for -U`).
-- **WHEN** the selftest reads `tools/gekko-sidebar.sh` and applies regular expressions over its code without comments, and each clause is mutated (session without context, without the lock, lock not released on exit).
-- **THEN** the real text meets the contract and each mutation makes its violation appear.
-- Code: `tools/gekko-sidebar.sh` mode `--fit`; `toolbox/gekko-workspace-selftest.ts` `fitViolations`
+### REQ-TUI-026 — One sidebar per tmux window
+`tools/gekko-sidebar.sh --fit <window>` MUST derive the session from that window (`display-message -p -t "$win" '#{session_name}'`).
+Initial open, `--fit`, `--toggle` and `--apply-prefs` MUST share the per-window lock (`tmux wait-for -L` and `wait-for -U` in the exit trap) from before lookup until the sidebar change is complete.
+- **WHEN** the selftest checks the session, lock and release in the script and mutates each clause.
+- **THEN** it detects each mutation and the actual script meets all three clauses.
+- **WHEN** `tools/tui-test.sh` hides the tmux status line with the default right sidebar, runs Preferences and `--fit` concurrently without a sidebar or chooses Hidden with two existing sidebars.
+- **THEN** changing the status line keeps the original pane, concurrent open leaves a single sidebar and Hidden removes both marked panes in that window while preserving the editor.
+- Code: `tools/gekko-sidebar.sh`, `toolbox/gekko-workspace-selftest.ts` (`fitViolations`), `tools/tui-test.sh`.
+- Limit: the gate checks source only. SIGKILL while holding the lock can stall changes in that window until the lock is released or the server restarts.
 
 ### REQ-TUI-027 — FINDINGS: the report module row only with an exact loopback URL
 `validReportUrl` MUST return the string only if it is exactly `http://127.0.0.1:<port>/` with a port from 1 to 65535, and `null` for any other value. `buildPanelState` MUST add to the `hallazgos` card a last row `visor <URL>` ("viewer <URL>") only when the card exists and `validReportUrl(reportUrl)` is not `null`; in any other case the card MUST keep its six rows. `panelTick` MUST NOT invoke `io.reportUrl` with `hasUI=false`.

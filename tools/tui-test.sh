@@ -281,6 +281,25 @@ t run-shell "$REPO/tools/gekko-sidebar.sh --restore" >/dev/null
 pcheck "AC6: tras --restore list-keys de las 3 teclas es idéntico al de antes" '[ "$(t_before_keys)" = "$KEYS_BEFORE" ]'
 check "AC6: --restore es idempotente" 't run-shell "$REPO/tools/gekko-sidebar.sh --restore" && [ "$(t_before_keys)" = "$KEYS_BEFORE" ]'
 
+# --- TUI-026: F3 y window-resized actúan sobre el mismo lateral ---
+start_stack
+SB="$(sb_pane)"; MAIN="$(main_pane)"
+check "prefs: ocultar la barra tmux conserva el único lateral inicial" '
+  poll "t list-clients | grep -q ." &&
+  t run-shell "$REPO/tools/gekko-sidebar.sh --apply-prefs right normal dark 0 off" &&
+  [ "$(t show -v status)" = off ] && [ -n "$SB" ] && [ "$(sb_pane)" = "$SB" ] &&
+  [ "$(t display-message -p "#{window_panes}")" = 2 ]'
+check "prefs: la vista previa y --fit simultáneos abren un solo lateral" '
+  t kill-pane -t "$(sb_pane)" &&
+  t run-shell "$REPO/tools/gekko-sidebar.sh --fit #{window_id} & $REPO/tools/gekko-sidebar.sh --apply-prefs right normal dark 1 off && wait \$!" &&
+  [ -n "$(sb_pane)" ] && [ "$(t display-message -p "#{window_panes}")" = 2 ]'
+# Simular el duplicado de una sesión anterior.
+check "prefs: Oculto retira ambos laterales y conserva el editor" '
+  extra="$(t split-window -hdP -F "#{pane_id}" node "$REPO/toolbox/gekko-sidebar.mjs")" &&
+  t set -p -t "$extra" @gekko_sidebar 1 &&
+  t run-shell "$REPO/tools/gekko-sidebar.sh --apply-prefs hidden normal dark 1 off" &&
+  [ -z "$(sb_pane)" ] && [ "$(main_pane)" = "$MAIN" ]'
+
 # --- T14: dos sesiones, un cliente cada una; el hook de `a` corre con la última actividad en `b` y no debe apilar rails ---
 t2() { tmux -L "$TWO" "$@"; }
 rails_in_a() { t2 list-panes -s -t a -F '#{?@gekko_sidebar,1,0}' 2>/dev/null | grep -c 1; }
