@@ -985,7 +985,7 @@ def _test_mailbox_concurrent_claim_and_purge(store_a: postgres.Store) -> None:
 
 
 def _test_node_pi_mailbox_end_to_end(root: Path, store: postgres.Store, schema: str) -> None:
-    """073B T10: real Node + gekkoCoord + gekkoGuard + Pi 1.10.0 SessionManager/convertToLlm <-> coord.py <-> PostgreSQL."""
+    """073B T10: real Node + gekkoCoord + gekkoGuard + Pi SessionManager/convertToLlm <-> coord.py <-> PostgreSQL."""
     if not shutil.which("node"):
         raise RuntimeError("node is required for _test_node_pi_mailbox_end_to_end")
     repo_root = Path(__file__).resolve().parents[2]
@@ -1015,7 +1015,6 @@ def _test_node_pi_mailbox_end_to_end(root: Path, store: postgres.Store, schema: 
     js = r"""
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -1030,10 +1029,10 @@ const wsCli = `${repoRoot}/toolbox/gekko-workspace.ts`;
 const { createGekkoCoord, COORD_INBOX_CUSTOM_TYPE, COORD_INBOX_COMMITTED_ENTRY } = await import(pathToFileURL(`${repoRoot}/toolbox/gekko-coord.ts`).href);
 const guardMod = await import(pathToFileURL(`${repoRoot}/toolbox/gekko-guard.ts`).href);
 const gekkoGuard = guardMod.default;
-const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-const piCoreDir = join(agentDir, "install", "releases", "1.10.0", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "core");
-const { convertToLlm } = await import(pathToFileURL(join(piCoreDir, "messages.js")).href);
-const { SessionManager } = await import(pathToFileURL(join(piCoreDir, "session-manager.js")).href);
+const { piCoreDir, piVersion } = await import(pathToFileURL(join(repoRoot, "toolbox", "pi-core-selftest.ts")).href);
+const core = piCoreDir();
+const { convertToLlm } = await import(pathToFileURL(join(core, "messages.js")).href);
+const { SessionManager } = await import(pathToFileURL(join(core, "session-manager.js")).href);
 
 function runWs(args) {
   return spawnSync(process.execPath, ["--no-warnings", "--experimental-strip-types", wsCli, ...args], {
@@ -1224,7 +1223,7 @@ assert.ok(sessC.notices.some((n) => n.msg.includes("2 entrega(s) previa(s) con p
 assert.equal(runWs(["coord-close", "--root", root, "--state-file", sfA]).status, 0);
 assert.equal(runWs(["coord-close", "--root", root, "--state-file", sfB]).status, 0);
 assert.equal(runWs(["coord-close", "--root", root, "--state-file", sfC]).status, 0);
-console.log(JSON.stringify({ ok: true }));
+console.log(JSON.stringify({ ok: true, piVersion }));
 """
     env["GEKKO_PYTHON"] = sys.executable
     proc = subprocess.run(
@@ -1232,7 +1231,8 @@ console.log(JSON.stringify({ ok: true }));
         env=env, capture_output=True, text=True, timeout=60,
     )
     assert proc.returncode == 0, f"node mailbox e2e failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    assert json.loads(proc.stdout.strip().splitlines()[-1]).get("ok") is True
+    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert result.get("ok") is True
 
     # Confirm in PostgreSQL that Bob's deliveries have turn_completed_at IS NOT NULL and Carol's are notified uncertain
     st_db = coord.admin_status(store, ws)
@@ -1240,7 +1240,7 @@ console.log(JSON.stringify({ ok: true }));
     assert st_db["uncertain_deliveries"] == 2
     assert st_db["unnotified_uncertain"] == 0
     assert st_db["pending_deliveries"] == 0
-    print("coord OK: _test_node_pi_mailbox_end_to_end")
+    print(f"coord OK: _test_node_pi_mailbox_end_to_end (Pi {result['piVersion']})")
 
 
 def _test_mailbox_commit_boundary_and_b19(store_a: postgres.Store, root: Path, schema: str) -> None:
@@ -1403,7 +1403,6 @@ def _test_mailbox_b21_replace_and_purge(store_a: postgres.Store, root: Path, sch
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -1416,9 +1415,9 @@ const pyBin = process.env.GEKKO_PYTHON;
 const coordPy = join(repoRoot, ".claude", "tools", "coord.py");
 
 const { createGekkoCoord } = await import(pathToFileURL(join(repoRoot, "toolbox", "gekko-coord.ts")).href);
-const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-const piCoreDir = join(agentDir, "install", "releases", "1.10.0", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "core");
-const { SessionManager } = await import(pathToFileURL(join(piCoreDir, "session-manager.js")).href);
+const { piCoreDir, piVersion } = await import(pathToFileURL(join(repoRoot, "toolbox", "pi-core-selftest.ts")).href);
+const core = piCoreDir();
+const { SessionManager } = await import(pathToFileURL(join(core, "session-manager.js")).href);
 
 const realRun = (args) => new Promise((res) => {
   execFile(pyBin, ["-I", "-B", coordPy, ...args], { env: process.env, encoding: "utf-8", timeout: 15000 }, (_err, stdout) => {
@@ -1472,7 +1471,7 @@ await events.get("turn_start")[0]({ type: "turn_start", turnIndex: 1 }, ctx);
 assert.ok(recCalls.at(-1).includes("--session-id") && recCalls.at(-1).includes(sidA));
 assert.ok(notices.some((n) => n.msg.includes("entrega reclamada persistida sin turno completado")));
 assert.ok(!notices.some((n) => n.msg.includes("no fueron reclamados")));
-console.log(JSON.stringify({ ok: true }));
+console.log(JSON.stringify({ ok: true, piVersion }));
 """
     tok_node = secrets.token_hex(16)
     nenv = {
@@ -1489,14 +1488,15 @@ console.log(JSON.stringify({ ok: true }));
         env=nenv, capture_output=True, text=True, timeout=60,
     )
     assert proc.returncode == 0, f"node b21 failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    assert json.loads(proc.stdout.strip().splitlines()[-1]).get("ok") is True
+    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert result.get("ok") is True
 
     # After admin_purge deletes closed ses-A, mail-reconcile --session-id ses-A MUST return status == "unknown" (never not_found!)
     _, pg_purged = _cli(env, "admin-purge", "--root", str(root), "--workspace", ws)
     assert pg_purged["ok"] and pg_purged["purged_sessions"] >= 1
     _, rec_after_purge = _cli(env, "mail-reconcile", "--root", str(root), "--state-file", str(sf_rx), "--claim-token", tok_claim, "--session-id", sid_a)
     assert rec_after_purge["ok"] and rec_after_purge["status"] == "unknown"
-    print("coord OK: _test_mailbox_b21_replace_and_purge")
+    print(f"coord OK: _test_mailbox_b21_replace_and_purge (Pi {result['piVersion']})")
 
 
 def _wait_pg_ready(sock_dir: Path, db: str, user: str, timeout: float = 20.0) -> None:

@@ -1,7 +1,4 @@
-// RUN (needs typebox, which shell-session.ts imports at load):
-//   cd toolbox && ln -sfn <your-pi-install>/node_modules node_modules \
-//     && node --experimental-strip-types tests/<this-file> ; rm -f node_modules
-// e.g. <your-pi-install> = ~/.pi/agent/install/releases/1.10.0 . Real tmux required; no model, no network.
+// Run with Pi 1.12.0 dependencies and real tmux. See README.md in this directory.
 // Deterministic, MODEL-INDEPENDENT test of the real session_* handlers (mock pi + real tmux).
 // Proves at RUNTIME (not just the pure gate):
 //   #9  — session_new rejects a path-shaped socket and destroys nothing

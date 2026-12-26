@@ -179,19 +179,18 @@ El motivo MUST nombrar el comando, decir que lo hace el operador y mandar a `wri
   Detonar código no confiable con `docker run` lo hace el operador, no el modelo.
 
 ### REQ-BRK-010 — El modelo no reescribe el arnés ni lo que el operador carga al lanzar
-`write` y `edit` MUST negarse cuando la ruta, resuelta como lo hace Pi (`resolveToCwd`) más `..`, `$HOME` inicial y el `realpath` del ancestro más profundo que existe, cae en una ruta protegida:
-el arnés del repo (`.pi/`, `toolbox/`, `tools/`, `.githooks/`, `.claude/`, `.gekko-state/` y el de `GEKKO_WS_ROOT`, `.git/` y los directorios git reales de un worktree, `CLAUDE.md`, `AGENTS.md`, `setup.sh`) y `~/.pi/` o `PI_CODING_AGENT_DIR`;
+`write` y `edit` MUST negar destinos protegidos tras `resolveToCwd` de Pi 1.12.0 (`@` y espacios Unicode literales), `..`, `$HOME` inicial y `realpath` del ancestro existente más cercano. Incluye alias previos y variantes de `edit`.
+Se protegen el arnés del repo (`.pi/`, `toolbox/`, `tools/`, `.githooks/`, `.claude/`, `.gekko-state/` y el de `GEKKO_WS_ROOT`, `.git/` y los directorios git reales de un worktree, `CLAUDE.md`, `AGENTS.md`, `setup.sh`) y `~/.pi/` o `PI_CODING_AGENT_DIR`;
 el `exec` y la `AUTHORIZATION.md` del workspace activo, y el `exec`, la `AUTHORIZATION.md` y el `scope.txt` de cualquier otro (el `scope.txt` activo lo gobierna REQ-SCP-002/004);
 lo que el operador carga: los archivos de arranque de bash, zsh, fish, tmux, git, readline y PAM, `~/.bashrc.d/`, `~/.profile.d/`, `~/.config/{tmux,gekko,git,environment.d,fish,systemd/user,autostart}/`, `~/.ssh/{rc,config,authorized_keys}`, `~/.local/bin/`, `~/bin/`, `~/.cargo/bin/` y `~/.npm-global/bin/`.
 `bash`, `session_new` y `session_send` MUST negar los destinos de escritura visibles en el comando: redirecciones, `tee`, `cp`, `install`, `rsync`, `mv`, `ln` (origen y destino), `sed -i`, `dd of=`, `curl -o`, `wget -O/-P`, `truncate`, `rm`, `rmdir`, `unlink`, `chmod`, `chown`, `chgrp`, `shred`, `touch` y `mkdir`; también dentro de comillas dobles, `sh -c`, `<<<`, `env -S`, `script -c`, `tmux new-window`, `$(…)` y heredocs, y no si el texto es un dato.
 El destino MUST leerse como lo escribiría bash (comillas, `$'…'`, un grupo de llaves, `~usuario` propio, `$PWD`, `~+`, globs), y contar también dónde cae cada origen y un árbol copiado que contiene una ruta protegida.
-Un destino relativo MUST mirarse contra el directorio de la shell y contra cada `cd`, `pushd` o `env -C` anterior; ante la duda se niega.
-La única excepción es `cd <directorio real dentro del workspace activo> &&` al abrir un tramo: ese tramo corre ahí y sólo ahí.
+Las rutas relativas MUST comprobarse en el directorio de la shell y cada `cd`, `pushd` o `env -C` previo. Ante duda se niegan. Solo un tramo abierto por `cd <directorio real del workspace activo> &&` se evalúa allí exclusivamente.
 MUST negar, con motivo propio, rutas de más de 4096 bytes o 64 niveles y comandos con más de 64 destinos u 8 `cd`, y responder en menos de 200 ms con 100 kB hostiles.
 MUST NOT negar lecturas ni escrituras fuera de esas rutas (`notes.md`, `scripts/`, `kb/`, `/tmp`).
 MUST habilitarse sólo con `GEKKO_ALLOW_SELF_EDIT=1|true|yes` en el entorno al cargar, leído una vez.
-- **WHEN** la extensión cargada con un workspace temporal recibe las tablas del selftest (`protectedPaths`, `shellDenied`, `harnessDeniedAgain` y sus pares permitidos), entradas de 100 kB y la variable al cargar, después de cargar y en `0`.
-- **THEN** cada forma protegida se niega con un motivo que nombra el arnés y la variable; las libres pasan; encender la variable después no abre nada.
+- **WHEN** el selftest usa un workspace temporal, rutas permitidas y protegidas (incluidos enlaces y nombres de Pi), entradas de 100 kB y la variable al inicio, después y en `0`.
+- **THEN** los rechazos nombran el arnés y la variable. Los casos permitidos pasan. Activarla tarde no surte efecto.
 - Límite: **mejor esfuerzo; el modelo con `bash` sigue pudiendo escribir en esas rutas** por formas que el patrón no ve: un intérprete (`python3 -c`, `perl -pi`), `patch`, `ed`, `git checkout|apply|stash|config`, el `-C` de `git`, `make` o `tar`, `tar -x`, `unzip -d`, instaladores con prefijo, un script en disco, una variable propia, `eval`, `$(…)` en un destino, llaves anidadas o de más de 16 alternativas, un hardlink o enlace colgante previo, un `cd` de una llamada anterior, texto entubado a una shell y `find -exec` o `xargs`.
   El arreglo real es de diseño: que el `bash` del modelo no corra en el host con el uid del operador.
   La lista de arranque no cubre todo (`cron`, otro `PATH`, otro `XDG_CONFIG_HOME`: GAP-87). Una extensión plantada antes o por otra vía carga después del guard (GAP-85). `kb/` queda escribible (REQ-FW-015, GAP-82).

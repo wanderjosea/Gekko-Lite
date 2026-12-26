@@ -80,6 +80,7 @@ operator sees about security state. Files:
 - `toolbox/gekko-panel-selftest.ts`
 - `toolbox/gekko-workspace.ts`
 - `toolbox/gekko-workspace-selftest.ts`
+- `toolbox/pi-core-selftest.ts`
 - `toolbox/gekko-coord.ts`
 - `.claude/tools/coord.py`
 - `.claude/tools/coord_pg_selftest.py`

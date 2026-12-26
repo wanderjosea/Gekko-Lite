@@ -22,6 +22,8 @@
 - Limit: loosens the earlier validation (a URL pasted with CRLF or surrounding space used to be rejected); a space in the middle is removed rather than rejected. Only the stored URL has a case. The pattern does not validate host or port, nor that the provider answers.
 
 ### REQ-CFG-004 — Local activation with a recoverable journal and current compatibility
+The installer MUST show the selected Pi executable and require exactly `1.12.0` from `pi --version` with a successful exit. It MUST resolve the command again after npm and verify the version immediately before applying the profile.
+- **WHEN** the first Pi on `PATH` returns a prerelease, extra bytes, an error or an unexpected version during setup, **THEN** the installer explains how to check the path and stops before applying the profile.
 The installer MUST re-validate fingerprint, capabilities and generation when activating a local change, and MUST allow resuming or reverting the current journal after an interruption.
 - **WHEN** a five-target profile is interrupted while applying or reverting, an earlier operation matches the current bytes again, or the compatibility generation changes.
 - **THEN** the current operation can continue under its lock; a stale operation or pending compatibility blocks activation.

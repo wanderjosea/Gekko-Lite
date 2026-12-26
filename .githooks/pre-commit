@@ -65,7 +65,7 @@ for f in "${touched[@]}"; do
     tools/setup_profile_selftest.py|tools/setup_compat_selftest.py|.claude/tools/findings_pg_selftest.py|\
     .claude/tools/findings_pg_acceptance.py|.claude/tools/findings_pg_setup_acceptance.py|\
     toolbox/gekko-panel-selftest.ts|\
-    toolbox/gekko-workspace.ts|toolbox/gekko-workspace-selftest.ts|toolbox/gekko-workspace.test.ts|toolbox/gekko-telegram-ui.test.ts|toolbox/gekko-telegram-approval.ts|toolbox/gekko-telegram-approval.test.ts|toolbox/gekko-telegram-approval-e2e.test.ts|\
+    toolbox/gekko-workspace.ts|toolbox/gekko-workspace-selftest.ts|toolbox/pi-core-selftest.ts|toolbox/gekko-workspace.test.ts|toolbox/gekko-telegram-ui.test.ts|toolbox/gekko-telegram-approval.ts|toolbox/gekko-telegram-approval.test.ts|toolbox/gekko-telegram-approval-e2e.test.ts|\
     toolbox/gekko-coord.ts|.claude/tools/coord.py|.claude/tools/coord_pg_selftest.py|\
     .claude/tools/findings_web.py|tools/report-test.sh|tools/toolbox-test.sh|\
     toolbox/gekko-harness-selftest.ts|tools/pi-config-warnings.sh|\

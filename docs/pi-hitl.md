@@ -16,12 +16,13 @@ Git, Python 3, Node ≥ 22.19 with TypeScript, npm and tmux ≥ 3.2.
 
 **First install.** Follow the [install and update guide](install-update.md).
 From the repo root, `./setup.sh` detects the profile (`PI_CODING_AGENT_DIR` or `~/.pi/agent`),
-pins Pi to 1.10.0 and configures `models.json`, `modealias.json`, `settings.json` and
+pins Pi to 1.12.0 and configures `models.json`, `modealias.json`, `settings.json` and
 `subagents.json` (foreground/background slots at one, subagents foreground-only and nested
 delegation disabled). It keeps other providers and records its changes in a private
 journal. The pi-subagents and modealias extensions are managed separately. To update, use
 `./setup.sh --update`, which keeps the saved model unless you pass another with
-`GEKKO_MODEL`. The `.pi/agents/` roster is not
+`GEKKO_MODEL`. [Keep the previous Pi prefix](install-update.md#upgrade-from-pi-1100-to-1120)
+and check the executable in the banner after restarting Pi. The `.pi/agents/` roster is not
 copied: it is discovered when Pi is launched from the repo root. Credentials are kept
 in `.gekko-state/env` (0600, gitignored) and `./tools/pi-hitl.sh` loads them at each
 launch, without `source`: they fill in what is missing, and what is already exported in
@@ -450,12 +451,13 @@ neither writes that file nor mounts a bar; an rpc client receives the status row
 only verifies). The node packaged by Debian/Kali is compiled **without TypeScript support**
 (`ERR_NO_TYPESCRIPT` even if the version suffices) and the rail imports `gekko-panel.ts` directly: you need
 the official node (`nvm install 22` or nodejs.org) first in `PATH`. `setup.sh` detects it and offers to install it with nvm for
-your user. After installing it you must **restart the shell** (new terminal) and close tmux (`tmux kill-server`): otherwise they still see
-the old node. The mouse bindings the rail installs are restored on exit
+your user. Open a new terminal and check `node --version` and `pi --version` where you
+will launch Pi. If tmux kept the old `PATH`, start a separate server with
+`tmux -L gekko-pi112 new` from the updated shell. The mouse bindings the rail installs are restored on exit
 (`tools/gekko-sidebar.sh --restore`).
 
 ```bash
-GEKKO_GUARD_SELFTEST=1 node --experimental-strip-types toolbox/gekko-guard.ts   # pure logic, count per AC
+GEKKO_GUARD_SELFTEST=1 node --experimental-strip-types toolbox/gekko-guard.ts   # Pi 1.12.0 on PATH, no model
 bash tools/tui-test.sh            # process: real sidebar in nested tmux, no model or network
 bash tools/tui-test.sh --live     # + smoke against the Provider (GEKKO_LLM_URL/KEY, GEKKO_LIVE_MODEL)
 ```

@@ -1,7 +1,4 @@
-// RUN (needs typebox, which shell-session.ts imports at load):
-//   cd toolbox && ln -sfn <your-pi-install>/node_modules node_modules \
-//     && node --experimental-strip-types tests/<this-file> ; rm -f node_modules
-// e.g. <your-pi-install> = ~/.pi/agent/install/releases/1.10.0 . Real tmux required; no model, no network.
+// Run with Pi 1.12.0 dependencies and real tmux. See README.md in this directory.
 // MODEL-INDEPENDENT tests closing the two gaps the Stop-hook flagged:
 //  (A) F24 — session_read re-verifies ours() on EVERY poll iteration: a server restart MID-POLL that
 //      recycles our pane id must fail CLOSED (staleSession) and NEVER leak the stranger's pane output.
@@ -18,7 +15,7 @@ const DIR = mkdtempSync(join(tmpdir(), "gkf24-"));
 process.env.GEKKO_TMUX_DIR = DIR;
 const sh = (await import("../shell-session.ts")).default;
 const tools: Record<string, any> = {};
-sh({ on() {}, registerTool(d: any) { tools[d.name] = d; } } as any);
+sh({ on() {}, registerCommand() {}, registerTool(d: any) { tools[d.name] = d; } } as any);
 
 const txt = (r: any): string => r.content[0].text;
 const raw = (sockPath: string, args: string[]): string => { try { return execFileSync("tmux", ["-S", sockPath, ...args], { encoding: "utf-8" }); } catch (e: any) { return `ERR:${e.status ?? e.code}`; } };

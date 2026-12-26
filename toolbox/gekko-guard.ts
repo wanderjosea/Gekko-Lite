@@ -1326,19 +1326,21 @@ export function harnessPaths(env: NodeJS.ProcessEnv = process.env): HarnessPaths
   } catch { /* `.git` es un directorio, o no hay: ya está en la lista */ }
   return { dirs, files, workspaceRoot, activeWorkspace };
 }
-// La ruta como la resuelve Pi 1.8.0 (`resolveToCwd` en dist/utils/paths.js): espacios Unicode a espacio común, una `@` inicial
-// fuera, `~` y `~/`, y `file://`; sin recortar. Encima, lo que el shell expande y Pi no (`$HOME`, `${VAR}` inicial): se niega de más, nunca de menos.
-const UNICODE_SPACES = /[  -   　]/g;
-function normalizeLikePi(input: string): string {
-  let path = input.replace(UNICODE_SPACES, " ");
-  if (path.startsWith("@")) path = path.slice(1);
+// Pi 1.12 conserva la @ inicial y los espacios Unicode. Solo expande ~ y file://.
+function piPath(path: string): string {
   if (path === "~") return homedir();
   if (path.startsWith("~/")) return join(homedir(), path.slice(2));
-  if (path === "~+" || path.startsWith("~+/")) return "." + path.slice(2); // `~+` es el directorio actual de la shell: cada candidato
-  const user = /^~([A-Za-z_][\w.-]*)(?=\/|$)/.exec(path); // `~nombre` del propio operador es su home; el de otro usuario no es el arnés
-  if (user !== null && user[1] === operatorName()) return join(homedir(), path.slice(user[0].length));
-  if (path.startsWith("file://")) { try { return fileURLToPath(path); } catch { return path; } } // Pi lanzaría un error: sin escritura
+  if (path.startsWith("file://")) { try { return fileURLToPath(path); } catch { return path; } }
   return path;
+}
+// Conservar también las denegaciones de las grafías de Pi anteriores y de la shell.
+const UNICODE_SPACES = /[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g;
+function shellAlias(input: string): string {
+  const path = input.replace(UNICODE_SPACES, " ").replace(/^@/, "");
+  if (path === "~+" || path.startsWith("~+/")) return "." + path.slice(2);
+  const user = /^~([A-Za-z_][\w.-]*)(?=\/|$)/.exec(path);
+  if (user !== null && user[1] === operatorName()) return join(homedir(), path.slice(user[0].length));
+  return piPath(path);
 }
 function operatorName(): string | null {
   try { return userInfo().username; } catch { return null; } // un uid sin entrada en passwd: ningún `~nombre` es el operador
@@ -1352,7 +1354,7 @@ function expandLeadingVariable(path: string, locals: ReadonlyMap<string, string>
   return value === undefined ? path : value + path.slice(named[0].length);
 }
 export function absolutePath(path: string, cwd = process.cwd()): string {
-  return resolve(cwd, expandLeadingVariable(normalizeLikePi(path)));
+  return resolve(cwd, piPath(path));
 }
 // La ruta real: enlaces simbólicos resueltos con el ancestro más profundo que existe (el destino puede no existir aún), hallado
 // por búsqueda binaria: una llamada al kernel por probe y no una por nivel.
@@ -1473,12 +1475,12 @@ export function shellWriteTargets(text: string, cwd: string, activeWorkspace: st
     if (command !== null) {
       if (command.name === "" || command.name === "export") for (const assign of [...command.assigns, ...(command.name === "export" ? command.args : [])]) { const eq = assign.indexOf("="); if (eq > 0 && ASSIGNMENT.test(assign)) locals.set(assign.slice(0, eq), assign.slice(eq + 1)); }
       const verb = basename(command.name);
-      if (command.chdir !== undefined) segmentCwds.push(resolve(segmentCwds[segmentCwds.length - 1], expandLeadingVariable(normalizeLikePi(command.chdir), locals)));
+      if (command.chdir !== undefined) segmentCwds.push(resolve(segmentCwds[segmentCwds.length - 1], expandLeadingVariable(shellAlias(command.chdir), locals)));
       if (verb === "cd" || verb === "pushd") {
         const directory = command.args.find((arg) => !arg.startsWith("-"));
         if (directory !== undefined) {
           if (cwds.length > MAX_CDS) return { targets: [], refusal: `el comando hace más de ${MAX_CDS} cd: no se sigue en qué directorio escribe, partilo.` };
-          const entered = resolve(cwds[cwds.length - 1], expandLeadingVariable(normalizeLikePi(directory), locals));
+          const entered = resolve(cwds[cwds.length - 1], expandLeadingVariable(shellAlias(directory), locals));
           cwds.push(entered);
           if (TRUSTED_CD_SEPARATORS.has(segment.after) && process.env.CDPATH === undefined && !locals.has("CDPATH") && !command.assigns.some((a) => a.startsWith("CDPATH="))) trustedCwd = workspaceDirectory(entered, activeWorkspace);
         }
@@ -1496,6 +1498,21 @@ export function shellWriteTargets(text: string, cwd: string, activeWorkspace: st
   }
   return { targets, refusal: null };
 }
+function writePaths(tool: string, path: string, cwd: string): string[] {
+  const paths = [resolve(cwd, expandLeadingVariable(shellAlias(path)))];
+  if (tool !== "write" && tool !== "edit") return paths;
+  paths.push(absolutePath(path, cwd));
+  if (tool === "edit") {
+    // readCandidates de Pi prueba grafías alternativas del nombre, nunca del cwd.
+    const name = path.startsWith("file://") ? piPath(path) : path;
+    for (const form of new Set([name, name.replace(UNICODE_SPACES, " ")])) {
+      const nfd = form.normalize("NFD");
+      for (const variant of [form, form.replace(/ (AM|PM)\./gi, "\u202f$1."), nfd, form.replace(/'/g, "’"), nfd.replace(/'/g, "’")])
+        paths.push(absolutePath(variant, cwd));
+    }
+  }
+  return paths;
+}
 export function harnessWriteBlock(tool: string, input: Record<string, unknown>, harness: HarnessPaths, cwd = process.cwd()): string | null {
   let scan: TargetScan = { targets: [], refusal: null };
   if (tool === "write" || tool === "edit") {
@@ -1505,7 +1522,7 @@ export function harnessWriteBlock(tool: string, input: Record<string, unknown>, 
   } else if (SHELL_TOOLS.has(tool)) scan = shellWriteTargets(shellText(tool, input), cwd, harness.activeWorkspace);
   if (scan.refusal !== null) return `GEKKO: ${scan.refusal}`;
   const checked = new Set<string>();
-  for (const { path, cwds, ancestors } of scan.targets) for (const absolute of cwds.map((dir) => absolutePath(path, dir))) {
+  for (const { path, cwds, ancestors } of scan.targets) for (const absolute of cwds.flatMap((dir) => writePaths(tool, path, dir))) {
     const key = `${ancestors ? "A" : "P"}${absolute}`;
     if (checked.has(key)) continue;
     checked.add(key);

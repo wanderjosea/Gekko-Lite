@@ -153,9 +153,11 @@ pi --version
 GEKKO_WORKSPACE=none ./tools/pi-hitl.sh
 ```
 
-Expect Pi 1.10.0. Send a synthetic message to verify the model. Setup stores
+Expect Pi 1.12.0. Send a synthetic message to verify the model. Setup stores
 credentials in `.gekko-state/env` (0600, ignored by Git). See the
 [installation guide](docs/install-update.md) for prerequisites and recovery.
+For an existing installation, [keep the previous Pi prefix](docs/install-update.md#upgrade-from-pi-1100-to-1120)
+and run `./setup.sh --update`. Review the executable path and start a new session.
 
 Run `./tools/pi-hitl.sh` interactively for the workspace menu.
 [Prepare PostgreSQL](docs/install-update.md#local-postgresql) and
@@ -198,7 +200,7 @@ workspace; the living guardrails spec ships in `specs/`.
 
 | Gate | Command |
 |---|---|
-| Guard, panel, workspace and the requirement-trace gate | `GEKKO_GUARD_SELFTEST=1 node --experimental-strip-types toolbox/gekko-guard.ts` |
+| Guard, panel, workspace and requirement trace (Pi 1.12.0 on `PATH`) | `GEKKO_GUARD_SELFTEST=1 node --experimental-strip-types toolbox/gekko-guard.ts` |
 | Ledger, report module, sanitizer, HTTP views and downloads | `bash tools/report-test.sh` |
 | TUI with isolated tmux | `bash tools/tui-test.sh` |
 | Ledger only | `python3 .claude/tools/findings.py selftest` |

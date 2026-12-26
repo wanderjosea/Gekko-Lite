@@ -302,7 +302,7 @@ banner() {
   local r='' bold='' line
   if [ -t 2 ]; then r=$'\033[0m'; bold=$'\033[1m'; fi
   local pv pi_path br sess scope_desc ws_desc warning
-  pv="$(pi --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+  pv="$(python3 -IB "$repo_root/tools/setup_compat.py" --pi-version 2>/dev/null)" || pv=""
   pi_path="$(readlink -f -- "$(command -v pi)" 2>/dev/null || command -v pi)"; pi_path="$(printf '%s' "$pi_path" | tr -d '[:cntrl:]')"
   br="$(git -C "$repo_root" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '-')"
   sess="${session_dir/#$HOME/\~}"

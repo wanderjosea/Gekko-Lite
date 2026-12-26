@@ -92,14 +92,15 @@ if [[ ${1:-} == --pdf ]]; then
   setup_pdf "$@"
   exit 0
 fi
-pi_version_required="1.10.0"
+pi_version_required="1.12.0"
 cfg_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 env_file="$repo_root/.gekko-state/env"
 model="${GEKKO_MODEL:-}"
 
 say() { printf '[gekko-setup] %s\n' "$*"; }
 err() { printf '[gekko-setup] error: %s\n' "$*" >&2; }
-pi_ver() { pi --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1; }
+pi_ver() { python3 -IB "$repo_root/tools/setup_compat.py" --pi-version; }
+pi_path() { printf '%q' "$(command -v pi || echo ausente)"; }
 revision() {
   local top sha dirty
   top="$(git -C "$repo_root" rev-parse --show-toplevel 2>/dev/null)" || top=""
@@ -178,8 +179,9 @@ compatibility="$(python3 -I -B "$repo_root/tools/setup_compat.py" "$repo_root" "
   err "compatibilidad del perfil sin confirmar; activación pendiente"
   exit 1
 }
-pi_detected="$(pi_ver || true)"
-say "Pi requerido $pi_version_required; detectado ${pi_detected:-ausente}"
+pi_detected=ausente
+if command -v pi >/dev/null 2>&1; then pi_detected="$(pi_ver)" || pi_detected="sin verificar"; fi
+say "Pi requerido $pi_version_required · detectado $pi_detected · ejecutable $(pi_path)"
 # Credenciales/modelo: shell actual → env guardado → prompt.
 [ -n "${GEKKO_LLM_URL:-}" ] || GEKKO_LLM_URL="$(saved GEKKO_LLM_URL)"
 [ -n "${GEKKO_LLM_URL:-}" ] || read -rp 'Provider endpoint (GEKKO_LLM_URL, http(s)://host:puerto/v1): ' GEKKO_LLM_URL
@@ -202,15 +204,15 @@ case "$GEKKO_LLM_URL" in http://*/v1|https://*/v1) ;; *) err "GEKKO_LLM_URL debe
 # GEKKO_PROVIDER_KEY va explícita: guardada o tecleada es variable de shell y python3 no la hereda.
 prepare_profile() {
   GEKKO_PROFILE_PREVIEW="$1" GEKKO_PROFILE_EXPECTED="${preview_id:-}" GEKKO_SETUP_COMPATIBILITY="$compatibility" GEKKO_LLM_URL="$GEKKO_LLM_URL" GEKKO_LLM_KEY="$GEKKO_LLM_KEY" GEKKO_MODEL="$model" GEKKO_PROVIDER_KEY="$GEKKO_PROVIDER_KEY" python3 -I -B - \
-  "$cfg_dir/models.json" "$cfg_dir/modealias.json" "$repo_root/toolbox/models.json" "$cfg_dir/subagents.json" "$cfg_dir/settings.json" "$env_file" "$repo_root" <<'PY'
+  "$cfg_dir/models.json" "$cfg_dir/modealias.json" "$repo_root/toolbox/models.json" "$cfg_dir/subagents.json" "$cfg_dir/settings.json" "$env_file" "$repo_root" "$pi_version_required" <<'PY'
 import hashlib, json, os, re, sys
 from pathlib import Path
-models_path, aliases_path, catalog_path, subagents_path, settings_path, env_path, tree_root = sys.argv[1:]
+models_path, aliases_path, catalog_path, subagents_path, settings_path, env_path, tree_root, required_pi = sys.argv[1:]
 sys.path.insert(0, str(Path(tree_root) / "tools"))
 sys.path.insert(0, str(Path(tree_root) / ".claude" / "tools"))
 from findings_pkg.cut import profile_compatibility
 from findings_pkg.io_safe import Refusal
-from setup_compat import candidate, recheck
+from setup_compat import candidate, pi_version, recheck
 from setup_profile import Profile, ProfileError, _state
 
 url, model = os.environ["GEKKO_LLM_URL"], os.environ["GEKKO_MODEL"]
@@ -301,6 +303,8 @@ if os.environ["GEKKO_PROFILE_PREVIEW"] == "yes":
         elif old["data"] != content.hex() or (name == "gekko-env" and old["mode"] != 0o600):
             print("modificar", name)
     sys.exit(0)
+if pi_version() != required_pi:
+    raise SystemExit("Cambió Pi antes de aplicar el perfil. Revisá type -a pi y repetí la operación.")
 if os.environ["GEKKO_PROFILE_EXPECTED"] and snapshot != os.environ["GEKKO_PROFILE_EXPECTED"]:
     raise SystemExit("perfil modificado después de la vista previa, repetí la actualización")
 
@@ -346,11 +350,15 @@ if [ "$setup_mode" = update ]; then
 fi
 
 # Pi fijado en la versión requerida.
-if ! command -v pi >/dev/null 2>&1 || [ "$(pi_ver)" != "$pi_version_required" ]; then
+if [ "$pi_detected" != "$pi_version_required" ]; then
   say "instalando @earendil-works/pi-coding-agent@$pi_version_required"
   npm install -g --ignore-scripts "@earendil-works/pi-coding-agent@$pi_version_required"
+  hash -r
 fi
-[ "$(pi_ver)" = "$pi_version_required" ] || { err "se requiere Pi $pi_version_required; detectado '$(pi_ver)'"; exit 1; }
+if [ "$(pi_ver)" != "$pi_version_required" ]; then
+  err "se requiere Pi $pi_version_required. Revisá $(pi_path), el orden de PATH con type -a pi y el prefijo con npm prefix -g. Perfil sin aplicar."
+  exit 1
+fi
 
 # Probá el Provider con estas credenciales AHORA — atrapa el fallo #1 (URL/key equivocada
 # da un error opaco recién en request-time). La key sólo viaja en el header de este curl
@@ -375,7 +383,7 @@ if [ -L "$repo_root/.gekko-state" ]; then err "estado local enlazado"; exit 1; f
 mkdir -m 700 -p -- "$cfg_dir" "$repo_root/.gekko-state"
 [ -O "$repo_root/.gekko-state" ] || { err "estado local de otro usuario"; exit 1; }
 chmod 700 "$repo_root/.gekko-state"
-say "Pi $(pi_ver); config dir: $cfg_dir"
+say "Ejecutable $(pi_path) · perfil $cfg_dir"
 
 profile_result="$(prepare_profile no)" || { err "perfil pendiente de verificación"; exit 1; }
 [ -z "$profile_result" ] || say "perfil aplicado; operación de recuperación $profile_result"

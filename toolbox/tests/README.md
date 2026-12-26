@@ -10,7 +10,14 @@ assertions are the evidence for the functional findings of the control-panel wor
 | `handler-harness.ts` | #9 socket-path destruction · #1 kill→recreate aliasing · #1b full server restart (pid recycle) · #3 list never claims a stranger · AC09 multi-socket | F19–F21 |
 | `f24-reverify.ts` | F24 `session_read` re-verifies `ours()` **every** poll iteration (server restart mid-poll → fail closed, stranger pane NOT leaked) · shipped `refreshShells` vs real tmux (the `currentProcess(s.sessionId,…)` line that regressed) | F24, F25 |
 
-Run: see the header of each file. `@sinclair/typebox` must resolve from `toolbox/node_modules`
-(symlink it to your Pi install's `node_modules` for the run, then remove it — it is not committed).
-The pure gate (`GEKKO_GUARD_SELFTEST=1 node --experimental-strip-types toolbox/gekko-guard.ts`) needs
-none of this; these are the real-tmux layer on top of it.
+Run from the repository root in a disposable checkout. Use Node ≥ 22.19, npm and tmux.
+The local install provides both `@earendil-works/pi-coding-agent` and `typebox` to Node.
+
+```bash
+npm install --prefix toolbox --no-save --no-package-lock --ignore-scripts @earendil-works/pi-coding-agent@1.12.0
+node --experimental-strip-types toolbox/tests/f24-reverify.ts
+node --experimental-strip-types toolbox/tests/handler-harness.ts
+```
+
+The guard selftest uses the Pi 1.12.0 executable on `PATH` and its own package directory.
+It does not need a separate install under `toolbox/`.

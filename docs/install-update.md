@@ -20,16 +20,16 @@ git config core.hooksPath .githooks
    tmux ≥ 3.2, npm, Git and Python 3, without installing anything or contacting a
    provider. Docker, ACL permissions and PDF are optional local features; the PDF
    install keeps its own flow in `./setup.sh --pdf-help`.
-2. Run `./setup.sh` to configure Pi 1.10.0 and the profile. Have at hand the
+2. Run `./setup.sh` to configure Pi 1.12.0 and the profile. Have at hand the
    OpenAI-compatible endpoint URL (`GEKKO_LLM_URL`), the API key (`GEKKO_LLM_KEY`)
-   and the model ID the endpoint serves (`GEKKO_MODEL`). Check the required, detected and
-   effective Pi versions it prints. This flow may contact the configured provider and
+   and the model ID the endpoint serves (`GEKKO_MODEL`). Review the detected version and
+   executable path. This flow may contact the configured provider and
    install the pinned Pi version. Credentials stay in the private `.gekko-state/env`
    (0600, gitignored). Pi and the report assistant use `GEKKO_PROVIDER_KEY`.
    On a new profile it defaults to `GEKKO_LLM_KEY`. A saved provider key
    takes precedence over that fallback on updates. If the Pi version differs,
    setup uses global npm and needs write access to its prefix.
-3. Run `pi --version` and expect 1.10.0. Start a generic session with
+3. Run `pi --version` and expect `1.12.0`. Start a generic session with
    `GEKKO_WORKSPACE=none ./tools/pi-hitl.sh`. Send a synthetic message to
    verify inference. Exit and run `./tools/pi-hitl.sh` interactively to create
    an empty test workspace. OS sessions use the host. Container sessions
@@ -66,6 +66,38 @@ its package list, are kept.
 3. If the profile changes after the preview, review the edit and repeat the command. Pi
    may already have been installed when the conflict was detected. If the profile changed
    successfully, keep the operation ID. A run with no changes keeps the previous journal.
+
+### Upgrade from Pi 1.10.0 to 1.12.0
+
+Record the current revision and `type -a pi`. Keep a private backup of
+`.gekko-state/env` and the Pi profile (`PI_CODING_AGENT_DIR` or `~/.pi/agent`).
+To keep the old binary available, choose a separate npm prefix in a fresh shell
+at the revision you want to install.
+
+```bash
+export NPM_CONFIG_PREFIX="$HOME/.local/share/gekko-lite/pi-1.12.0"
+export PATH="$NPM_CONFIG_PREFIX/bin:$PATH"
+./setup.sh --update
+hash -r
+type -a pi
+pi --version
+./setup.sh --compat-check
+```
+
+Review the path before confirming. Expect `1.12.0` and `compatible` after the
+update. Keep the same `PATH` order in future shells. Start a new Pi session
+because a running session keeps its version. `--check-only` checks prerequisites.
+It does not verify Pi.
+
+If another Pi still comes first after npm runs, setup stops before applying the
+profile. Compare `type -a pi` with `npm prefix -g`, move the intended `bin`
+directory ahead of the old one in `PATH` and repeat `./setup.sh --update`.
+
+To roll back, close Pi. If the profile changed, use the [journal](#recovering-the-profile)
+from the same copy or restore the backup after checking for later edits. Switch
+back to the previous revision and prefix, run `hash -r`, then verify
+`pi --version` (1.10.0) and `./setup.sh --compat-check` before restarting.
+The journal restores profile files. The shell selects Pi from `PATH`.
 
 ### Recovering the profile
 

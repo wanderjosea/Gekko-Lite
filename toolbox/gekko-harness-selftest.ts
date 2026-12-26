@@ -1,13 +1,14 @@
 // Casos del arnés contra el handler REAL del guard (auditoría 2026-12): subagentes, runtime de contenedores, escritura sobre
 // el arnés y relectura del scope. Los corre el gate de `gekko-guard.ts` con el mismo `req`/`ok` de la traza REQ.
-// Caja negra: sólo se llama a `tool_call` de una extensión cargada contra un `pi` falso; no hay red, docker ni procesos hijos.
+// API de Pi y Docker simulados. Resolución de rutas de Pi y archivos temporales reales.
 import { mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir, userInfo } from "node:os";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { piCoreDir } from "./pi-core-selftest.ts";
 
 import { buildPanelState, runtime } from "./gekko-panel.ts";
-import { parseAgentsCommand } from "./gekko-guard.ts";
+import { absolutePath, parseAgentsCommand } from "./gekko-guard.ts";
 
 type Handlers = Record<string, (ev: unknown, ctx?: unknown) => unknown>;
 type CommandHandler = (args: string, ctx: unknown) => Promise<void> | void;
@@ -210,16 +211,33 @@ export async function runHarnessSelftest(req: (id: string) => void, ok: (c: bool
       `${repo}/.gekko-state/panel.json`, `${repo}/.git/hooks/pre-commit`, `${repo}/CLAUDE.md`, `${repo}/AGENTS.md`, `${repo}/setup.sh`,
       "toolbox/gekko-guard.ts", ".pi/SYSTEM.md", "./tools/../.githooks/pre-commit", `${repo}/kb/../toolbox/x.ts`, `${tmp}/enlace-a-pi/extensions/x.ts`, `${wsDir}/exec`, `${wsDir}/AUTHORIZATION.md`,
     ];
-    // Pi 1.8.0 `resolveToCwd`: una `@` inicial se quita y `file://` se convierte; el guard resuelve igual (R1)
+    const { resolveToCwd, resolveReadPath } = await import(pathToFileURL(join(piCoreDir(), "tools/path-utils.js")).href);
+    for (const [name, other] of [["@nota", "nota"], ["dos\u3000palabras", "dos palabras"]]) {
+      writeFileSync(join(tmp, name), "literal");
+      writeFileSync(join(tmp, other), "otro");
+      ok(absolutePath(name, tmp) === resolveToCwd(name, tmp) && readFileSync(resolveReadPath(name, tmp), "utf8") === "literal",
+        `095: Pi y el guard conservan el nombre ${name}`);
+      const link = name + "-protegido";
+      symlinkSync(join(repo, ".pi"), join(tmp, link));
+      for (const tool of ["write", "edit"]) ok(await blocks(h4, tool, { path: link + "/settings.json" }, { ...headless, cwd: tmp }),
+        `095: ${tool} comprueba el destino literal de ${link}`);
+    }
+    const alternative = "captura 1 PM.png";
+    symlinkSync(join(repo, "setup.sh"), join(tmp, "captura 1\u202fPM.png"));
+    ok(resolveReadPath(alternative, tmp) !== resolveToCwd(alternative, tmp)
+      && await blocks(h4, "edit", { path: alternative }, { ...headless, cwd: tmp })
+      && !await blocks(h4, "write", { path: alternative }, { ...headless, cwd: tmp }),
+      "095: edit puede seleccionar una grafía protegida existente y write usa el nombre literal");
+    // Conservar las denegaciones históricas de Pi y las rutas file://.
     protectedPaths.push("@toolbox/gekko-guard.ts", "@.pi/extensions/p.ts", `@${repo}/.pi/x`, `file://${repo}/.pi/extensions/p.ts`, `file://${repo}/toolbox/x.ts`, `file://localhost${repo}/tools/x`, "@~/.pi/agent/extensions/x.ts", "file://" + encodeURI(`${repo}/toolbox/x y.ts`));
     // lo que el operador carga en el PRÓXIMO lanzamiento: arranque de shell y de tmux, binarios propios, configuración de Gekko y de git (R2)
     protectedPaths.push(...["~/.local/bin/pi", "~/.bashrc", "~/.bash_profile", "~/.bash_login", "~/.profile", "~/.zshrc", "~/.zshenv", "~/.zprofile", "~/.tmux.conf", "~/.config/tmux/tmux.conf", "~/bin/x", "~/.config/gekko/marcas/x", "~/.gitconfig", "~/.config/git/config", "$HOME/.profile"]);
     for (const path of protectedPaths) for (const tool of ["write", "edit"]) ok(await blocks(h4, tool, { path, content: "x" }), `HW: ${tool} niega ${path.replace(repo, "<repo>").replace(home, "~").replace(tmp, "<tmp>")}`);
     const hw = (await call(h4, "write", { path: `${repo}/.pi/SYSTEM.md`, content: "x" }))?.reason ?? "";
     ok(/GEKKO_ALLOW_SELF_EDIT/.test(hw) && /arnés/.test(hw), "HW: el motivo dice qué es y cómo lo habilita el operador");
-    // parity con Pi: no se recorta el espacio inicial, `@@` quita una sola `@`, un espacio Unicode pasa a espacio común
+    // Nombres fuera de las rutas protegidas y de sus alias históricos.
     const piParity = ["\u00a0toolbox/x.ts", " toolbox/x.ts", "@@toolbox/x.ts", `file://${tmp}/notas.md`, "@notas.md", "file:///no/es/un/host/../x", `${home}/.config/otra-cosa/x`, `${home}/.local/share/x`];
-    for (const path of piParity) ok(!await blocks(h4, "write", { path, content: "x" }), `HW control (parity con Pi): write permite ${JSON.stringify(path.replace(repo, "<repo>").replace(tmp, "<tmp>").replace(home, "~"))}`);
+    for (const path of piParity) ok(!await blocks(h4, "write", { path, content: "x" }), `HW control (nombre literal): write permite ${JSON.stringify(path.replace(repo, "<repo>").replace(tmp, "<tmp>").replace(home, "~"))}`);
     const writable = [`${tmp}/notas.md`, `${wsDir}/notes.md`, `${wsDir}/scope.txt`, `${wsDir}/scripts/01_recon.sh`, `${repo}/kb/techniques/x.md`, "engagements/x/loot/a.txt", `${repo}/docs/x.md`, `${repo}/.pi-sessions/x`];
     for (const path of writable) ok(!await blocks(h4, "write", { path, content: "x" }), `HW control: write permite ${path.replace(repo, "<repo>").replace(tmp, "<tmp>")}`);
     ok(!await blocks(h4, "read", { path: `${repo}/.pi/settings.json` }), "HW control: leer el arnés sigue permitido");

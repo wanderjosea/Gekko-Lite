@@ -130,7 +130,7 @@ container with only the workspace and read-only `.claude/tools/` mounted.
   permissions and `.claude/hooks` for file protection/format; no code broker), backed by the same container boundary.
 Commands (run from repo root):
 ```bash
-# Pi governance extension (gekko-guard) — pure-logic selftest, no venv/net/models
+# Guard selftest requires Pi 1.12.0 on PATH. No model or network needed.
 GEKKO_GUARD_SELFTEST=1 node --experimental-strip-types toolbox/gekko-guard.ts
 
 # Ledger, report module, sanitizer

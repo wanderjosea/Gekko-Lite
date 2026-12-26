@@ -85,7 +85,7 @@ GEKKO_SPEC_UNCHANGED=1 pc_hist "area spec rename blocked even with override" blo
 pc_hist "rename adding a token blocked"            block "notes.md"               "git mv notes.md n2.md && echo \"T=$tok\" >>n2.md"
 GEKKO_SPEC_UNCHANGED=0 pc_multi "override=0 blocked"   block "toolbox/gekko-guard.ts"
 GEKKO_SPEC_UNCHANGED=yes pc_multi "override=yes blocked" block "toolbox/gekko-guard.ts"
-for b in toolbox/gekko-panel-selftest.ts \
+for b in toolbox/gekko-panel-selftest.ts toolbox/pi-core-selftest.ts \
          .claude/tools/findings_web.py .claude/tools/findings_pkg/io_safe.py .claude/tools/findings_web_pkg/core.py \
          tools/report-test.sh tools/toolbox-test.sh \
          tools/gekko-op.sh tools/gekko-op-socks.py tools/gekko-op-socks-selftest.py; do

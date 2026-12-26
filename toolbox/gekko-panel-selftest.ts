@@ -1267,7 +1267,7 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
     const root = join(import.meta.dirname, "..");
     const tmp = mkdtempSync(join(tmpdir(), "gekko-cfg-"));
     const bin = join(tmp, "bin"); mkdirSync(bin);
-    for (const [n, out] of [["node", "v22.19.0"], ["npm", "x"], ["git", "x"], ["tmux", "tmux 3.4"], ["pi", "1.10.0"]]) { writeFileSync(join(bin, n), `#!/bin/sh\necho "${out}"\n`); chmodSync(join(bin, n), 0o755); }
+    for (const [n, out] of [["node", "v22.19.0"], ["npm", "x"], ["git", "x"], ["tmux", "tmux 3.4"], ["pi", "1.12.0"]]) { writeFileSync(join(bin, n), `#!/bin/sh\necho "${out}"\n`); chmodSync(join(bin, n), 0o755); }
     for (const n of ["python3", "dirname", "grep", "head", "sed", "mkdir", "cat", "chmod"]) symlinkSync(spawnSync("sh", ["-c", `command -v ${n}`]).stdout.toString().trim(), join(bin, n));
     const run = (name: string, keyLine: string, input: string, seed = "", modelsSeed = "", url = "http://127.0.0.1:9/v1", model = "m-test") => {
       const repo = join(tmp, name, "repo"), home = join(tmp, name, "home");
@@ -1325,6 +1325,17 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
     const suffix = run("g", key, "n\n", "", "", "http://127.0.0.1:9/api\r");
     ok(suffix.code === 1 && suffix.providers.length === 0, "setup.sh: limpiar no acepta una URL sin /v1 al final");
     req("REQ-CFG-004");
+    const pi = join(bin, "pi");
+    ok(saved.err.includes(pi) && saved.err.includes("1.12.0"), "095: muestra el ejecutable y la versión antes de escribir el perfil");
+    for (const [name, command] of [
+      ["pre", "echo 1.12.0-rc.1"], ["failed", "echo 1.12.0\nexit 1"],
+      ["extra", "printf '1.12.0\\n\\n'"], ["nul", "printf '1.12.0\\000\\n'"],
+    ]) {
+      writeFileSync(pi, `#!/bin/sh\n${command}\n`);
+      const result = run(name, key, "n\n");
+      ok(result.code === 1 && result.err.includes("type -a pi") && !result.providers.length,
+        `095: no activa el perfil cuando el Pi elegido por PATH es inválido (${name})`);
+    }
     for (const script of ["setup_profile_selftest.py", "setup_compat_selftest.py"]) {
       const verified = spawnSync("python3", ["-B", join(root, "tools", script)], { encoding: "utf8" });
       ok(verified.status === 0, `setup local: ${script} (${verified.stderr})`);

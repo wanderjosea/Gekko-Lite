@@ -187,7 +187,7 @@ The history MUST compute changed fields by JSON comparison, cap their labels and
 - Limit: the gate cases validate metadata and seal; `findings_pg_selftest.py` covers PostgreSQL rejection of an affected row, legacy coverage of the first imported edit and cross-workspace links.
 
 ### REQ-LED-028 — Ordinary writes only with PostgreSQL active
-Mutations of findings and their attachments MUST use a workspace with PostgreSQL active; JSONL stays available for reading and import checks. Writers of the previous contract are exercised only under a private, explicit temporary test root.
+Mutations of findings and their attachments MUST use a workspace with PostgreSQL active; JSONL stays available for reading and import checks. The last JSONL writer shipped in Lite (`ffe7c2e`) is exercised only under a private, explicit temporary test root.
 - **WHEN** an ordinary operation tries to modify a non-activated JSONL record, a missing path or a target outside the test root.
 - **THEN** the mutation is refused before creating or replacing files; read-only views stay available and say activation is required.
 - Code: `.claude/tools/findings_pkg/ledger.py`, `.claude/tools/findings_pkg/postgres.py`

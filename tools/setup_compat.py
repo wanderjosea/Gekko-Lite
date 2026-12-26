@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Iterable, Mapping
@@ -198,7 +199,25 @@ def evidence_records(path: Path) -> list:
     return data if isinstance(data, list) else [data]
 
 
+def pi_version() -> str:
+    """Validate raw output before a shell can discard NULs and trailing lines."""
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "XDG_DATA_HOME", "PI_CODING_AGENT_DIR") if k in os.environ}
+    try:
+        raw = subprocess.check_output(["pi", "--version"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                      env=dict(env, PI_OFFLINE="1", PI_TELEMETRY="0"), timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    match = re.fullmatch(rb"([0-9]+\.[0-9]+\.[0-9]+)(?:\r?\n)?", raw)
+    return match[1].decode("ascii") if match else ""
+
+
 def main():
+    if sys.argv[1:] == ["--pi-version"]:
+        version = pi_version()
+        if not version:
+            return 1
+        print(version)
+        return 0
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
     parser.add_argument("candidate", type=Path)

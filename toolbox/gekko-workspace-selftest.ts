@@ -1,12 +1,13 @@
 // Spec 010 — casos del workspace. Lo corre el gate (`GEKKO_GUARD_SELFTEST=1 node --experimental-strip-types
 // toolbox/gekko-guard.ts`) con el mismo mapa `counts` de la traza REQ. `deps.scopeAccepts` es la regla REAL
 // de scope del broker (`parseScopeLine` de gekko-guard.ts), inyectada para no importar el guard desde aquí.
-// Sin red, sin tmux, sin procesos hijos: el menú se maneja con un `PickIo` doble y el andamiaje con directorios temporales.
+// Menú con PickIo simulado, directorios temporales y núcleo real de Pi para coordinación.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, statSync, lstatSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { piCoreDir, piVersion } from "./pi-core-selftest.ts";
 import { buildPanelState, newRuntime, parseFindingSummary } from "./gekko-panel.ts";
 
 import {
@@ -1977,12 +1978,10 @@ async function net053Cases(req: (id: string) => void, ok: (c: boolean, m: string
 async function coord073Cases(req: (id: string) => void, ok: (c: boolean, m: string) => void, hitl: string): Promise<void> {
   const ws073 = await import("./gekko-workspace.ts");
   const { createGekkoCoord, COORD_TOOL_NAMES, COORD_INBOX_CUSTOM_TYPE, COORD_INBOX_STAGED_ENTRY, COORD_INBOX_COMMITTED_ENTRY } = await import("./gekko-coord.ts");
-  const piCoreDir = (() => {
-    const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-    return join(agentDir, "install", "releases", "1.10.0", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "core");
-  })();
-  const { convertToLlm } = await import(pathToFileURL(join(piCoreDir, "messages.js")).href);
-  const { SessionManager } = await import(pathToFileURL(join(piCoreDir, "session-manager.js")).href);
+  const core = piCoreDir();
+  console.error(`Pruebas de sesión con Pi ${piVersion}`);
+  const { convertToLlm } = await import(pathToFileURL(join(core, "messages.js")).href);
+  const { SessionManager } = await import(pathToFileURL(join(core, "session-manager.js")).href);
 
   const mkPiDouble = (sm?: any) => {
     const events = new Map<string, Array<(...args: any[]) => any>>();
@@ -2136,6 +2135,16 @@ async function coord073Cases(req: (id: string) => void, ok: (c: boolean, m: stri
 
   // ── REQ-CRD-003: 7 tools sin session_id/sender, sin before_agent_start, /gekko-coord sólo TUI ──
   req("REQ-CRD-003");
+  const mixed = mkdtempSync(join(tmpdir(), "gekko-pi-mixed-"));
+  try {
+    const cli = "dist/bundle/cli.js";
+    mkdirSync(join(mixed, "dist/bundle"), { recursive: true });
+    writeFileSync(join(mixed, cli), `#!/bin/sh\necho ${piVersion}\n`, { mode: 0o700 });
+    writeFileSync(join(mixed, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.10.0", bin: { pi: cli } }));
+    let refused = false;
+    try { piCoreDir(join(mixed, cli)); } catch (err) { refused = String(err).includes("El paquete de Pi no corresponde"); }
+    ok(refused, "095: rechaza el núcleo antiguo aunque el ejecutable anuncie la versión requerida");
+  } finally { rmSync(mixed, { recursive: true, force: true }); }
   const d3 = mkPiDouble();
   const cmdCalls: string[][] = [];
   createGekkoCoord({
@@ -2254,7 +2263,7 @@ async function coord073Cases(req: (id: string) => void, ok: (c: boolean, m: stri
     rmSync(tmpTransport, { recursive: true, force: true });
   }
 
-  // ── 073B T10.b (B14): convertToLlm real de Pi 1.10.0 e invariancia de systemPrompt ──
+  // ── 073B T10.b (B14): convertToLlm real de Pi e invariancia de systemPrompt ──
   const smB = SessionManager.inMemory("/tmp");
   const dB = mkPiDouble(smB);
   const tokB = "b".repeat(32);
@@ -2294,7 +2303,7 @@ async function coord073Cases(req: (id: string) => void, ok: (c: boolean, m: stri
     && inboxOut.content[0].text.includes("mensaje M-0001 · de alfa")
     && sysPromptBefore === sysPromptAfter
     && !ctxResB.messages.some((m: any) => m.role === "system"),
-    "073B T10.b (B14): role=custom entra a convertToLlm real de Pi 1.10.0, role=user sale y systemPrompt intacto");
+    "073B T10.b (B14): role=custom entra a convertToLlm real de Pi, role=user sale y systemPrompt intacto");
 
   // ── 073B T10.c (B11): fin con toolResults>0 no pre-reclama; continuación con toolResults=[] reclama ──
   const smC = SessionManager.inMemory("/tmp");

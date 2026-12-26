@@ -17,6 +17,10 @@ from findings_web_pkg.core import HERE
 from findings_web_tests.acceptance import finding, inventory
 
 
+# Last Lite revision before the PostgreSQL cutover.
+LEGACY_REVISION = "ffe7c2ea622887343df1f259ff8e419e3465ef63"
+
+
 def _copy_installer(project, tree):
     for name in ("setup.sh", "tools/setup_profile.py", "tools/setup_compat.py", "tools/setup-capabilities.json",
                  "toolbox/models.json", "toolbox/scope.txt.example", "toolbox/gekko-coord.ts",
@@ -39,7 +43,7 @@ def _fake_path(sandbox):
         "git": "exit 1",
         "python3": 'exec "$FIXTURE_PYTHON" "$@"',
         "npm": (
-            '[ "$#" = 4 ] && [ "$1 $2 $3 $4" = "install -g --ignore-scripts @earendil-works/pi-coding-agent@1.10.0" ] || exit 90\n'
+            '[ "$#" = 4 ] && [ "$1 $2 $3 $4" = "install -g --ignore-scripts @earendil-works/pi-coding-agent@1.12.0" ] || exit 90\n'
             'cat "$FIXTURE_PI_TEMPLATE" > "$FIXTURE_BIN/pi" && chmod 700 "$FIXTURE_BIN/pi"'
         ),
         "curl": 'exec python3 -I -B "$FIXTURE_CURL"',
@@ -52,6 +56,8 @@ def _fake_path(sandbox):
     fake_curl.write_text(
         "import os, time\n"
         "from pathlib import Path\n"
+        "if os.getenv('FIXTURE_SWITCH_PI'):\n"
+        "    (Path(os.environ['FIXTURE_BIN']) / 'pi').write_text('#!/bin/sh\\necho 1.10.0\\n')\n"
         "if os.getenv('FIXTURE_GATE'):\n"
         "    gate = Path(os.environ['FIXTURE_GATE'])\n"
         "    gate.with_suffix('.reached').touch()\n"
@@ -64,7 +70,7 @@ def _fake_path(sandbox):
         encoding="utf-8",
     )
     pi_template = sandbox / "pi-template"
-    pi_template.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo 1.10.0; else exit 91; fi\n', encoding="utf-8")
+    pi_template.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo 1.12.0; else exit 91; fi\n', encoding="utf-8")
     return binaries, fake_curl, pi_template
 
 
@@ -78,21 +84,20 @@ def setup_acceptance():
         historical_paths = ("setup.sh", "tools/pi-hitl.sh", "toolbox/models.json", "toolbox/gekko-panel.ts",
                             ".claude/tools/findings.py", ".claude/tools/findings_web.py",
                             ".claude/tools/findings_pkg", ".claude/tools/findings_web_pkg")
-        previous = "699648e"
         historical = subprocess.check_output(
-            ["git", "ls-tree", "-r", "--name-only", previous, "--", *historical_paths], cwd=project, text=True, timeout=15,
+            ["git", "ls-tree", "-r", "--name-only", LEGACY_REVISION, "--", *historical_paths], cwd=project, text=True, timeout=15,
         )
         for name in historical.splitlines():
             if name.endswith((".py", ".json", ".sh", ".ts")):
                 path = older / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(subprocess.check_output(["git", "show", f"{previous}:{name}"], cwd=project, timeout=15))
+                path.write_bytes(subprocess.check_output(["git", "show", f"{LEGACY_REVISION}:{name}"], cwd=project, timeout=15))
         binaries, fake_curl, pi_template = _fake_path(scratch)
         env = {key: value for key, value in os.environ.items() if key.startswith("GEKKO_PG_")}
         env.update(PATH=str(binaries), HOME=str(home), PI_CODING_AGENT_DIR=str(profile),
                    FIXTURE_CURL=str(fake_curl), FIXTURE_PYTHON=sys.executable, FIXTURE_BIN=str(binaries),
                    FIXTURE_PI_TEMPLATE=str(pi_template), GEKKO_LLM_URL="http://127.0.0.1:9/v1",
-                   GEKKO_LLM_KEY="synthetic-fixture-private-value",
+                   GEKKO_LLM_KEY="synthetic-fixture-private-value", GEKKO_MODEL="fixture-base",
                    GEKKO_PROVIDER_KEY="synthetic-fixture-other-value")
         command = ["/bin/bash", str(tree / "setup.sh")]
 
@@ -116,6 +121,10 @@ def setup_acceptance():
         assert "extensiones de Pi administradas externamente" in installed and "Herdr ausente" in installed
         assert (binaries / "pi").is_file()
         current_profile = inventory(profile)
+        previous_state = inventory(tree / ".gekko-state")
+        run("--update", "--yes", code=1, GEKKO_MODEL="switched", FIXTURE_SWITCH_PI="1")
+        assert inventory(profile) == current_profile and inventory(tree / ".gekko-state") == previous_state
+        (binaries / "pi").write_bytes(pi_template.read_bytes())
         assert current_profile and inventory(active.parent) == private
         assert json.loads(run("--compat-check"))["state"] == "compatible"
         old_check = json.loads(run("--compat-check", str(older), code=1))

@@ -880,7 +880,7 @@ cp "$REPO/setup.sh" "$setup_copy/"
 cp "$REPO"/tools/setup_profile.py "$REPO"/tools/setup_compat.py "$REPO"/tools/setup-capabilities.json "$setup_copy/tools/"
 cp "$REPO/toolbox/models.json" "$setup_copy/toolbox/"
 cp "$REPO"/.claude/tools/findings_pkg/*.py "$setup_copy/.claude/tools/findings_pkg/"
-printf '%s\n' '#!/bin/sh' 'if [ "$1" = --version ]; then echo 1.10.0; else exit 90; fi' > "$W/setup-bin/pi"
+printf '%s\n' '#!/bin/sh' 'if [ "$1" = --version ]; then echo 1.12.0; else exit 90; fi' > "$W/setup-bin/pi"
 printf '%s\n' '#!/bin/sh' 'printf 200' > "$W/setup-bin/curl"
 chmod 700 "$W/setup-bin/pi" "$W/setup-bin/curl"
 printf '%s\n' '{"providers":{"propio":{"baseUrl":"local"}}}' > "$setup_cfg/models.json"
@@ -891,6 +891,7 @@ profile_setup() {
     GEKKO_PROVIDER_KEY=private-fixture-provider /bin/bash "$setup_copy/setup.sh" "$@"
 }
 GEKKO_MODEL=fixture-base profile_setup --update </dev/null > "$W/setup-cancel.out" 2>&1; SETUP_RC=$?
+check "095 vista previa: incluye el Pi efectivo" 'grep -Fq "ejecutable $W/setup-bin/pi" "$W/setup-cancel.out"'
 check "072 cancelar: perfil y estado local intactos" '[ "$SETUP_RC" = 0 ] && grep -q cancelada "$W/setup-cancel.out" && [ ! -e "$setup_cfg/.gekko-profile" ] && [ ! -e "$setup_copy/.gekko-state" ]'
 check "072 vista previa: creación y modificación sin datos privados" 'grep -q "crear settings.json" "$W/setup-cancel.out" && grep -q "modificar models.json" "$W/setup-cancel.out" && ! grep -q private-fixture "$W/setup-cancel.out"'
 GEKKO_MODEL=fixture-custom profile_setup --update --yes > "$W/setup-apply.out" 2>&1; SETUP_RC=$?

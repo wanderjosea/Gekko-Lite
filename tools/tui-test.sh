@@ -7,6 +7,11 @@ set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 command -v tmux >/dev/null && command -v node >/dev/null || { echo "tui-test: faltan tmux y/o node" >&2; exit 2; }
 LIVE=0; [ "${1:-}" = "--live" ] && LIVE=1
+if [ "$LIVE" = 1 ]; then
+  version="$(python3 -IB "$REPO/tools/setup_compat.py" --pi-version)"
+  [ "$version" = 1.12.0 ] || { echo "Se requiere Pi 1.12.0 en PATH" >&2; exit 2; }
+  echo "Pi de la TUI · $(command -v pi) · $version"
+fi
 
 W="$(mktemp -d)"; IN="gekko-tui-test-$$-in"; OUT="gekko-tui-test-$$-out"; NEG="gekko-tui-test-$$-neg"
 TWO="gekko-tui-test-$$-two"; CLI="gekko-tui-test-$$-cli"
@@ -302,8 +307,8 @@ t2 kill-server 2>/dev/null; tmux -L "$CLI" kill-server 2>/dev/null
 
 # --- smoke en vivo (opt-in): endpoint y key solo por entorno, nunca impresos ---
 if [ "$LIVE" = 1 ]; then
-  if [ -z "${GEKKO_LLM_URL:-}" ] || [ -z "${GEKKO_LLM_KEY:-}" ] || [ -z "${GEKKO_LIVE_MODEL:-}" ] || ! command -v pi >/dev/null; then
-    FAIL=$((FAIL+1)); echo "FAIL: live: faltan GEKKO_LLM_URL / GEKKO_LLM_KEY / GEKKO_LIVE_MODEL o pi"
+  if [ -z "${GEKKO_LLM_URL:-}" ] || [ -z "${GEKKO_LLM_KEY:-}" ] || [ -z "${GEKKO_LIVE_MODEL:-}" ]; then
+    FAIL=$((FAIL+1)); echo "FAIL: live: faltan GEKKO_LLM_URL / GEKKO_LLM_KEY / GEKKO_LIVE_MODEL"
   else
     LS="gekko-tui-test-$$-live"; mkdir -p "$W/piagent" "$W/sess"; : > "$W/live-scope.txt"
     node -e 'const fs=require("fs"),e=process.env;fs.writeFileSync(process.argv[1]+"/models.json",JSON.stringify({providers:{live:{baseUrl:e.GEKKO_LLM_URL,apiKey:"$GEKKO_LLM_KEY",api:"openai-completions",models:[{id:e.GEKKO_LIVE_MODEL,reasoning:false}]}}}));fs.writeFileSync(process.argv[1]+"/settings.json",JSON.stringify({theme:"dark"}))' "$W/piagent"

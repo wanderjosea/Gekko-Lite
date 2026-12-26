@@ -10,8 +10,10 @@ extensions.
 
 ```mermaid
 flowchart TB
-  Check["./setup.sh --check-only"] --> Setup["./setup.sh"]
-  Setup --> Profile["Pi 1.10.0, profile and private env"]
+  Check["./setup.sh --check-only"] --> Setup["./setup.sh installs Pi if needed"]
+  Setup --> Version{"Pi 1.12.0 on PATH?"}
+  Version -->|Yes| Profile["Apply profile and private env"]
+  Version -->|No| Stop["Check npm prefix and PATH, then retry"]
   Profile --> Launch["./tools/pi-hitl.sh"]
   Launch -->|GEKKO_WORKSPACE=none| Generic["Generic session"]
   Launch --> Menu["Workspace menu"]

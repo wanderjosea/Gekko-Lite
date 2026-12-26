@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from findings_fixtures import selftest_png
 from findings_pg_acceptance import run_pg_acceptance
-from findings_pg_setup_acceptance import setup_acceptance
+from findings_pg_setup_acceptance import LEGACY_REVISION, setup_acceptance
 from findings_pkg import backup, backup_store, contract, coord, cut, effects, io_safe, ledger, media, postgres
 from findings_web_pkg.core import Ctx, read_ledger
 from findings_web_tests.acceptance import cli, inventory
@@ -108,10 +108,11 @@ def _refused(call, expected):
 
 
 def _legacy_module():
-    base = "699648e9db3cc53eb13090c7c65bde16c861411c:.claude/tools/findings_pkg/ledger.py"
+    base = f"{LEGACY_REVISION}:.claude/tools/findings.py"
     checkout = Path(__file__).resolve().parents[2]
     source = subprocess.check_output(["git", "-C", str(checkout), "show", base])
     module = ModuleType("cut_test_old_ledger")
+    module.__file__ = base
     exec(compile(source, base, "exec"), module.__dict__)
     return module
 
@@ -130,7 +131,8 @@ def _old_write(module, target, waiting=None):
     with patch, module._locked(target):
         try:
             rows = module._load(target)
-        except (io_safe.Refusal, IsADirectoryError):
+        except module.Refusal as error:
+            assert error.kind == "not_regular"
             return False
         rows.append({"id": f"F-{len(rows) + 1:04d}", "status": "hypothesis"})
         module._save(target, rows)
