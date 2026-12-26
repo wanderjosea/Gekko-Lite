@@ -211,6 +211,11 @@ def pi_version() -> str:
     return match[1].decode("ascii") if match else ""
 
 
+def require_pi(expected: str) -> None:
+    if not expected or pi_version() != expected:
+        raise SystemExit(f"Se requiere Pi {expected} para aplicar el perfil. Revisá type -a pi y repetí la operación.")
+
+
 def main():
     if sys.argv[1:] == ["--pi-version"]:
         version = pi_version()

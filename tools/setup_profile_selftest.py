@@ -1,8 +1,12 @@
 """Focused synthetic tests for setup_profile's journal protocol."""
 from pathlib import Path
+import json
 import multiprocessing
 import os
+import shutil
 import signal
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -34,6 +38,51 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual((self.root / "a").read_bytes(), b"old")
         self.assertEqual((self.root / "a").stat().st_mode & 0o777, 0o640)
         self.assertFalse((self.root / "b").exists())
+
+    def test_resume_rechecks_pi_only_for_pending_writes(self):
+        source = Path(__file__).resolve().parents[1]
+        tree = self.root / "copy"
+        (tree / "tools").mkdir(parents=True)
+        for name in ("setup.sh", "tools/setup_profile.py", "tools/setup_compat.py", "tools/setup-capabilities.json"):
+            shutil.copyfile(source / name, tree / name)
+        package = ".claude/tools/findings_pkg"
+        shutil.copytree(source / package, tree / package, ignore=shutil.ignore_patterns("__pycache__"))
+        profile = Profile(self.root, {"settings.json"})
+        (self.root / "python3").symlink_to(sys.executable)
+        (self.root / "dirname").symlink_to(shutil.which("dirname"))
+
+        def setup(*args, code=0):
+            env = dict.fromkeys(("HOME", "PATH", "PI_CODING_AGENT_DIR"), str(self.root))
+            result = subprocess.run(["/bin/bash", tree / "setup.sh", *args], env=env, capture_output=True,
+                                    text=True, timeout=15)
+            self.assertEqual(result.returncode, code, result.stderr)
+            return result
+
+        decision = json.loads(setup("--compat-check").stdout)
+        plan = profile.plan({"settings.json": b"{}"}, tree_id=str(tree), compatibility=decision)
+
+        def interrupt(phase, index):
+            if phase == "intent":
+                raise Cut()
+
+        with self.assertRaises(Cut):
+            profile.apply(plan, cut=interrupt)
+        operation = plan["operation_id"]
+        journal = profile.meta.read_bytes()
+        pi = self.root / "pi"
+        pi.write_text("#!/bin/sh\necho 1.10.0\n")
+        pi.chmod(0o700)
+        failed = setup("--resume-profile", operation, code=1)
+        self.assertIn("type -a pi", failed.stderr)
+        self.assertEqual(profile.meta.read_bytes(), journal)
+        self.assertFalse((self.root / "settings.json").exists())
+        pi.write_text("#!/bin/sh\necho 1.12.0\n")
+        setup("--resume-profile", operation)
+        self.assertEqual((self.root / "settings.json").read_bytes(), b"{}")
+        pi.unlink()
+        self.assertEqual(json.loads(setup("--profile-status").stdout)["phase"], "done")
+        setup("--recover-profile", operation)
+        self.assertFalse((self.root / "settings.json").exists())
 
     def test_edit_after_durable_intent(self):
         for phase in ("intent", "rollback_intent"):

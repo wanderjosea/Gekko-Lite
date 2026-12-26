@@ -131,7 +131,7 @@ case "${1:-}" in
     ;;
   --resume-profile)
     [ "$#" -eq 2 ] || { err "usá --resume-profile seguido del ID de operación"; exit 2; }
-    exec python3 -I -B "$repo_root/tools/setup_profile.py" resume "$cfg_dir" "$env_file" "$repo_root" "$2"
+    exec python3 -I -B "$repo_root/tools/setup_profile.py" resume "$cfg_dir" "$env_file" "$repo_root" "$2" "$pi_version_required"
     ;;
   "") ;;
   *) err "opción de setup desconocida"; exit 2 ;;
@@ -212,7 +212,7 @@ sys.path.insert(0, str(Path(tree_root) / "tools"))
 sys.path.insert(0, str(Path(tree_root) / ".claude" / "tools"))
 from findings_pkg.cut import profile_compatibility
 from findings_pkg.io_safe import Refusal
-from setup_compat import candidate, pi_version, recheck
+from setup_compat import candidate, recheck, require_pi
 from setup_profile import Profile, ProfileError, _state
 
 url, model = os.environ["GEKKO_LLM_URL"], os.environ["GEKKO_MODEL"]
@@ -303,8 +303,6 @@ if os.environ["GEKKO_PROFILE_PREVIEW"] == "yes":
         elif old["data"] != content.hex() or (name == "gekko-env" and old["mode"] != 0o600):
             print("modificar", name)
     sys.exit(0)
-if pi_version() != required_pi:
-    raise SystemExit("Cambió Pi antes de aplicar el perfil. Revisá type -a pi y repetí la operación.")
 if os.environ["GEKKO_PROFILE_EXPECTED"] and snapshot != os.environ["GEKKO_PROFILE_EXPECTED"]:
     raise SystemExit("perfil modificado después de la vista previa, repetí la actualización")
 
@@ -316,6 +314,7 @@ try:
         check = recheck(decision, installation, fp)
         if check["state"] != "compatible":
             raise ProfileError(check["reason"])
+        require_pi(required_pi)
         plan = profile.plan(changes, tree_id=tree_root, private={"gekko-env"}, preimages=preimages,
                             compatibility=decision)
         profile.apply(plan)

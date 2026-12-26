@@ -102,7 +102,8 @@ The journal restores profile files. The shell selects Pi from `PATH`.
 ### Recovering the profile
 
 - Show the ID and phase with `./setup.sh --profile-status`.
-- Resume a pending step with `./setup.sh --resume-profile ID`.
+- Resume a pending step with `./setup.sh --resume-profile ID`. For `apply`, check that
+  `pi --version` returns `1.12.0` first. Status and rollback work without Pi.
 - Restore the previous profile with `./setup.sh --recover-profile ID` from the same copy.
   Recovery leaves external packages and findings untouched.
 

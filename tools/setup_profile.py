@@ -295,16 +295,17 @@ class Profile:
 
 
 def main(args: list[str]) -> None:
-    if len(args) != 5 or args[0] not in {"rollback", "resume", "status"}:
+    arity = 6 if args and args[0] == "resume" else 5
+    if len(args) != arity or args[0] not in {"rollback", "resume", "status"}:
         raise SystemExit("operación de perfil inválida")
-    action, directory, environment, tree_id, operation_id = args
+    action, directory, environment, tree_id, operation_id = args[:5]
     tree = Path(tree_id)
     targets = ("models.json", "modealias.json", "subagents.json", "settings.json", "gekko-env")
     sys.path.insert(0, str(tree / ".claude" / "tools"))
     sys.path.insert(0, str(tree / "tools"))
     from findings_pkg.cut import profile_compatibility
     from findings_pkg.io_safe import Refusal
-    from setup_compat import candidate, recheck
+    from setup_compat import candidate, recheck, require_pi
 
     try:
         profile = Profile(directory, targets, external_targets={"gekko-env": Path(environment)})
@@ -317,12 +318,14 @@ def main(args: list[str]) -> None:
             profile.rollback(operation_id=operation_id, tree_id=tree_id)
             print("perfil recuperado; revisar las dependencias externas por separado")
         else:
+            required_pi = args[5]
             with profile_compatibility(tree, updating=True) as installation:
                 def verify(decision):
                     fp, _ = candidate(tree)
                     checked = recheck(decision, installation, fp)
                     if checked["state"] != "compatible":
                         raise ProfileError(checked["reason"])
+                    require_pi(required_pi)
 
                 result = profile.recover(operation_id=operation_id, tree_id=tree_id, verify=verify)
                 print(f"estado del perfil: {result}")
