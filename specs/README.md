@@ -13,7 +13,7 @@ not a file-type boundary (listed in `SECURITY-GUARDRAILS-SPEC.md` §1).
 
 ## The living spec: `SECURITY-GUARDRAILS-SPEC.md`
 
-It states what the boundary guarantees **today**. Each requirement has a stable id
+The [index](SECURITY-GUARDRAILS-SPEC.md#3-requirements) links the requirements in `guardrails/` by area. Each requirement fits in 3,800 bytes and has a stable id
 `REQ-<AREA>-<NNN>`, a `MUST` sentence, a `WHEN/THEN` scenario and at least one case
 executed in the selftest (marked with `req("REQ-…")`). The gate fails if a requirement
 has no cases, if a marker names an id that is not in the spec, or if a case runs
@@ -77,7 +77,8 @@ and KISS: the simplest spec that yields verifiable criteria.
 ```
 specs/
 ├── README.md            ← this file
-├── SECURITY-GUARDRAILS-SPEC.md  ← living spec of the trust boundary
+├── SECURITY-GUARDRAILS-SPEC.md  ← boundary, rules and area index
+├── guardrails/           ← requirements by area
 ├── _template/           ← templates (copy for each feature)
 │   ├── spec.md
 │   ├── plan.md

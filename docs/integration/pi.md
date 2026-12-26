@@ -5,17 +5,9 @@
 
 ## Configuration
 
-From the cloned repository:
-
-```bash
-cd Gekko-Lite
-export GEKKO_LLM_URL="http://<endpoint-host>:<port>/v1"
-read -rsp 'API key: ' GEKKO_LLM_KEY && export GEKKO_LLM_KEY && echo
-./setup.sh
-```
-
-`setup.sh` writes the Pi provider config. The provider id is `provider` and it must
-look like:
+Follow the [first install guide](../install-update.md#first-install). Run
+`./setup.sh` from the repository root with your endpoint URL, API key and
+model ID ready. The resulting `provider` entry in `models.json` includes
 
 ```json
 {
@@ -33,7 +25,7 @@ file). `GEKKO_PROVIDER_KEY` defaults to `GEKKO_LLM_KEY`.
 
 The model id is whatever your endpoint serves (`GEKKO_MODEL`, `<model-id>`).
 
-The key stays in the environment. It is not passed through argv or written to the repo.
+The launcher reads credentials from `.gekko-state/env` (0600, ignored by Git) when missing from the environment.
 
 ## HITL
 
@@ -46,13 +38,8 @@ context:
 
 Pi keeps `bash`, `read`, `edit` and `write`; HITL means the operator is present, not
 that Pi asks for confirmation before every tool call. The operator talks to the model
-and can open another terminal on the same machine. For interactive processes use tmux
-or the optional extension:
-
-```bash
-pi --provider provider --model <model-id> \
-  -e toolbox/shell-session.ts
-```
+and can open another terminal on the same machine. The launcher loads
+`toolbox/shell-session.ts` for persistent tmux sessions.
 
 ## One launcher, two shell modes
 

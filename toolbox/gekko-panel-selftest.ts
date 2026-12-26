@@ -1482,7 +1482,7 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
       rtInd.exec = { state: "lista", reason: "" };
       const stInd = buildPanelState(rtInd, {
         workspace: "demo", execMode: "toolbox", egressMode: "scope", egressCount: 2,
-        prefs: { ...DEFAULT_APPEARANCE, theme: "Violeta", separator: "Puntos" },
+        prefs: { ...DEFAULT_APPEARANCE, theme: "Violeta", separator: "Puntos", sections: "Planas" },
         indicators: { toolboxIp: "172.18.0.2", vpnIp: "10.10.14.5", vpnConfigured: true, socks5: "activo", socks5Port: 1080, pdf: "listo" },
       }, 2000);
       ok(parsePanelState(JSON.stringify(stInd)).ok, "008-AC1: PanelState con prefs e indicators valida en parsePanelState");
@@ -1497,6 +1497,68 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
         && railInd.some((l) => l.includes("motor pdf") && l.includes("listo")),
         "008-AC3: los 5 indicadores nuevos (target, ip toolbox, ip vpn, socks5, motor pdf) se renderizan en el rail");
       ok(railInd.some((l) => /^·+$/.test(l)), "008-AC9: el separador Puntos dibuja líneas de puntos");
+
+      // Secciones enmarcadas (estilo Gentle Shell): preferencia F3 «Secciones: Planas | Cajas».
+      req("REQ-TUI-033");
+      ok(DEFAULT_APPEARANCE.sections === "Cajas" && APPEARANCE_CHOICES.sections.join(",") === "Planas,Cajas", "TUI-box: la preferencia Secciones ofrece Planas|Cajas y por defecto Cajas");
+      ok(validateAppearancePrefs({ ...DEFAULT_APPEARANCE, sections: "Cajas" })?.sections === "Cajas" && validateAppearancePrefs({ ...DEFAULT_APPEARANCE, sections: "Marco" }) === null, "TUI-box: Secciones valida sólo sus dos valores");
+      const stDef = buildPanelState(rtInd, { workspace: "demo", prefs: { ...DEFAULT_APPEARANCE } }, 2000);
+      ok(renderRail(stDef, 46, 55, resolveTheme(stDef), { open: {} }, 2000).lines.map(plain).some((l) => l.trim().startsWith("╭─ ▾ GUARD")), "TUI-box: con las preferencias por defecto el panel sale enmarcado");
+      ok(renderRail({ ...stDef, prefs: undefined }, 46, 55, resolveTheme(stDef), { open: {} }, 2000).lines.every((l) => !l.includes("╭")), "TUI-box: un estado sin prefs (panel.json heredado) sigue plano");
+      const flatRef = renderRail(stInd, 46, 55, resolveTheme(stInd), { open: {}, cursor: "guard" }, 2000).lines;
+      ok(flatRef.join("\n") === railIndRaw.join("\n"), "TUI-box: con Secciones Planas el panel queda idéntico");
+      const stBox = { ...stInd, prefs: { ...stInd.prefs!, sections: "Cajas" as const } };
+      for (const [bw, bh] of [[46, 55], [34, 40], [60, 24], [46, 12]] as const) {
+        const boxRaw = renderRail(stBox, bw, bh, resolveTheme(stBox), { open: {}, cursor: "guard" }, 2000);
+        const box = boxRaw.lines.map(plain);
+        ok(boxRaw.lines.length <= bh && boxRaw.lines.every((l) => vlen(l) <= bw), `TUI-box: ${bw}×${bh} ninguna fila supera ancho ni alto`);
+        const tops = box.map((l, i) => [l.trim(), i] as const).filter(([l]) => l.startsWith("╭"));
+        ok((bh < 20 ? tops.length === 0 && box.some((l) => /[▾▸] GUARD/.test(l)) : tops.length >= 1) && tops.every(([l]) => l.endsWith("╮") && /^╭─ (› )?[▾▸] /.test(l)), `TUI-box: ${bw}×${bh} cada sección abre con ╭─ ▾ TÍTULO … ╮ (si no entra enmarcado, plano con GUARD)`);
+        ok(!tops.length || boxRaw.hits.length === tops.length && boxRaw.hits.every((ht, i) => ht.row === tops[i][1]), `TUI-box: ${bw}×${bh} el clic para plegar cae en el borde superior`);
+        let inBox = false, okFrame = true, width0 = -1;
+        for (const l of box) {
+          const t = l.trim();
+          if (t.startsWith("╭")) { if (inBox) okFrame = false; inBox = true; width0 = vlen(t); continue; }
+          if (t.startsWith("╰")) { if (!inBox || vlen(t) !== width0 || !/^╰─+╯$/.test(t)) okFrame = false; inBox = false; continue; }
+          if (inBox && !(t.startsWith("│") && t.endsWith("│") && vlen(t) === width0)) okFrame = false;
+        }
+        ok(okFrame && !inBox, `TUI-box: ${bw}×${bh} bordes alineados y toda caja cerrada con ╰─╯`);
+      }
+      const boxBig = renderRail(stBox, 46, 55, resolveTheme(stBox), { open: {}, cursor: "guard" }, 2000);
+      ok(boxBig.lines.map(plain).some((l) => /^ ?│ ● guard +ON │$/.test(l)), "TUI-box: las filas van dentro de la caja (│ ● guard … ON │)");
+      ok(boxBig.lines.map(plain).filter((l) => /^ ?·{3,}$/.test(l)).length === 1, "TUI-box: con Cajas sólo queda el separador bajo la cabecera, no entre secciones");
+      ok(boxBig.lines.some((l) => l.includes(`${resolveTheme(stBox).box}╭─`)), "TUI-box: el borde usa el rol box (azul)");
+      ok(/^#[0-9A-F]{6}$/.test(FALLBACK_HEX.dark.box) && FALLBACK_HEX.dark.box !== FALLBACK_HEX.dark.border, "TUI-box: box tiene color propio, distinto de border");
+      const stBoxNc = { ...stBox, theme: { ...stBox.theme, noColor: true } };
+      const boxNc = renderRail(stBoxNc, 46, 55, resolveTheme(stBoxNc), { open: {}, cursor: "guard" }, 2000).lines;
+      ok(boxNc.some((l) => l.includes("╭─")) && !boxNc.some((l) => /\x1b\[(?!0m|1m|4m)[0-9;]*m/.test(l)), "TUI-box: sin color las cajas se dibujan sin SGR de color");
+      const stFlat = { ...stBox, prefs: { ...stBox.prefs!, sections: "Planas" as const } };
+      for (const [bw, bh] of [[46, 12], [12, 40]] as const) {
+        const a1 = renderRail(stBox, bw, bh, resolveTheme(stBox), { open: {}, cursor: "guard" }, 2000), b1 = renderRail(stFlat, bw, bh, resolveTheme(stFlat), { open: {}, cursor: "guard" }, 2000);
+        ok(!a1.lines.some((l) => l.includes("╭")) && JSON.stringify(a1) === JSON.stringify(b1), `TUI-box: ${bw}×${bh} cae al respaldo plano, idéntico a Planas (mismo plegado, cabecera y hits)`);
+      }
+      // AGRESIVO con todas las técnicas tildadas: TÉCNICAS crece a 9 filas y, elegida, se tiene que ver en su caja.
+      const rtAgg = newRuntime(0);
+      rtAgg.guard = { present: true, ok: true }; rtAgg.scope = ["198.51.100.12"]; rtAgg.exec = { state: "lista", reason: "" };
+      requestMode(rtAgg.mode, "aggressive", () => true);
+      for (const t of POLICY_TECHNIQUES) rtAgg.auth = toggleTechnique(rtAgg.auth, t.key, 1000, 60);
+      const stAgg = buildPanelState(rtAgg, { workspace: "test-tui", execMode: "toolbox", egressMode: "scope", egressCount: 1, prefs: { ...DEFAULT_APPEARANCE },
+        indicators: { toolboxIp: "172.17.0.2", vpnIp: "192.0.2.117", vpnConfigured: true, socks5: "inactivo", socks5Port: 1080, pdf: "listo" } }, 1000);
+      const agg = renderRail(stAgg, 40, 40, resolveTheme(stAgg), { open: {}, cursor: "tecnicas" }, 1000);
+      const aggP = agg.lines.map(plain);
+      ok(agg.lines.length <= 40 && agg.lines.every((l) => vlen(l) <= 40), "TUI-box: AGRESIVO a 40×40 no supera ancho ni alto");
+      ok(aggP.some((l) => l.includes("› ▾ TÉCNICAS")) && POLICY_TECHNIQUES.every((t) => aggP.some((l) => l.includes(`✓ ${t.key} · 1h`))), "TUI-box: AGRESIVO a 40×40 la caja TÉCNICAS elegida queda abierta y muestra cada técnica tildada");
+      ok(aggP.some((l) => l.includes("▾ GUARD")), "TUI-box: AGRESIVO a 40×40 la caja GUARD sigue abierta");
+      const aggScope = renderRail(stAgg, 40, 40, resolveTheme(stAgg), { open: {}, cursor: "guard" }, 1000).lines.map(plain);
+      ok(aggScope.length <= 40 && aggScope.some((l) => l.includes("› ▾ GUARD")) && aggScope.some((l) => l.includes("▾ SCOPE"))
+        && aggScope.some((l) => l.includes("▾ TÉCNICAS")) && POLICY_TECHNIQUES.every((t) => aggScope.some((l) => l.includes(`✓ ${t.key} · 1h`))),
+        "TUI-box: AGRESIVO a 40×40 con el cursor en GUARD, GUARD, SCOPE y TÉCNICAS (con cada técnica) quedan abiertas");
+      const aggFold = renderRail(stAgg, 40, 40, resolveTheme(stAgg), { open: { scope: false }, cursor: "tecnicas" }, 1000).lines.map(plain);
+      ok(aggFold.some((l) => l.includes("▸ SCOPE")) && !aggFold.some((l) => l.includes("198.51.100.12 ") && l.trim().startsWith("│ ·")), "TUI-box: una caja que el operador plegó no se reabre aunque sobre lugar");
+      const legacyPrefs = { ...DEFAULT_APPEARANCE } as Record<string, unknown>; delete legacyPrefs.sections;
+      ok(validateAppearancePrefs(legacyPrefs)?.sections === "Cajas", "TUI-box: unas preferencias guardadas antes de Secciones validan y toman el valor por defecto (Cajas)");
+      const narrow = renderRail(stBox, 12, 40, resolveTheme(stBox), { open: {} }, 2000).lines.map(plain);
+      ok(!narrow.some((l) => l.includes("╭")) && narrow.some((l) => l.includes("GUARD")), "TUI-box: con un panel muy angosto cae al estilo plano y GUARD sigue visible");
       ok(railInd[railInd.length - 1].includes("Alt+P") && railInd[railInd.length - 1].includes("F3"), "008-AC3: el pie del panel muestra los hints de atajos");
 
       const barS = renderShortcutsBar(stInd, 96, stInd.prefs);
@@ -1950,6 +2012,32 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
   }
 
   egress052PanelCases(req, ok);
+
+  req("REQ-TG-001");
+  const telegramNotify = spawnSync(process.execPath, ["--experimental-strip-types", "--test", join(root, "toolbox", "gekko-notify.test.ts")], { encoding: "utf8", timeout: 180_000 });
+  ok(telegramNotify.status === 0 && /^# pass [1-9]/m.test(String(telegramNotify.stdout ?? "")), `Telegram notificador, estado y avisos sin aprobación cableada (${String(telegramNotify.stdout ?? "").split("\n").filter((l) => /^# (pass|fail)/.test(l)).join(" ")})`);
+  req("REQ-TG-002");
+  const telegramApproval = spawnSync(process.execPath, ["--experimental-strip-types", "--test", join(root, "toolbox", "gekko-approval.test.ts"), join(root, "toolbox", "gekko-approval-client.test.ts")], { encoding: "utf8", timeout: 120_000 });
+  ok(telegramApproval.status === 0 && /^# pass [1-9]/m.test(String(telegramApproval.stdout ?? "")), `Telegram autenticación de PIN, elegibilidad y cliente local (${String(telegramApproval.stdout ?? "").split("\n").filter((l) => /^# (pass|fail)/.test(l)).join(" ")})`);
+  req("REQ-TG-003");
+  const telegramSetup = spawnSync(process.execPath, ["--experimental-strip-types", "--test", "--test-name-pattern=^085 S2", join(root, "toolbox", "gekko-notify.test.ts")], { encoding: "utf8", timeout: 120_000 });
+  ok(telegramSetup.status === 0 && /^# pass [1-9]/m.test(String(telegramSetup.stdout ?? "")), `Telegram setup reanudable y sin eco (${String(telegramSetup.stdout ?? "").split("\n").filter((l) => /^# (pass|fail)/.test(l)).join(" ")})`);
+  req("REQ-TG-004");
+  const telegramActivation = spawnSync(process.execPath, ["--experimental-strip-types", "--test", "--test-name-pattern=^S3", join(root, "toolbox", "gekko-notify.test.ts"), join(root, "toolbox", "gekko-workspace.test.ts")], { encoding: "utf8", timeout: 120_000 });
+  ok(telegramActivation.status === 0 && /^# pass [1-9]/m.test(String(telegramActivation.stdout ?? "")), `Telegram activación por workspace y daemon desacoplado (${String(telegramActivation.stdout ?? "").split("\n").filter((l) => /^# (pass|fail)/.test(l)).join(" ")})`);
+  const telegramContract = spawnSync(process.execPath, ["--experimental-strip-types", "--test", join(root, "toolbox", "telegram-port-contract.test.ts")], { encoding: "utf8", timeout: 120_000 });
+  ok(telegramContract.status === 0 && /^# pass [1-9]/m.test(String(telegramContract.stdout ?? "")), `Telegram mantiene el contrato de frontera y seguridad (${String(telegramContract.stdout ?? "").split("\n").filter((l) => /^# (pass|fail)/.test(l)).join(" ")})`);
+  req("REQ-TG-005");
+  const telegramUi = spawnSync(process.execPath, ["--experimental-strip-types", "--test", join(root, "toolbox", "gekko-telegram-ui.test.ts")], { encoding: "utf8", timeout: 120_000,
+    env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "GEKKO_GUARD_SELFTEST")) });
+  ok(telegramUi.status === 0 && /^# pass [1-9]/m.test(String(telegramUi.stdout ?? "")), `Telegram TUI: gesto local por workspace, ensure, rechazo sin TUI e indicador (${String(telegramUi.stdout ?? "").split("\n").filter((l) => /^# (pass|fail)/.test(l)).join(" ")})`);
+  req("REQ-TG-006");
+  const telegramApprovalBroker = spawnSync(process.execPath, ["--experimental-strip-types", "--test", join(root, "toolbox", "gekko-telegram-approval.test.ts")], { encoding: "utf8", timeout: 120_000 });
+  ok(telegramApprovalBroker.status === 0 && /^# pass [1-9]/m.test(String(telegramApprovalBroker.stdout ?? "")), `Telegram TUI: broker de aprobación, carrera local/remota y socket autenticado (${String(telegramApprovalBroker.stdout ?? "").split("\n").filter((l) => /^# (pass|fail)/.test(l)).join(" ")})`);
+  req("REQ-TG-007");
+  const telegramApprovalWiring = spawnSync(process.execPath, ["--experimental-strip-types", "--test", join(root, "toolbox", "gekko-telegram-ui.test.ts"), join(root, "toolbox", "gekko-telegram-approval-e2e.test.ts")], { encoding: "utf8", timeout: 120_000,
+    env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "GEKKO_GUARD_SELFTEST")) });
+  ok(telegramApprovalWiring.status === 0 && /^# pass [1-9]/m.test(String(telegramApprovalWiring.stdout ?? "")), `Telegram TUI: aprobación conectada al guard, revalidación y e2e (${String(telegramApprovalWiring.stdout ?? "").split("\n").filter((l) => /^# (pass|fail)/.test(l)).join(" ")})`);
 
   const miss = missingAcs(acCounts, EXPECTED_008_ACS);
   if (miss.length) { console.error("FAIL [panel]: ACs 008 esperados sin casos:", miss.map((n) => `AC${n}`).join(",")); bad++; }

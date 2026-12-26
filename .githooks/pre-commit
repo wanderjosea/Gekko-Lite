@@ -15,17 +15,19 @@ fail() { echo "✗ pre-commit blocked: $1" >&2; exit 1; }
 # staged = paths that gain content (A/M/T, new side of R/C); touched = every path involved
 # (also deletions and the old side of R/C) — used by the spec rule. Deleting under
 # engagements/ stays allowed because only `staged` goes through the leak patterns.
-staged=(); touched=(); spec_gone=0
+staged=(); touched=(); spec_gone=""
 spec=specs/SECURITY-GUARDRAILS-SPEC.md
+# La spec viva es ese índice más un archivo por área.
+is_spec() { case "$1" in "$spec"|specs/guardrails/*.md) return 0 ;; *) return 1 ;; esac; }
 while IFS= read -r -d '' st; do
   case "$st" in
     R*|C*) IFS= read -r -d '' old; IFS= read -r -d '' new
-           touched+=("$old" "$new"); staged+=("$new"); [ "$old" = "$spec" ] && [ "${st:0:1}" = R ] && spec_gone=1 ;;
-    D)     IFS= read -r -d '' old; touched+=("$old"); [ "$old" = "$spec" ] && spec_gone=1 ;;
+           touched+=("$old" "$new"); staged+=("$new"); if [ "${st:0:1}" = R ] && is_spec "$old"; then spec_gone="$old"; fi ;;
+    D)     IFS= read -r -d '' old; touched+=("$old"); if is_spec "$old"; then spec_gone="$old"; fi ;;
     *)     IFS= read -r -d '' new; touched+=("$new"); staged+=("$new") ;;
   esac
 done < <(git -c core.quotePath=false diff --cached --name-status -z -M -C)
-[ "$spec_gone" -eq 1 ] && fail "borrar o renombrar $spec no tiene override. La spec viva se queda."
+[ -n "$spec_gone" ] && fail "borrar o renombrar $spec_gone no tiene override. La spec viva se queda."
 
 for f in "${staged[@]}"; do
   case "$f" in
@@ -54,15 +56,16 @@ done
 # La lista espeja specs/SECURITY-GUARDRAILS-SPEC.md §1 — mantener ambas en sync.
 spec_staged=0; boundary=""
 for f in "${touched[@]}"; do
-  [ "$f" = "$spec" ] && spec_staged=1
+  if is_spec "$f"; then spec_staged=1; fi
   case "$f" in
+    toolbox/gekko-notify.ts|toolbox/gekko-notify.test.ts|toolbox/gekko-status.ts|toolbox/gekko-approval.ts|toolbox/gekko-approval.test.ts|toolbox/gekko-approval-client.ts|toolbox/gekko-approval-client.test.ts|toolbox/telegram-port-contract.test.ts|\
     toolbox/gekko-guard.ts|toolbox/gekko-panel.ts|toolbox/shell-session.ts|toolbox/gekko-sidebar.mjs|\
     .claude/tools/sanitize_target_content.py|.claude/tools/findings.py|.githooks/*|\
     tools/pi-hitl.sh|tools/gekko-sidebar.sh|setup.sh|tools/setup_profile.py|tools/setup_compat.py|tools/setup-capabilities.json|\
     tools/setup_profile_selftest.py|tools/setup_compat_selftest.py|.claude/tools/findings_pg_selftest.py|\
     .claude/tools/findings_pg_acceptance.py|.claude/tools/findings_pg_setup_acceptance.py|\
     toolbox/gekko-panel-selftest.ts|\
-    toolbox/gekko-workspace.ts|toolbox/gekko-workspace-selftest.ts|\
+    toolbox/gekko-workspace.ts|toolbox/gekko-workspace-selftest.ts|toolbox/gekko-workspace.test.ts|toolbox/gekko-telegram-ui.test.ts|toolbox/gekko-telegram-approval.ts|toolbox/gekko-telegram-approval.test.ts|toolbox/gekko-telegram-approval-e2e.test.ts|\
     toolbox/gekko-coord.ts|.claude/tools/coord.py|.claude/tools/coord_pg_selftest.py|\
     .claude/tools/findings_web.py|tools/report-test.sh|tools/toolbox-test.sh|\
     toolbox/gekko-harness-selftest.ts|tools/pi-config-warnings.sh|\
@@ -76,7 +79,7 @@ for f in "${touched[@]}"; do
   esac
 done
 if [ -n "$boundary" ] && [ "$spec_staged" -eq 0 ] && [ "${GEKKO_SPEC_UNCHANGED:-}" != 1 ]; then
-  fail "frontera de confianza tocada ($boundary) sin $spec. Actualiza la spec en el MISMO commit; si el cambio no altera comportamiento, repite con GEKKO_SPEC_UNCHANGED=1."
+  fail "frontera de confianza tocada ($boundary) sin $spec ni specs/guardrails/*.md. Actualiza la spec en el MISMO commit; si el cambio no altera comportamiento, repite con GEKKO_SPEC_UNCHANGED=1."
 fi
 
 # Secret scan on staged content — regex ALWAYS (catches gitleaks blind spots like

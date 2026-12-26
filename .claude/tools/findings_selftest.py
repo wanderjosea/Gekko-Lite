@@ -929,7 +929,7 @@ def cmd_selftest(_a) -> None:
                                          "ficha": "completa", "campos": list(_FINDING_FIELDS)}
         (template_dir / "todo.json").write_text(json.dumps(todo_template, ensure_ascii=False), encoding="utf-8")
         test_templates, test_errors = load_templates(template_dir)
-        ok("REQ-RPT-057", set(test_templates) == {"tecnico", "ejecutivo", "prueba", "todo"} and not test_errors,
+        ok("REQ-RPT-055", set(test_templates) == {"tecnico", "ejecutivo", "prueba", "todo"} and not test_errors,
            "SELFTEST_TEMPLATE and the all-fields template load from data files")
         fixture = [{"id": "F-T7-A", "title": "Finding A", "severity": "high", "status": "confirmed", "corroboration": "CANARY-CORROBORATION", "target": "lab",
                     "summary": "CANARY-SUMMARY", "impact": "CANARY-IMPACT", "remediation": "CANARY-REMEDIATION", "cvss": "8.1",
@@ -945,14 +945,14 @@ def cmd_selftest(_a) -> None:
         es = render_report(fixture, "es", "prueba", {"resumen": "RESUMEN-DRAFT", "recomendaciones": "CANARY-RECOMMENDATION"}, plantillas=test_templates)
         en = render_report(fixture, "en", "prueba", {"resumen": "RESUMEN-DRAFT", "recomendaciones": "CANARY-RECOMMENDATION"}, plantillas=test_templates)
         headings = [f"## {i:02d} {title}" for i, title in enumerate(("Prioridades", "Recomendaciones", "Hallazgos y remediación", "Resumen"), 1)]
-        ok("REQ-RPT-057", all(h in es for h in headings) and es.index(headings[1]) < es.index(headings[2]) < es.index(headings[3])
+        ok("REQ-RPT-056", all(h in es for h in headings) and es.index(headings[1]) < es.index(headings[2]) < es.index(headings[3])
            and "## 01 Priorities" in en and "Security priorities" in en and "Prioridades de seguridad" in es
            and "| ID | Severidad | CWE |" in es and "CANARY-REMEDIATION" in es and "CANARY-CORROBORATION" not in es
            and "CANARY-COMMAND" not in es and "CANARY-ARTIFACT" not in es and "CANARY-OUTPUT" not in es
            and "CANARY-REPRO" not in es and "CANARY-SUMMARY" not in es and "CANARY-IMPACT" not in es,
            "AC4 prueba template changes texts, section order, table columns and selected fields visibly")
         tech = render_report(fixture, "en", "tecnico", plantillas=test_templates)
-        ok("REQ-RPT-057", all(v in tech for v in ("CANARY-SUMMARY", "CANARY-IMPACT", "CANARY-REMEDIATION", "CANARY-COMMAND", "CANARY-ARTIFACT", "CANARY-OUTPUT", "CANARY-REPRO")),
+        ok("REQ-RPT-056", all(v in tech for v in ("CANARY-SUMMARY", "CANARY-IMPACT", "CANARY-REMEDIATION", "CANARY-COMMAND", "CANARY-ARTIFACT", "CANARY-OUTPUT", "CANARY-REPRO")),
            "Technical template retains the fields omitted by prueba as a control")
         todo = render_report(fixture, "en", "todo", plantillas=test_templates)
         ok("REQ-RPT-056", all(v in todo for v in ("| ID | Title | Severity | Target | CVSS | CWE | CVE |", "CANARY-SUMMARY", "CANARY-IMPACT", "CANARY-REMEDIATION", "CANARY-VECTOR", "CANARY-JUSTIFICATION", "CWE-79", "CVE-2024-0001", "CANARY-COMMAND", "CANARY-ARTIFACT", "CANARY-OUTPUT", "CANARY-REPRO"))
@@ -979,7 +979,7 @@ def cmd_selftest(_a) -> None:
                          for lang in LABELS for name in test_templates)
         ok("REQ-RPT-056", notices_ok, "no language and no valid template produces the fixed review notice (spec 027 D8)")
         model = report_model(fixture, "en", "prueba", plantillas=test_templates)
-        ok("REQ-RPT-057", model["accent"] == "azul" and "**Critical:** 1" in en and "**Críticas:** 1" in es,
+        ok("UI", model["accent"] == "azul" and "**Critical:** 1" in en and "**Críticas:** 1" in es,
            "selected palette name and template count labels are visible in the projection")
         hostile_values = ("`", "|", "## ", "](http://x)", "![a](http://x)", "</style>", "<script>", "javascript:alert(1)", "x) Tj ET BT /F1 99 Tf (y)")
         hostile_ok = True
@@ -3376,11 +3376,11 @@ def selftest_report_captures(tmp: Path) -> None:
             return True
         except Refusal:
             return False
-    ok("REQ-RPT-063", valid(with_fields(tecnico, "completa", ["summary", "capturas"]))
+    ok("REQ-RPT-055", valid(with_fields(tecnico, "completa", ["summary", "capturas"]))
        and not valid(with_fields(tecnico, "corta", ["summary", "capturas"])) and valid(with_fields(tecnico, "corta", ["summary"])),
        "validate_template admits `capturas` in the fields of a full card and refuses it in a short one")
     listed = lambda obj: any("capturas" in s["hallazgos"].get("campos", ()) for s in obj["secciones"] if "hallazgos" in s)
-    ok("REQ-RPT-063", listed(tecnico) and not listed(ejecutivo) and "capturas" not in _FINDING_FIELDS and len(_FINDING_FIELDS) == 14,
+    ok("REQ-RPT-055", listed(tecnico) and not listed(ejecutivo) and "capturas" not in _FINDING_FIELDS and len(_FINDING_FIELDS) == 14,
        "tecnico.json lists `capturas`, ejecutivo.json does not, and the 14 default fields are the same")
     row = {"id": "F-0001", "title": "t", "severity": "high", "status": "confirmed", "corroboration": "sig", "target": "t", "summary": "s",
            "evidence": {"command": "c", "output": "o"}}
@@ -3391,7 +3391,7 @@ def selftest_report_captures(tmp: Path) -> None:
     _save(led_a, [a for a, _ in pairs])
     _save(led_b, [b for _, b in pairs])
     run = lambda led, *a: subprocess.run([sys.executable, os.path.abspath(__file__), "render", "--ledger", str(led), *a], capture_output=True, text=True).stdout
-    ok("REQ-RPT-063", report_fields(row, "en") == report_fields(row, "en", _FINDING_FIELDS)
+    ok("REQ-RPT-062", report_fields(row, "en") == report_fields(row, "en", _FINDING_FIELDS)
        and run(led_a) == run(led_b) and run(led_a, "--all") == run(led_b, "--all") and run(led_a, "--all") != ""
        and render_md([b for _, b in pairs], "es") == render_md([a for a, _ in pairs], "es"),
        "report_fields, render and render --all are the same bytes with and without captures, also for hypothesis and refuted rows")
@@ -3474,7 +3474,7 @@ def selftest_report_captures(tmp: Path) -> None:
     ok("REQ-RPT-064", [f.sha256 for f in figs[id(shown)]] == [sha_a, sha_b] and [f.sha256 for f in figs[id(again)]] == [sha_a]
        and id(hidden) not in figs and [f.mime for f in figs[id(shown)]] == ["image/png", "image/jpeg"] and not any(web_calls),
        "report_figures gives the captures of the included rows in the row's order and never reads the ones of rows left out")
-    ok("REQ-RPT-063", none_figs == ({}, 0) and not web_calls and any(n == "l11" for n, _ in seen_tecnico),
+    ok("REQ-RPT-062", none_figs == ({}, 0) and not web_calls and any(n == "l11" for n, _ in seen_tecnico),
        "a template that does not list `capturas` (ejecutivo) gets ({}, 0) and opens nothing in evidencia/")
     fa, fb = figs[id(shown)]
     ok("REQ-RPT-066", fa.copia == hashlib.sha256(fa.data).hexdigest() and fb.data == strip_image_metadata(cap_b, GALLERY_IMAGE_MAX_BYTES, GALLERY_MAX_SIDE)
@@ -4172,7 +4172,7 @@ def selftest_spec055(tmp: Path) -> None:
         cli_local = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), "render", "--ledger", str(led),
                                     "--tipo", "examen-local", "--lang", "en", "--workspace", "ws055"],
                                    capture_output=True, text=True, env={**os.environ, "XDG_CONFIG_HOME": str(xdg)})
-        ok("REQ-RPT-057", cli_local.returncode == 0 and cli_local.stdout == rendered_local
+        ok("REQ-RPT-049", cli_local.returncode == 0 and cli_local.stdout == rendered_local
            and "https://example.test/advisory" in rendered_local and "Medium term" in rendered_local,
            "CLI render --tipo <local> loads user-local template and projects references and remediation_term")
 
@@ -4329,12 +4329,12 @@ def selftest_spec056(tmp: Path) -> None:
        and len(validate_draft("flex-ok", json.dumps(valid_17, ensure_ascii=False).encode("utf-8"), tpl_map)) == DRAFT_MAX_KEYS + 2,
        f"DRAFT_MAX_BYTES ({DRAFT_MAX_BYTES}) fits worst-case JSON escape of 17 fields + 200 sizes + orden + marca + ocultar_artefactos + ocultar_logo ({worst_17_bytes}), and validate_draft accepts 17 4096-byte fields with both toggles")
     logo_refused = [_refusal(lambda v=v: validate_draft("flex-ok", json.dumps({"ocultar_logo": v}).encode(), tpl_map)) for v in ("true", 1, 0, None, "", [True], {})]
-    ok("REQ-RPT-097", all(e.kind == "invalid_draft" and "ocultar_logo" in str(e) for e in logo_refused) and len(logo_refused) == 7
+    ok("REQ-RPT-098", all(e.kind == "invalid_draft" and "ocultar_logo" in str(e) for e in logo_refused) and len(logo_refused) == 7
        and validate_draft("tecnico", json.dumps({"ocultar_logo": True}).encode())["ocultar_logo"] is True
        and validate_draft("ejecutivo", json.dumps({"ocultar_logo": False}).encode())["ocultar_logo"] is False,
        "the draft's `ocultar_logo` is a strict JSON boolean (type(v) is bool): only true/false for any template; text, numbers, null, lists and objects are invalid_draft naming the key (spec 061)")
     art_refused = [_refusal(lambda v=v: validate_draft("flex-ok", json.dumps({"ocultar_artefactos": v}).encode(), tpl_map)) for v in ("true", 1, 0, None, "", [True], {})]
-    ok("REQ-RPT-095", all(e.kind == "invalid_draft" and "ocultar_artefactos" in str(e) for e in art_refused) and len(art_refused) == 7
+    ok("REQ-RPT-096", all(e.kind == "invalid_draft" and "ocultar_artefactos" in str(e) for e in art_refused) and len(art_refused) == 7
        and validate_draft("tecnico", json.dumps({"ocultar_artefactos": True}).encode())["ocultar_artefactos"] is True
        and validate_draft("ejecutivo", json.dumps({"ocultar_artefactos": False}).encode())["ocultar_artefactos"] is False,
        "the draft's `ocultar_artefactos` is a strict JSON boolean (type(v) is bool): only true/false for any template; text, numbers, null, lists and objects are invalid_draft naming the key (spec 060)")
@@ -4412,7 +4412,7 @@ def selftest_spec056(tmp: Path) -> None:
     cli56 = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), "render", "--ledger", str(led56),
                             "--tipo", "htb-examen", "--borrador", str(draft56_path), "--lang", "es"],
                            capture_output=True, text=True, env={**os.environ, "XDG_CONFIG_HOME": str(xdg56)})
-    ok("REQ-RPT-057", not errs56 and cli56.returncode == 0 and cli56.stdout == expected56
+    ok("REQ-RPT-049", not errs56 and cli56.returncode == 0 and cli56.stdout == expected56
        and "## 01 Recorrido técnico" in cli56.stdout and "## 02 Flags capturadas" in cli56.stdout,
        "CLI render --tipo --borrador renders XDG local template with reordered x_walkthrough prose and x_flags table byte for byte")
 
@@ -4607,7 +4607,7 @@ def selftest_spec057(tmp: Path) -> None:
     cli57 = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), "render", "--ledger", str(led57),
                             "--tipo", "htb-oscuro", "--borrador", str(draft57_path), "--lang", "es"],
                            capture_output=True, text=True, env={**os.environ, "XDG_CONFIG_HOME": str(xdg57)})
-    ok("REQ-RPT-057", not errs57 and cli57.returncode == 0 and cli57.stdout == expected57
+    ok("REQ-RPT-049", not errs57 and cli57.returncode == 0 and cli57.stdout == expected57
        and "## 01 Plan de remediación" in cli57.stdout,
        "CLI render --tipo --borrador renders XDG dark HTB template with reordered remediacion_plazo and grilla byte for byte")
 

@@ -78,7 +78,7 @@ def selftest_spec055_web(ok, tmp: Path) -> None:
         led_sha = read_ledger(root, "w055").digest
         dl_md = req("/w/w055/reporte.md", urlencode({"tipo": "local-ai", "idioma": "en", "ledger": led_sha, "borrador": "ninguno", "plantilla": local_sha}))
         dl_html = req("/w/w055/reporte.html", urlencode({"tipo": "local-ai", "idioma": "en", "ledger": led_sha, "borrador": "ninguno", "plantilla": local_sha}))
-        ok("REQ-RPT-057", "Local AI" in page_local and f"<code>{local_sha}</code>" in page_local
+        ok("REQ-RPT-055", "Local AI" in page_local and f"<code>{local_sha}</code>" in page_local
            and dl_md[0] == 200 and dl_html[0] == 200
            and b"https://owasp.org/llm01" in dl_md[2] and b"Short term" in dl_md[2]
            and "&lt;script&gt;alert(1)&lt;/script&gt;" in dl_html[2].decode()
@@ -88,7 +88,7 @@ def selftest_spec055_web(ok, tmp: Path) -> None:
         custom["textos"]["en"]["titulo"] = "Changed title"
         local_file.write_bytes(json.dumps(custom, ensure_ascii=False).encode("utf-8"))
         stale_dl = req("/w/w055/reporte.md", urlencode({"tipo": "local-ai", "idioma": "en", "ledger": led_sha, "borrador": "ninguno", "plantilla": local_sha}))
-        ok("REQ-RPT-057", stale_dl[0] == 409, "a changed user-local template causes a 409 on pinned download")
+        ok("REQ-RPT-050", stale_dl[0] == 409, "a changed user-local template causes a 409 on pinned download")
     ok("REQ-RPT-054", ".cfg-field .segmented{flex-wrap:wrap}" in CSS,
        "selector wraps with multiple templates")
 

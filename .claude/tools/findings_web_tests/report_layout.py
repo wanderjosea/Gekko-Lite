@@ -84,7 +84,7 @@ def selftest_spec029_bar(ok, tmp: Path) -> None:
             answers["parcial"] = post(accion="guardar", marca=id_a, resumen="texto parcial")
         assert sbc_hits, "centinela R1: save_brand_choice fault injection nunca se disparó"
         codes = {k: v[0] for k, v in answers.items()}
-        ok("REQ-RPT-074", codes == {"get": 200, "get ejecutivo": 200, "guardar": 303, "get guardado": 200, "previa": 200, "previa 422": 422, "previa 409": 409,
+        ok("UI", codes == {"get": 200, "get ejecutivo": 200, "guardar": 303, "get guardado": 200, "previa": 200, "previa 422": 422, "previa 409": 409,
                                     "guardar 422": 422, "guardar 409": 409, "get ejecutivo guardado": 200, "parcial": 409},
            f"spec 029 T1: the fixture answers as planned {codes}")
         shown = {k: v[1] for k, v in answers.items() if v[0] != 303}
@@ -98,18 +98,18 @@ def selftest_spec029_bar(ok, tmp: Path) -> None:
             return ('class="page-head"' not in body and 'class="subtitle"' not in body and 'class="page-actions"' not in body and before_main.count("<h1") == 1
                     and re.search(r'<div class="top-t"><nav class="crumbs" aria-label="Ruta">.*?</nav><h1>[^<]+</h1></div>', top) is not None
                     and main_left.count("<h1") == 0 and min(at) >= 0 and at == sorted(at) and not markup_problems(body, script=True))
-        ok("REQ-RPT-074", all(one_bar(body) for body in shown.values()),
+        ok("UI", all(one_bar(body) for body in shown.values()),
            "spec 029 AC1: GET, Vista previa 200, 409 and 422, Technical and Executive, with and without a draft: no page-head or subtitle, one h1 inside .top under the breadcrumb, "
            "then the state, «Actualizar vista previa», «Guardar borrador», «Exportar PDF», «⋮» and the gear, in that order")
         saved_h1 = (re.search(r"<h1>(.*?)</h1>", bar(shown["get guardado"])) or [None, ""])[1]
-        ok("REQ-RPT-074", "&quot;&gt;&lt;script&gt;x&lt;/script&gt;" in saved_h1 and "<script>x" not in shown["get guardado"] and "<script>x" not in shown["previa"]
+        ok("REQ-RPT-007", "&quot;&gt;&lt;script&gt;x&lt;/script&gt;" in saved_h1 and "<script>x" not in shown["get guardado"] and "<script>x" not in shown["previa"]
            and not re.search(r'\w+="[^"]*script', bar(shown["get guardado"])),
            "spec 029 AC1: a hostile saved title reaches the bar's h1 only escaped, as text, and no attribute of the bar")
         no_tecnico = tmp / "t1-029-sin-tecnico"
         no_tecnico.mkdir()
         (no_tecnico / "ejecutivo.json").write_bytes((TEMPLATES_DIR / "ejecutivo.json").read_bytes())
         unav = request("/w/ws1/reporte", "", use=dataclasses.replace(ctx, templates=no_tecnico))
-        ok("REQ-RPT-074", unav[0] == 200 and "<h1>Reporte</h1>" in bar(unav[1]) and not any(m in bar(unav[1]) for m in ("Guardar borrador", "Exportar PDF", 'class="estado"', "data-retenida"))
+        ok("REQ-RPT-050", unav[0] == 200 and "<h1>Reporte</h1>" in bar(unav[1]) and not any(m in bar(unav[1]) for m in ("Guardar borrador", "Exportar PDF", 'class="estado"', "data-retenida"))
            and 'class="page-head"' not in unav[1] and not markup_problems(unav[1], script=True),
            "spec 029 AC1: with no valid Technical template the bar has the title and no save, export or state")
 
@@ -117,14 +117,14 @@ def selftest_spec029_bar(ok, tmp: Path) -> None:
         def first_submit(body):
             reader = forms_of(body)
             return next(((c["name"], c["value"]) for c in reader.controls if c["kind"] == "button" and c["owner"] == "borrador" and c["attrs"].get("type", "submit") == "submit"), None)
-        ok("REQ-RPT-074", all(first_submit(body) == ("accion", "previsualizar") for body in shown.values())
+        ok("UI", all(first_submit(body) == ("accion", "previsualizar") for body in shown.values())
            and all(f'name="elegir" value="{i}"' in shown["get"] for i in (id_a, id_b)) and all("data-retenida" in shown[k] for k in ("get", "previa", "guardar 409", "guardar 422")),
            "spec 029 AC2: in GET, 200, 409 and 422, with a library of two brands and the held-download notice drawn, the first submit button of #borrador is accion=previsualizar")
 
         # AC3: the state the server draws, text and icon
         state = lambda body: (re.search(r'<p class="estado" role="status"><svg class="ico" aria-hidden="true"><use href="#i-[a-z-]+"/></svg><span>(.*?)</span></p>', bar(body)) or [None, None])[1]
         states = {k: state(v) for k, v in shown.items()}
-        ok("REQ-RPT-074", states["get"] == "Sin borrador guardado" and re.fullmatch(r'Guardado · <time data-guardado datetime="[0-9T:-]+Z">[^<]+</time>', states["get guardado"] or "")
+        ok("REQ-RPT-050", states["get"] == "Sin borrador guardado" and re.fullmatch(r'Guardado · <time data-guardado datetime="[0-9T:-]+Z">[^<]+</time>', states["get guardado"] or "")
            and all(states[k] == "Cambios sin guardar" for k in ("previa", "previa 422", "previa 409")) and all(states[k] == "Error al guardar" for k in ("guardar 422", "guardar 409"))
            and states["parcial"] == "Error al guardar · el texto sí se guardó" and all('role="alert"' in shown[k] for k in ("previa 422", "previa 409", "guardar 422", "guardar 409", "parcial"))
            and not any("Guardado ·" in bar(shown[k]) for k in ("guardar 422", "guardar 409", "parcial")),
@@ -133,7 +133,7 @@ def selftest_spec029_bar(ok, tmp: Path) -> None:
         # AC4 (server half): the live states are chips the server draws hidden right after the state; the script only toggles hidden (spec 029 T4)
         live = ('<p class="estado" role="status" data-estado-sucio hidden><svg class="ico" aria-hidden="true"><use href="#i-clock"/></svg><span>Cambios sin guardar</span></p>'
                 '<p class="estado" role="status" data-estado-guardando hidden><svg class="ico" aria-hidden="true"><use href="#i-clock"/></svg><span>Guardando…</span></p>')
-        ok("REQ-RPT-074", all(re.search(r'<p class="estado" role="status"><svg class="ico" aria-hidden="true"><use href="#i-[a-z-]+"/></svg><span>(?:(?!</p>).)*</span></p>' + re.escape(live), bar(body))
+        ok("UI", all(re.search(r'<p class="estado" role="status"><svg class="ico" aria-hidden="true"><use href="#i-[a-z-]+"/></svg><span>(?:(?!</p>).)*</span></p>' + re.escape(live), bar(body))
                               and strip_page_js(body).count(" data-estado-") == 3 for body in shown.values()) and "data-estado-" not in strip_page_js(unav[1]),
            "spec 029 AC4 (forma nueva de la regla «Nunca» 10, anotada por la 064b T4): GET, 200, 409 and 422 draw «Cambios sin guardar» and «Guardando…» hidden right after the state, each once, and the 064b adds the third chip «Actualizando vista previa…» after them; the page without a Technical template draws none")
 
@@ -157,7 +157,7 @@ def selftest_spec029_bar(ok, tmp: Path) -> None:
         (wss["ws5"] / ".gekko-web" / "borradores" / "tecnico.json").write_text('{"titulo": 5}')
         blocked = {"ws2": page("ws2")[1], "ws3": page("ws3")[1], "ws4": page("ws4")[1], "over": over, "ws5": page("ws5")[1]}
         disabled = lambda body, why: f'<span class="button" aria-disabled="true" title="{why}"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Exportar PDF</span>' in bar(body)
-        ok("REQ-RPT-074", {k: state(v) for k, v in blocked.items()} == {"ws2": "Exportación bloqueada · la marca elegida no está disponible", "ws3": "Exportación bloqueada · el logo del cliente no es válido",
+        ok("REQ-RPT-050", {k: state(v) for k, v in blocked.items()} == {"ws2": "Exportación bloqueada · la marca elegida no está disponible", "ws3": "Exportación bloqueada · el logo del cliente no es válido",
                                                                      "ws4": "Exportación bloqueada · una captura no está disponible", "over": "Exportación bloqueada · las capturas superan el tope",
                                                                      "ws5": "Exportación bloqueada · el borrador guardado no es válido"}
            and all("<a data-descarga" not in v and disabled(v, state(v)) and f"<p>{state(v)}.</p>" in bar(v) for v in blocked.values())
@@ -168,20 +168,20 @@ def selftest_spec029_bar(ok, tmp: Path) -> None:
         # AC5: the export and the «⋮» menu; the held-download notice the server draws, with its own save after «Actualizar vista previa»
         saved_bar = bar(shown["get guardado"])
         held = re.search(r'<p class="notice retenida" data-retenida hidden role="status">[^<]+<button form="borrador" type="submit" name="accion" value="guardar">Guardar borrador</button></p>', saved_bar)
-        ok("REQ-RPT-074", len(re.findall(r'<a data-descarga class="button" href="[^"]+reporte\.imprimir\?[^"]+" target="_blank" rel="noopener noreferrer"><svg[^>]*><use href="#i-download"/></svg>Exportar PDF</a>', saved_bar)) == 1
+        ok("UI", len(re.findall(r'<a data-descarga class="button" href="[^"]+reporte\.imprimir\?[^"]+" target="_blank" rel="noopener noreferrer"><svg[^>]*><use href="#i-download"/></svg>Exportar PDF</a>', saved_bar)) == 1
            and saved_bar.count('class="button"') == 1 and ">Descargar Markdown (.md)</a>" in saved_bar and ">Descargar HTML (.html)</a>" in saved_bar
            and "La copia descargada queda fuera del workspace y la retención del engagement no la alcanza." in saved_bar.split('aria-label="Más acciones"', 1)[1]
            and not any(re.search(r">(?:Markdown|HTML|Hallazgos)</a>", bar(body)) for body in shown.values()) and strip_page_js(shown["get guardado"]).count("data-descarga") == 3
            and held is not None and saved_bar.index(">Actualizar vista previa</button>") < held.start(),
            "spec 029 AC5: saved, «Exportar PDF» is the only primary with data-descarga; «⋮» has «Descargar Markdown (.md)», «Descargar HTML (.html)» and the copy's retention line, "
            "no Hallazgos link; the held-download notice is drawn hidden in the bar with a save button after «Actualizar vista previa»")
-        ok("REQ-RPT-074", all("<a data-descarga" not in shown[k] and disabled(shown[k], "Guarda el borrador para exportar")
+        ok("REQ-RPT-050", all("<a data-descarga" not in shown[k] and disabled(shown[k], "Guarda el borrador para exportar")
                               for k in ("previa", "previa 422", "previa 409", "guardar 422", "guardar 409", "parcial"))
            and "Las descargas son del borrador guardado" not in shown["previa"],
            "spec 029 AC5: a page with unsaved values (200, 409, 422) has no download link and a disabled «Exportar PDF» with no href")
 
         # «k hallazgos incluidos de n» once, in the bar of the preview
-        ok("REQ-RPT-045", all(body.count("hallazgos incluidos de") == 1 and '<span class="bar-n">2 hallazgos incluidos de 3</span>' in body.split('id="vista-previa"', 1)[1]
+        ok("UI", all(body.count("hallazgos incluidos de") == 1 and '<span class="bar-n">2 hallazgos incluidos de 3</span>' in body.split('id="vista-previa"', 1)[1]
                               for body in (shown["get"], shown["previa"], shown["get ejecutivo"])),
            "spec 029: «2 hallazgos incluidos de 3» is said once, in the bar of the preview (no subtitle, no paper-head count)")
     finally:

@@ -12,7 +12,7 @@ a security boundary and must not be confused with the contained toolbox.
 
 ## 1. Requirements
 
-- Git, Node.js, npm, tmux and the Pi agent.
+Git, Python 3, Node ≥ 22.19 with TypeScript, npm and tmux ≥ 3.2.
 
 **First install.** Follow the [install and update guide](install-update.md).
 From the repo root, `./setup.sh` detects the profile (`PI_CODING_AGENT_DIR` or `~/.pi/agent`),
@@ -33,32 +33,15 @@ the setup (alias `sub-128k` in `modealias.json`). The model catalog for Pi comes
 `toolbox/models.json`.
 - Network access to an OpenAI-compatible endpoint (the Provider).
 - A model served by that endpoint (`<model-id>`).
-- An authorized engagement with explicit scope.
-
-```bash
-npm install -g --ignore-scripts @earendil-works/pi-coding-agent
-pi --version
-
-git clone https://github.com/wanderjosea/Gekko-Lite.git
-cd Gekko-Lite
-git config core.hooksPath .githooks
-```
 
 ## 2. Provider
 
-```bash
-export GEKKO_LLM_URL="http://<endpoint-host>:<port>/v1"
-read -rsp 'API key: ' GEKKO_LLM_KEY && export GEKKO_LLM_KEY && echo
-export GEKKO_MODEL="<model-id>"
-```
+Run `./setup.sh` to pin Pi and enter the URL, key and model ID. Use
+`GEKKO_WORKSPACE=none ./tools/pi-hitl.sh` for a synthetic first message.
+Testing a target requires explicit authorization and scope.
 
-Check connectivity:
-
-```bash
-curl --fail --silent --show-error \
-  -H "Authorization: Bearer $GEKKO_LLM_KEY" \
-  "$GEKKO_LLM_URL/models"
-```
+The TUI supports flat and boxed sections. Optional [Telegram alerts and
+approvals](telegram.md) require separate setup and per-workspace activation.
 
 Pi's config (provider `provider`, `models.json`, `modealias.json`, `subagents.json` and
 the extensions) lives in the operator's own config dir (`PI_CODING_AGENT_DIR`, default
@@ -364,8 +347,9 @@ do not add them to the KB and do not share transcripts that contain them.
 Pick the model your endpoint serves (`GEKKO_MODEL`); `toolbox/models.json` is the catalog
 `setup.sh` registers for Pi. Run your own smoke tests before adopting a model.
 
-To update Pi: change the pinned Pi version in your Pi image, rebuild, verify that
-instructions/tools/tmux load, and repeat the smokes with your model.
+Run `./setup.sh --update` from the selected checkout and review the proposed
+profile and pinned Pi version. Open a fresh session after applying changes.
+See [update and recovery](install-update.md#update-and-recovery).
 
 ## 8. Control panel and modes (spec 001)
 

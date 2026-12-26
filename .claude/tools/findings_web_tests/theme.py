@@ -383,7 +383,7 @@ def selftest_spec057_web(ok, tmp: Path) -> None:
         saved_57 = post("/w/w057/reporte/borrador", {
             **form_es["fields"], "x_flags": "Flag | Host\nuser.txt | 10.10.10.57", "accion": "guardar",
         })
-        ok("REQ-RPT-057", saved_57[0] == 303, "draft save succeeds on dark HTB template with x_flags and remediacion_plazo")
+        ok("UI", saved_57[0] == 303, "draft save succeeds on dark HTB template with x_flags and remediacion_plazo")
 
         led_sha = read_ledger(root, "w057").digest
         draft_sha = read_draft(ws, "htb-057", load_templates()[0])[1]

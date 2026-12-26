@@ -102,7 +102,7 @@ def selftest_library_web(ok, tmp: Path) -> None:
            and '<a class="nav-item" href="/w/ws/kb" aria-current="page">' not in ws_bar,
            "Conocimiento distinguishes KB and Biblioteca by icon and marks only the current destination in global and workspace bars")
         style_of = lambda answer: re.findall(r"<style>(.*?)</style>", answer, re.S)
-        ok("REQ-RPT-100", style_of(global_kb[2]) == [_chrome.VIEW_CSS["kb"]]
+        ok("UI", style_of(global_kb[2]) == [_chrome.VIEW_CSS["kb"]]
            and _chrome.VIEW_CSS["kb"] == _chrome.BASE_CSS + _chrome.KB_CSS
            and _chrome.VIEW_CSS["library"] == _chrome.BASE_CSS + _chrome.LIBRARY_CSS + _chrome.KB_CSS
            and all('<label class="library-search">Buscar<input name="q" type="search"' in result[2]
@@ -643,7 +643,7 @@ def selftest_library_web(ok, tmp: Path) -> None:
 
         pages = (global_page, ws_page, empty_fill, save_get, valid_page, delete_page, hypothesis_get,
                  capacity_global, linked_response, fifo_response, bad_quote, guarded_hypothesis)
-        ok("REQ-RPT-100", all(style_of(body) == [_chrome.VIEW_CSS["library"]]
+        ok("REQ-RPT-007", all(style_of(body) == [_chrome.VIEW_CSS["library"]]
            and headers["content-security-policy"] == _chrome.VIEW_CSP["library"] for _, headers, body in pages),
            "065a: library forms, lists and notices serve the library stylesheet and its exact CSP")
         jargon = ("json", "sha", "slug", "x_", "req-", "validate_field", "cvss_check", "add_row",

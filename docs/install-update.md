@@ -6,21 +6,38 @@ the revision is undetermined. The revision does not verify where the copy came f
 
 ## First install
 
+From a Linux shell with Bash and Git, start with a fresh checkout. Skip the
+clone if you already have a copy and run the remaining commands at its root.
+
+```bash
+git clone https://github.com/wanderjosea/Gekko-Lite.git
+cd Gekko-Lite
+git config core.hooksPath .githooks
+./setup.sh --revision
+```
+
 1. Run `./setup.sh --check-only`. It checks Node ≥ 22.19 with TypeScript support,
    tmux ≥ 3.2, npm, Git and Python 3, without installing anything or contacting a
    provider. Docker, ACL permissions and PDF are optional local features; the PDF
    install keeps its own flow in `./setup.sh --pdf-help`.
 2. Run `./setup.sh` to configure Pi 1.10.0 and the profile. Have at hand the
-   OpenAI-compatible endpoint URL (`GEKKO_LLM_URL`), its key for Pi (`GEKKO_LLM_KEY`),
-   the key the report module's assistant uses (`GEKKO_PROVIDER_KEY`) and the model id the
-   endpoint serves (`GEKKO_MODEL`; asked for if missing). Check the required, detected and
+   OpenAI-compatible endpoint URL (`GEKKO_LLM_URL`), the API key (`GEKKO_LLM_KEY`)
+   and the model ID the endpoint serves (`GEKKO_MODEL`). Check the required, detected and
    effective Pi versions it prints. This flow may contact the configured provider and
    install the pinned Pi version. Credentials stay in the private `.gekko-state/env`
-   (0600, gitignored).
-3. To enable ledger writes, [prepare a local database](#local-postgresql) reachable over a
+   (0600, gitignored). Pi and the report assistant use `GEKKO_PROVIDER_KEY`.
+   On a new profile it defaults to `GEKKO_LLM_KEY`. A saved provider key
+   takes precedence over that fallback on updates. If the Pi version differs,
+   setup uses global npm and needs write access to its prefix.
+3. Run `pi --version` and expect 1.10.0. Start a generic session with
+   `GEKKO_WORKSPACE=none ./tools/pi-hitl.sh`. Send a synthetic message to
+   verify inference. Exit and run `./tools/pi-hitl.sh` interactively to create
+   an empty test workspace. OS sessions use the host. Container sessions
+   require [toolbox](../toolbox/README.md), Docker and `setfacl`.
+4. To enable ledger writes, [prepare a local database](#local-postgresql) reachable over a
    Unix socket, with an operational role that has no DDL rights. Use a different role as
    the administrator that creates the schema. The automated tests use PostgreSQL 17 and
-   Psycopg 3.3 on a throwaway instance.
+   Psycopg 3.3 on a throwaway instance. [Activate each workspace](#activate-a-workspace), including new ones.
 
 ## External components
 

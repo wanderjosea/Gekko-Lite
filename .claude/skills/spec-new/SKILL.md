@@ -19,7 +19,7 @@ what the operator sees about security state — list in `specs/SECURITY-GUARDRAI
 explored without a spec. A tightening fix found while exploring may land code-first
 (failing test → fix → REQ in the living spec, same commit); anything that loosens the
 boundary uses this flow. When a feature merges, reconcile its boundary criteria into the
-living spec as `REQ-<AREA>-<NNN>` with a `req("…")` marker on their selftest cases.
+matching area file under `specs/guardrails/` as `REQ-<AREA>-<NNN>` with a `req("…")` marker on their selftest cases.
 
 ## The flow (one HITL gate per stage — never skip a gate)
 

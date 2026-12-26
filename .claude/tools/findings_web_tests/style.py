@@ -171,9 +171,9 @@ def selftest_view_css(ok, tmp: Path) -> None:
         assigned |= set(re.findall(r'"([^" ]+)"', m))
     for m in re.findall(r'setAttribute\(\s*"class"\s*,\s*"([^"]*)"', PAGE_JS):
         assigned |= set(m.split())
-    ok("REQ-RPT-100", assigned == set(PAGE_JS_CLASS_HOOKS),
+    ok("UI", assigned == set(PAGE_JS_CLASS_HOOKS),
        f"spec 062a: the classes assigned by className/classList in PAGE_JS are exactly the table {sorted(PAGE_JS_CLASS_HOOKS)}; found: {sorted(assigned)}")
-    ok("REQ-RPT-100", bool(PLANTILLAS_CSS) and PLANTILLAS_CSS not in VIEW_CSS["report"] and PLANTILLAS_CSS in VIEW_CSS["plantillas"] and CSS.endswith(KB_CSS),
+    ok("UI", bool(PLANTILLAS_CSS) and PLANTILLAS_CSS not in VIEW_CSS["report"] and PLANTILLAS_CSS in VIEW_CSS["plantillas"] and CSS.endswith(KB_CSS),
        f"spec 063b (T9): PLANTILLAS_CSS ({len(PLANTILLAS_CSS.encode())} B) vive en la vista `plantillas` y no en `report`, y el trozo KB sigue cerrando el unido (TB2)")
     ok("REQ-RPT-054", len(VIEW_CSS["plantillas"].encode()) <= CSS_MAX_BYTES,
        f"la vista `plantillas` servida ({len(VIEW_CSS['plantillas'].encode())} B) queda bajo CSS_MAX_BYTES ({CSS_MAX_BYTES} B)")
@@ -279,11 +279,11 @@ def selftest_view_css(ok, tmp: Path) -> None:
             sobrante63.unlink(missing_ok=True)
         _core.KB_REPO = saved_kb
         os.chmod(root / "engagements" / "UNRD" / "findings.jsonl", 0o600)
-    ok("REQ-RPT-100", not bad_page,
+    ok("REQ-RPT-007", not bad_page,
        f"spec 062a: every page response serves <style> with the CSS of its view and the CSP of that text (script-src where it has a script), in the four theme × bar variants; bad: {bad_page[:6]}")
     ok("REQ-RPT-056", not bad_fixed,
        f"spec 062a: fixed() responses carry no <style> and the base CSP; downloads and the gallery image never carry the page CSS, four variants; bad: {bad_fixed[:6]}")
-    ok("REQ-RPT-100", not bad_cov,
+    ok("UI", not bad_cov,
        f"spec 062a: every CSS rule whose classes and ids are all present in a swept page (HTML classes + <html> + PAGE_JS hooks) is in that page's view CSS, and every rule without class or id is in base; bad: {sorted(set(bad_cov))[:10]}")
     ok("REQ-RPT-054", not bad_prop,
        f"spec 063a (T10): una página de reporte con plantilla `propio`, encabezado, pie y saltos entra en el barrido: 200, dos <style> y la suma de todos ellos no pasa CSS_MAX_BYTES ({CSS_MAX_BYTES} B) en las cuatro variantes; bad: {bad_prop}")

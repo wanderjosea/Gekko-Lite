@@ -60,22 +60,22 @@ def selftest_lists(ok, tmp: Path) -> tuple[Ctx, str]:
     make_workspace(root3, "ws", ledger3)
     ctx3 = Ctx(root3, 4999, True)
     _, _, list3 = view(ctx3, "/w/ws/")
-    ok("REQ-RPT-003", row_ids(list3, "ws") == [3, 2, 5, 7, 1, 4, 6],
+    ok("UI", row_ids(list3, "ws") == [3, 2, 5, 7, 1, 4, 6],
        "list orders critical -> info (unknown severity last), then newest update first")
     row2 = tr_of(list3, 2)
-    ok("REQ-RPT-003", all(s in row2 for s in ("F-0002", "critical", "Crit old", "web.local", "confirmed"))
+    ok("UI", all(s in row2 for s in ("F-0002", "critical", "Crit old", "web.local", "confirmed"))
        and "9.8" not in row2 and "CWE-89" not in row2 and "2026-01-02" in row2,
        "the five-column list integrates id with title, retains update, and leaves CVSS and CWE in the detail")
     node3 = run_node(ledger3, [])
     counts = node3["counts"]
-    ok("REQ-RPT-003", list_count_of(list3) == str(sum(counts.values()))
+    ok("REQ-RPT-004", list_count_of(list3) == str(sum(counts.values()))
        and tiles_of(view(ctx3, "/")[2])["Confirmados"] == f"{counts['confirmed']}/{sum(counts.values())}",
        f"the discreet list count is {sum(counts.values())}; index confirmed/total equals countFindings")
     index3 = view(ctx3, "/")[2]
     index_tiles3 = tiles_of(index3)
-    ok("REQ-RPT-003", index_tiles3["Críticos"] == "2" and index_tiles3["Altos"] == "1",
+    ok("REQ-RPT-004", index_tiles3["Críticos"] == "2" and index_tiles3["Altos"] == "1",
        "index cards count exact severities only")
-    ok("REQ-RPT-003", STATUSES == node3["statuses"], "STATUSES equals FINDING_STATUSES")
+    ok("REQ-RPT-004", STATUSES == node3["statuses"], "STATUSES equals FINDING_STATUSES")
 
     st_weird, st_none = tr_of(list3, 5), tr_of(list3, 7)
     ok("REQ-RPT-004", "st-confirmed" not in st_weird and "confirmed" not in st_weird and "estado desconocido: «weird»" in st_weird,
@@ -99,15 +99,15 @@ def selftest_lists(ok, tmp: Path) -> tuple[Ctx, str]:
        "one notice per bad line with its number, fixed reason and the no-add/no-render sentence")
     ok("REQ-RPT-004", len(row_ids(list3, "ws")) == 7, "valid rows are still listed next to bad lines")
 
-    ok("REQ-RPT-005", row_ids(view(ctx3, "/w/ws/", "q=CRIT")[2], "ws") == [3, 2]
+    ok("UI", row_ids(view(ctx3, "/w/ws/", "q=CRIT")[2], "ws") == [3, 2]
        and row_ids(view(ctx3, "/w/ws/", "q=crit")[2], "ws") == [3, 2], "search by title, case-insensitive")
-    ok("REQ-RPT-005", row_ids(view(ctx3, "/w/ws/", "q=WEB.LOCAL")[2], "ws") == [2]
+    ok("UI", row_ids(view(ctx3, "/w/ws/", "q=WEB.LOCAL")[2], "ws") == [2]
        and row_ids(view(ctx3, "/w/ws/", "q=cwe-79")[2], "ws") == [1]
        and row_ids(view(ctx3, "/w/ws/", "q=cve-2024-1111")[2], "ws") == [1], "search by target, CWE and CVE")
-    ok("REQ-RPT-005", row_ids(view(ctx3, "/w/ws/", "sev=critical")[2], "ws") == [3, 2]
+    ok("UI", row_ids(view(ctx3, "/w/ws/", "sev=critical")[2], "ws") == [3, 2]
        and row_ids(view(ctx3, "/w/ws/", "q=crit&sev=low")[2], "ws") == [], "severity filter, alone and with a search")
     nomatch = view(ctx3, "/w/ws/", "q=zzzz-nothing")
-    ok("REQ-RPT-005", "Sin coincidencias" in nomatch[2] and list_count_of(nomatch[2]) == list_count_of(list3)
+    ok("REQ-RPT-004", "Sin coincidencias" in nomatch[2] and list_count_of(nomatch[2]) == list_count_of(list3)
        and list_count_of(view(ctx3, "/w/ws/", "sev=high")[2]) == list_count_of(list3),
        "no match says so and the discreet total never changes")
 
@@ -131,18 +131,18 @@ def selftest_lists(ok, tmp: Path) -> tuple[Ctx, str]:
         return row_ids(view(ctx15, "/w/ws/", query)[2], "ws")
     status_all = view(ctx15, "/w/ws/")[2]
     status_count = list_count_of(status_all)
-    ok("REQ-RPT-015", status_ids("q=needle&sev=high&status=needs_validation") == [2]
+    ok("UI", status_ids("q=needle&sev=high&status=needs_validation") == [2]
        and status_ids("status=confirmed") == [3] and status_ids("status=triaged") == [4]
        and status_ids("status=refuted") == [5],
        "status, severity and search intersect; each exact known status selects only its own valid rows")
     all_status_ids = row_ids(status_all, "ws")
-    ok("REQ-RPT-015", status_ids("status=hypothesis") == [1] and status_ids("status=invalid") == all_status_ids
+    ok("REQ-RPT-004", status_ids("status=hypothesis") == [1] and status_ids("status=invalid") == all_status_ids
        and status_ids("status=confirmed%20") == all_status_ids
        and status_ids("status=confirmed&status=triaged") == [3],
        "all valid statuses filter; invalid and lookalike values normalize to all; repeated values use the first parsed value")
     status_filtered = view(ctx15, "/w/ws/", "q=needle&sev=high&status=needs_validation",
                            extra={"Cookie": "gekko_tema=claro"})[2]
-    ok("REQ-RPT-015", 'name="status"' in status_filtered and 'value="needs_validation" selected' in status_filtered
+    ok("REQ-RPT-004", 'name="status"' in status_filtered and 'value="needs_validation" selected' in status_filtered
        and 'name="q"' in status_filtered and 'value="needle"' in status_filtered
        and 'name="sev"' in status_filtered and 'value="high" selected' in status_filtered
        and 'class="tema-claro"' in status_filtered and list_count_of(status_filtered) == status_count
@@ -153,7 +153,7 @@ def selftest_lists(ok, tmp: Path) -> tuple[Ctx, str]:
        and "Crear reporte" in status_filtered.split("</header>", 1)[0]
        and all(x not in view(ctx15, "/")[2] for x in ('class="eyebrow"', 'class="page-head"')),
        "native GET filters preserve values/theme and keep the total count; the kpi-strip counts the whole ledger with no .rail/.eyebrow/.page-head and unified .top header")
-    ok("REQ-RPT-015", status_ids("q=needle%20output") == [] and status_ids("q=needle&sev=high&status=hypothesis") == [1]
+    ok("UI", status_ids("q=needle%20output") == [] and status_ids("q=needle&sev=high&status=hypothesis") == [1]
        and status_ids("q=needle&sev=high&status=needs_validation&other=confirmed") == [2],
        "filter searches do not inspect evidence output and ignore unrelated query parameters")
 
@@ -230,7 +230,7 @@ def selftest_detail(ok, tmp: Path) -> None:
     ctx16 = Ctx(root16, 4999, True)
     confirmed16 = view(ctx16, "/w/ws/f/1")[2]
     blocked16 = view(ctx16, "/w/ws/f/2")[2]
-    ok("REQ-RPT-016", all(f'href="#{section}"' in confirmed16 and f'<section id="{section}"' in confirmed16
+    ok("REQ-RPT-004", all(f'href="#{section}"' in confirmed16 and f'<section id="{section}"' in confirmed16
                            for section in ("resumen", "evidencia", "registro"))
        and 'aria-label="Secciones del hallazgo"' in confirmed16
        and confirmed16.index("Confirmado sin corroboración") < confirmed16.index('<nav class="detail-nav"')
@@ -243,14 +243,14 @@ def selftest_detail(ok, tmp: Path) -> None:
     make_workspace(hostile_head, "ws", [{"id": "F-<script>1", "title": "T-<img src=x>", "target": "h<b>1", "severity": "high", "status": "hypothesis"}])
     hh_page = view(Ctx(hostile_head, 4999, True), "/w/ws/f/1")[2]
     hh_top = re.search(r'<header class="top">.*?</header>', hh_page, re.S)[0]
-    ok("REQ-RPT-074", '<h1>F-&lt;script&gt;1</h1>' in hh_top and 'class="top-meta"' in hh_top and "h&lt;b&gt;1" in hh_top
+    ok("REQ-RPT-007", '<h1>F-&lt;script&gt;1</h1>' in hh_top and 'class="top-meta"' in hh_top and "h&lt;b&gt;1" in hh_top
        and "<script>" not in hh_top and "<b>" not in hh_top and "T-&lt;img src=x&gt;" in hh_page and "<img" not in hh_page,
        "spec 074 T2: detail .top carries escaped id and target in .top-meta; hostile title stays escaped in .detail-heading")
-    ok("REQ-RPT-016", '<details class="literal"><summary>Ver salida literal</summary>' in confirmed16
+    ok("REQ-RPT-004", '<details class="literal"><summary>Ver salida literal</summary>' in confirmed16
        and "&lt;b&gt;literal&lt;/b&gt;�[31m" in confirmed16 and "<b>literal</b>" not in confirmed16
        and 'href="<b>' not in confirmed16 and "Ledger con líneas rotas (1): 3" in confirmed16,
        "literal output stays escaped in a closed details/pre; broken ledger lines remain explicitly visible in detail")
-    ok("REQ-RPT-016", view(ctx16, "/export")[0] == 404
+    ok("REQ-RPT-007", view(ctx16, "/export")[0] == 404
        and "Exportar" not in confirmed16 and "<script" not in strip_page_js(confirmed16)
        and strip_page_js(confirmed16).count('<details id="asistente"') == 1
        and strip_page_js(confirmed16).count('href="#asistente"') == 1,
@@ -417,15 +417,15 @@ def selftest_detail(ok, tmp: Path) -> None:
     stale = view(report_ctx, "/w/ws/reporte.md", f"ledger={old_digest}")
     ok("REQ-RPT-022", stale[0] == 409 and "reporte cambi" in stale[2],
        "stale ledger digest is rejected without returning a report")
-    ok("REQ-RPT-016", "@media print{" in CSS and ".detail-panels section{display:block!important}" in CSS,
+    ok("UI", "@media print{" in CSS and ".detail-panels section{display:block!important}" in CSS,
        "print CSS exposes every detail section regardless of the selected fragment")
 
     # ---- REQ-RPT-017
     font_urls = re.findall(r'url\("(data:font/woff2;base64,[A-Za-z0-9+/=]+)"\)', CSS)
-    ok("REQ-RPT-017", len(font_urls) == 2 and all(base64.b64decode(u.split(",", 1)[1]).startswith(b"wOF2") for u in font_urls)
+    ok("UI", len(font_urls) == 2 and all(base64.b64decode(u.split(",", 1)[1]).startswith(b"wOF2") for u in font_urls)
        and 'font-family:"Space Grotesk"' in CSS and 'font-family:"Michroma"' in CSS and 'font-weight:300 700' in CSS,
        "Space Grotesk and the Michroma subset are bundled as fixed WOFF2 fonts in the hashed CSS")
-    ok("REQ-RPT-017", CSP.split("font-src ", 1)[-1].split(";", 1)[0] == "data:"
+    ok("REQ-RPT-007", CSP.split("font-src ", 1)[-1].split(";", 1)[0] == "data:"
        and "script-src" not in CSP and "https:" not in CSP,
        "font CSP permits only data:, with no script or remote font permission")
 

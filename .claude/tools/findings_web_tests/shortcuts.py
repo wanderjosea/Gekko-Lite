@@ -316,7 +316,7 @@ def selftest_spec064a(ok, tmp: Path) -> None:
     # T5: the touch rule. ASA_TACTIL_CSS lives in the views report and plantillas only, after _ASA_T_CSS, never in a download.
     css_t = getattr(_chrome, "ASA_TACTIL_CSS", None)
     views_t = {v: (css_t is not None and css_t in css) for v, css in _chrome.VIEW_CSS.items()}
-    ok("REQ-RPT-100", css_t is not None and views_t == {"base": False, "detail": False, "report": True, "analysis": False, "kb": False, "plantillas": True, "library": False}
+    ok("UI", css_t is not None and views_t == {"base": False, "detail": False, "report": True, "analysis": False, "kb": False, "plantillas": True, "library": False}
        and all(css_t not in css for css in DOWNLOAD_CSS_BY_ACCENT.values())
        and all(_chrome.VIEW_CSS[v].index(_chrome._ASA_T_CSS) < _chrome.VIEW_CSS[v].index(css_t) for v in ("report", "plantillas")),
        f"ASA_TACTIL_CSS is in the report and plantillas views, in no other view and in no download CSS, and after _ASA_T_CSS in both; {views_t}")
@@ -342,5 +342,5 @@ def selftest_spec064a(ok, tmp: Path) -> None:
         hrefs_dl = [html.unescape(h) for h in re.findall(r'data-descarga class="button[^"]*" href="([^"]+)"', page_dl)]
         answers_dl = [req64(h.split("?", 1)[0], h.split("?", 1)[1]) for h in hrefs_dl]
         marks_dl = [(h.split("?", 1)[0].rsplit(".", 1)[1], st_d, [m for m in ("aria-keyshortcuts", "data-fila", 'name="fila"', css_t or "\0") if m in body_d]) for h, (st_d, _, body_d) in zip(hrefs_dl, answers_dl)]
-    ok("REQ-RPT-100", saved_dl == 303 and len(hrefs_dl) == 3 and all(st_d == 200 and not found for _, st_d, found in marks_dl),
+    ok("UI", saved_dl == 303 and len(hrefs_dl) == 3 and all(st_d == 200 and not found for _, st_d, found in marks_dl),
        f"the three downloads (.md, .html, .imprimir) answer 200 and carry no aria-keyshortcuts, no data-fila, no name=fila and no ASA_TACTIL_CSS; (extension, status, found): {marks_dl}")

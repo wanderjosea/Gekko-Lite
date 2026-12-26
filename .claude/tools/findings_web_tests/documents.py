@@ -70,7 +70,7 @@ def check_render_baselines(ok) -> None:
     ac1_draft = {"titulo": "Título `|`", "cliente": "Cliente", "periodo": "2026", "version": "1", "autor": "Autor", "clasificacion": "Interno",
                  "resumen": "Borrador\nHOSTILE </style>", "alcance": "Alcance", "metodologia": "Método", "limitaciones": "Límites", "recomendaciones": "Recomendación"}
     ac1_ids = {r.get("id", r["title"]) for r in included(ac1_rows)}
-    ok("REQ-RPT-046", ac1_ids == {"F-BASE-A", "F-BASE-B", "Missing id", "F-BASE-MIN", "F-BASE-HOSTILE"}, "021-AC1 rich fixture includes exactly its intended rows")
+    ok("REQ-RPT-056", ac1_ids == {"F-BASE-A", "F-BASE-B", "Missing id", "F-BASE-MIN", "F-BASE-HOSTILE"}, "021-AC1 rich fixture includes exactly its intended rows")
     ac1_hashes = {  # Gekko-Lite baselines: neutral author («Equipo de seguridad»/«Security team») and the placeholder logo
         "tecnico/es/ricas/sin-borrador": ("1f880ee9067664aebab83050c61a27c3282b35a3f291e2a53d4c976d4f5cd167", "c7aeac16427d345b9bfb1ca3641144a0e1ca6edd24de34f1acff4fd1cb545a76"),
         "tecnico/es/ricas/borrador": ("cab994ebc8bb09f552117b10ff226428054e294a0bfd6a23e02f95aee1843fec", "5c4583f0e1670aa08635b1e282caa3d87ed89caef891e259f562af7b165e5f24"),
@@ -98,7 +98,7 @@ def check_render_baselines(ok) -> None:
                     key = f"{tipo}/{lang}/{filas}/{'borrador' if con_borrador else 'sin-borrador'}"
                     actual = (hashlib.sha256(render_report(rows_, lang, tipo, draft_, "ws-base").encode()).hexdigest(),
                               hashlib.sha256(report_html(rows_, lang, tipo, draft_, "ws-base").encode()).hexdigest())
-                    ok("REQ-RPT-046" if tipo == "tecnico" else "REQ-RPT-047", actual == ac1_hashes.get(key), f"021-AC1 {key}: baseline Markdown and HTML sha256")
+                    ok("REQ-RPT-056" if tipo == "tecnico" else "REQ-RPT-047", actual == ac1_hashes.get(key), f"021-AC1 {key}: baseline Markdown and HTML sha256")
     default_line, default_number, default_band = "#16201c", "#6a756f", "#eef1ef"
     for name, palette in ACCENTS.items():
         line, number, band = palette or (None, None, None)
@@ -117,7 +117,7 @@ def check_render_baselines(ok) -> None:
            and f"sha256-{DOWNLOAD_CSS_HASHES[name]}" in html_doc,
            f"accent {name} maps to its fixed class, CSS variant and matching CSP hash")
     ok("REQ-RPT-054", CSS_MAX_BYTES == 122000, f"el tope de CSS por página servida queda fijado aquí una vez ({CSS_MAX_BYTES}); cada vista se comprueba por separado (062a, D-7 de la 063b)")
-    ok("REQ-RPT-100", "".join(text for _, text in _chrome._PARTS) == CSS
+    ok("REQ-RPT-007", "".join(text for _, text in _chrome._PARTS) == CSS
        and {view for view, _ in _chrome._PARTS} == {"base", "detail", "report", "analysis", "kb", "plantillas", "library"}
        and all(_chrome.VIEW_CSS[view] == "".join(text for part, text in _chrome._PARTS if part in _chrome.VIEW_PARTS[view])
                and len(_chrome.VIEW_CSS[view].encode()) <= CSS_MAX_BYTES for view in _chrome.VIEW_PARTS)

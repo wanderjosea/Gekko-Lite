@@ -233,23 +233,23 @@ def selftest_spec062b_web(ok, tmp: Path) -> None:
     # ---- T6: la barra de formato, marcado del servidor (REQ-RPT-103)
     st11, _, prev11 = request(md_ctx, "/w/mdw/reporte", "tipo=md&idioma=es")
     bars = re.findall(r'<div class="md-bar" role="toolbar" aria-label="Formato de ([^"]*)" data-md-bar hidden>.*?<textarea form="borrador" name="([^"]+)"', prev11, re.S)
-    ok("REQ-RPT-103", st11 == 200 and len(bars) == 5 and {k for _, k in bars} == {"resumen", "alcance", "metodologia", "limitaciones", "recomendaciones"}
+    ok("UI", st11 == 200 and len(bars) == 5 and {k for _, k in bars} == {"resumen", "alcance", "metodologia", "limitaciones", "recomendaciones"}
            and "x_tabla" not in {k for _, k in bars},
        "la barra va `hidden` sobre cada fila de prosa con `markdown` y sobre ninguna más: ni en la fila `cuadro` ni en `ONE_LINE`")
-    ok("REQ-RPT-103", all(prev11.count(f'<button type="button" class="secondary" data-antes="{esc(a)}" data-despues="{esc(d)}">{lbl}</button>') == 5 for lbl, a, d in MD_BAR_BUTTONS)
+    ok("REQ-RPT-102", all(prev11.count(f'<button type="button" class="secondary" data-antes="{esc(a)}" data-despues="{esc(d)}">{lbl}</button>') == 5 for lbl, a, d in MD_BAR_BUTTONS)
            and prev11.count('<span class="md-cap"><select aria-label="Captura a citar">') == 5 and prev11.count('class="secondary" data-usa-select') == 5
            and all(prev11.count(f'<option value="{sh}">Captura {n}</option>') == 5 for n, sh in enumerate((sha_pro, sha_both, other.sha256), 1))
            and all(SHA_RE.fullmatch(v) for m in re.finditer(r'<select aria-label="Captura a citar">(.*?)</select>', prev11, re.S) for v in re.findall(r'<option value="([^"]+)">', m.group(1)))
            and all(len(re.findall(r'<option ', m.group(1))) == 3 for m in re.finditer(r'<select aria-label="Captura a citar">(.*?)</select>', prev11, re.S)),
        "los botones llevan `data-antes`/`data-despues` de las constantes del módulo, y con galería viva el `<select>` del servidor con «Captura N» y valores sha256 validados")
     form_str = re.search(r'<form id="borrador".*?</form>', prev11, re.S).group(0)
-    ok("REQ-RPT-103", "<select" not in form_str and all(m.group(0) == '<select aria-label="Captura a citar">' for m in re.finditer(r'<select[^>]*>', prev11)),
+    ok("REQ-RPT-102", "<select" not in form_str and all(m.group(0) == '<select aria-label="Captura a citar">' for m in re.finditer(r'<select[^>]*>', prev11)),
        "el `<select>` no tiene `name` ni `form`: no se envía, no aparece dentro de #borrador y no ensucia el borrador")
     _, _, prev_plain = request(ctx, "/w/mdw/reporte", "tipo=tecnico&idioma=es")
     editar = request(md_ctx, "/w/mdw/f/1", "editar=1")
-    ok("REQ-RPT-103", '<div class="md-bar"' not in prev_plain and '<div class="md-bar"' not in editar[2] and not markup_problems(prev11, script=True),  # la marca buscada es el div: `PAGE_JS` menciona `data-md-bar` en su texto
+    ok("UI", '<div class="md-bar"' not in prev_plain and '<div class="md-bar"' not in editar[2] and not markup_problems(prev11, script=True),  # la marca buscada es el div: `PAGE_JS` menciona `data-md-bar` en su texto
        "sin la clave `markdown` no hay barra, y tampoco en el `?editar=1` del hallazgo; la página con barra sigue limpia de `markup_problems`")
-    ok("REQ-RPT-103", MD_BAR_CSS in VIEW_CSS["report"] and not any(MD_BAR_CSS in VIEW_CSS[v] for v in ("base", "analysis", "kb"))
+    ok("UI", MD_BAR_CSS in VIEW_CSS["report"] and not any(MD_BAR_CSS in VIEW_CSS[v] for v in ("base", "analysis", "kb"))
            and all(len(c) <= CSS_MAX_BYTES for c in VIEW_CSS.values()),
        f"`MD_BAR_CSS` ({len(MD_BAR_CSS)} B) es trozo `report` y deja todas las vistas bajo CSS_MAX_BYTES ({max(len(c) for c in VIEW_CSS.values())} B la mayor)")
     # fix equipo Fixes (barra): the handler runs under node with a stub DOM; the `<select>` has no form, so its `input` never moves the row's chip (O2) and «Captura» goes after the selection without replacing it (O3)
@@ -267,7 +267,7 @@ def selftest_spec062b_web(ok, tmp: Path) -> None:
               "L.click.forEach(g=>g({target:{closest:s=>s==='[data-md-bar] button'?button:null}}));"
               "console.log(JSON.stringify([afterSelect,area.value,spare.h]))")
     ran_bar = subprocess.run(["node", "-e", bar_js], capture_output=True, text=True, timeout=60)
-    ok("REQ-RPT-103", ran_bar.returncode == 0 and json.loads(ran_bar.stdout) == [True, "abc XYZ" + cita[0] + sha_x + cita[1] + " def", False],
+    ok("UI", ran_bar.returncode == 0 and json.loads(ran_bar.stdout) == [True, "abc XYZ" + cita[0] + sha_x + cita[1] + " def", False],
        f"bajo node con DOM simulado: cambiar el `<select>` (sin form) deja oculta la ficha «En edición» de la fila, y «Captura» con «XYZ» seleccionado lo conserva y pone la cita detrás (la ficha sí se muestra) [{ran_bar.stdout.strip()[:120]}{ran_bar.stderr.strip()[:200]}]")
 
 

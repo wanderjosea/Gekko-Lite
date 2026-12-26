@@ -279,10 +279,10 @@ def selftest_spec063a_web(ok, tmp: Path) -> None:
         st_rev, _, body_rev = request(ctx_sin63, "/w/pinn/reporte", "tipo=tecnico&idioma=es")
         ok("REQ-RPT-105", st_rev == 200 and VERSION_CHIP in body_rev and "No disponible" not in body_rev,
            "al volver el archivo a la biblioteca, se sirve con la copia y el distintivo")
-        ok("REQ-RPT-057", st_rev == 200 and body_rev.count("tipo=tecnico&") >= 1 and f'tecnico-{sha_vieja63}' not in re.search(r'<span>Formato</span>.*?</div></div>', body_rev, re.S).group(0),
+        ok("REQ-RPT-105", st_rev == 200 and body_rev.count("tipo=tecnico&") >= 1 and f'tecnico-{sha_vieja63}' not in re.search(r'<span>Formato</span>.*?</div></div>', body_rev, re.S).group(0),
            "CA6: las opciones del selector «Formato» son sólo las de la biblioteca; ninguna es la copia fijada")
         st_copia, _, body_copia = request(ctx_sin63, "/w/pinn4/reporte", f"tipo=tecnico-{sha_vieja63}&idioma=es")
-        ok("REQ-RPT-057", st_copia == 200 and "No disponible" not in body_copia and "El borrador no es válido" not in body_copia,
+        ok("REQ-RPT-105", st_copia == 200 and "No disponible" not in body_copia and "El borrador no es válido" not in body_copia,
            "?tipo=tecnico-<sha> no abre la copia: cae a Técnico como hoy un nombre que no está")
     finally:
         os.environ["XDG_CONFIG_HOME"] = outer_xdg63
@@ -321,7 +321,7 @@ def selftest_spec063a_web(ok, tmp: Path) -> None:
     ok("REQ-RPT-052", all(cent63 not in hoja for hoja in hojas_prop + [estilo_impr]) and cent63 not in cabeceras63
            and " style=" not in prev_prop and " style=" not in body_impr,
        "la centinela de `etiqueta`, `textos` y el borrador no aparece en ningún `<style>` ni en ninguna cabecera, y no hay ningún `style=`")
-    ok("REQ-RPT-100", len(re.findall(r"<style>", prev63)) == 1, "sin `colores` no hay segundo `<style>` (la página de `corre` sigue con uno)")
+    ok("UI", len(re.findall(r"<style>", prev63)) == 1, "sin `colores` no hay segundo `<style>` (la página de `corre` sigue con uno)")
 
     def reglas_var(css: str) -> list[tuple[str, str]]:
         reglas = []

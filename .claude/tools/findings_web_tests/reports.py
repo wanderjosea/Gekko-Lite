@@ -79,7 +79,7 @@ def selftest_reports(ok, tmp: Path) -> None:
     # ---- REQ-RPT-045: the type and the language choose a projection of `included`, nothing else
     default_page, unknown_page = page_of()[2].decode(), request("/w/wsname19b/reporte", "tipo=otro&idioma=xx&all=1&estado=hypothesis")[2].decode()
     exec_page = page_of("ejecutivo")[2].decode()
-    ok("REQ-RPT-045", all("2 hallazgos incluidos de 3" in p and "F-A" in p and "F-C" not in p.split("Procedencia")[-1].split("<article")[-1]
+    ok("REQ-RPT-021", all("2 hallazgos incluidos de 3" in p and "F-A" in p and "F-C" not in p.split("Procedencia")[-1].split("<article")[-1]
                           for p in (default_page, unknown_page, exec_page))
        and "tipo=tecnico" in unknown_page and re.search(r'<a href="/w/wsname19b/reporte\?tipo=ejecutivo[^"]*" aria-current="true">', exec_page) and not re.search(r'<a href="/w/wsname19b/reporte\?tipo=tecnico[^"]*" aria-current', exec_page),
        "the report page offers Technical (default) and Executive; unknown parameters fall back and no option adds a state or drops a corroborated finding")
@@ -106,7 +106,7 @@ def selftest_reports(ok, tmp: Path) -> None:
     no_pin_ok = request("/w/wsname19b/reporte.md", no_pin_link, use=template_ctx)[0]
     pin_old = request("/w/wsname19b/reporte.md", valid_link.rsplit("&plantilla=", 1)[0] + "&plantilla=" + "0" * 64, use=template_ctx)[0]
     unknown_download = request("/w/wsname19b/reporte.md", urlencode({"tipo": "desconocido", "ledger": read_ledger(root, "wsname19b").digest}), use=template_ctx)[0]
-    ok("REQ-RPT-057", [key for key, _ in selector] == ["tecnico", "ejecutivo", "prueba"]
+    ok("REQ-RPT-050", [key for key, _ in selector] == ["tecnico", "ejecutivo", "prueba"]
        and "Prueba segura" in template_page and "rota.json" in template_page
        and f"Plantilla SHA-256: <code>{template_sha}</code>" in template_page
        and "plantilla=" + template_sha in template_page and pin_ok == no_pin_ok == 200 and pin_old == 409 and unknown_download == 404,
@@ -116,7 +116,7 @@ def selftest_reports(ok, tmp: Path) -> None:
     (only_custom_dir / "ejecutivo.json").write_bytes((TEMPLATES_DIR / "ejecutivo.json").read_bytes())
     missing_ctx = dataclasses.replace(ctx, templates=only_custom_dir)
     missing_page_response = request("/w/wsname19b/reporte", use=missing_ctx)
-    ok("REQ-RPT-057", missing_page_response[0] == 200
+    ok("REQ-RPT-021", missing_page_response[0] == 200
        and b"falta la plantilla incorporada tecnico.json" in missing_page_response[2]
        and b'class="paper"' not in missing_page_response[2]
        and b'reporte.md?' not in missing_page_response[2] and b'action="/w/wsname19b/reporte/borrador"' not in missing_page_response[2],
@@ -142,7 +142,7 @@ def selftest_reports(ok, tmp: Path) -> None:
         html = request(f"/w/{ws}/reporte", query, use=use)[2].decode()
         fields = form_with(html, "/reporte/borrador")["fields"]
         return fields["tipo"], fields["idioma"], fields.get("resumen")
-    ok("REQ-RPT-045", reopened("wsname19b") == ("prueba", "es", "CUSTOM-DRAFT")
+    ok("UI", reopened("wsname19b") == ("prueba", "es", "CUSTOM-DRAFT")
        and reopened("wsname19b", "idioma=en") == ("prueba", "en", "CUSTOM-DRAFT")
        and reopened("wsname19b", "tipo=ejecutivo")[:2] == ("ejecutivo", "en")
        and reopened("other")[:2] == reopened("wsname19b", use=missing_exec_ctx)[:2] == ("tecnico", "en"),
@@ -183,7 +183,7 @@ def selftest_reports(ok, tmp: Path) -> None:
        and sha_of(drafts_dir / "tecnico.json") == first_sha and read_draft(ws_dir, "ejecutivo")[0] == {"resumen": "E"},
        "a stale expectation refuses without writing and saving one type leaves the other byte for byte")
     os.utime(drafts_dir / "tecnico.json", (1_700_000_000, 1_700_000_000))
-    ok("REQ-RPT-045", reopened("wsname19b", use=ctx) == ("ejecutivo", "en", "E")
+    ok("UI", reopened("wsname19b", use=ctx) == ("ejecutivo", "en", "E")
        and save_draft_web("tecnico", {"resumen": "preview"}, "previsualizar")[0] == 200
        and reopened("wsname19b", use=ctx) == ("ejecutivo", "en", "E"),
        "the newest available legacy draft wins; previewing another template does not switch it")
@@ -350,7 +350,7 @@ def selftest_reports(ok, tmp: Path) -> None:
        f"the downloads (two types, two languages; the print view equals the .html byte for byte) exist, the .md is byte for byte the web projection and `findings.py render --tipo --borrador`, "
        f"and the page lists the sha256 of ledger, draft, .md and .html (problems: {mismatches})")
     tech_md = request("/w/wsname19b/reporte.md", urlencode({"tipo": "tecnico", "idioma": "es", "ledger": ledger.digest, "borrador": read_draft(ws_dir, "tecnico")[1]}))[2].decode()
-    ok("REQ-RPT-046", tech_md.startswith("`CONFIDENCIAL · BORRADOR`\n\n`INFORME TÉCNICO / wsname19b`\n\n# `Informe 19b`\n") and "- **Preparado para:** `acme-codename`" in tech_md
+    ok("UI", tech_md.startswith("`CONFIDENCIAL · BORRADOR`\n\n`INFORME TÉCNICO / wsname19b`\n\n# `Informe 19b`\n") and "- **Preparado para:** `acme-codename`" in tech_md
        and tech_md.index("## 01 Resumen ejecutivo") < tech_md.index("ALCANCE-D") < tech_md.index("## 03 Metodología") < tech_md.index("## 05 Hallazgos")
        < tech_md.index("## 06 Recomendaciones") < tech_md.index("RECO-D") and "- **Severidad:** `Alta` · **Estado:** `Confirmado`" in tech_md,
        "the downloaded Technical report opens with the cover, numbers the draft's sections around the localized findings and ends with its recommendations")
@@ -483,8 +483,8 @@ def selftest_reports(ok, tmp: Path) -> None:
        and all(not markup_problems(p, script=i >= 1) and not re.search(r"https?://", p) for i, p in enumerate(pages)) and "--logo:url(" in CSS and ".brand .brand-logo" in CSS,
        "the sidebar draws the kit's logo (open) or isotype (folded) from the CSS; no «G», no external resource, no script but the pinned one on the interactive pages")
     sub_form = "".join(_rviews.draft_form(Ctx(root, 4999, True), "ws", "ejecutivo", "es", {"cliente": "Cliente textarea"}, "x"))
-    ok("REQ-RPT-017", sub_form.count("Contenido editorial") == 1, "the «Contenido editorial» panel shows even when an input value contains the word textarea (spec 028: was «Contenido editable»)")
-    ok("REQ-RPT-017", short_date("2026-11-17T10:00:00Z") == "17 nov. 2026"
+    ok("UI", sub_form.count("Contenido editorial") == 1, "the «Contenido editorial» panel shows even when an input value contains the word textarea (spec 028: was «Contenido editable»)")
+    ok("UI", short_date("2026-11-17T10:00:00Z") == "17 nov. 2026"
        and all(short_date(v) == dash(v) for v in ("2026-02-31", "0000-01-00", "2026-11-17<script>x</script>", "２０２６-１１-１７", None, {}, 7)),
        "short_date shows only a real ISO date (optionally with time); anything else falls back to the escaped dash() text")
     fonts = re.findall(r'@font-face\{font-family:"([^"]+)";src:url\("data:font/woff2;base64,([A-Za-z0-9+/=]+)"\)', CSS)

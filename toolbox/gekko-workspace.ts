@@ -2,7 +2,7 @@
 // sesión tmux) vive aquí como funciones puras con E/S inyectada; abajo, un CLI mínimo que usa tools/pi-hitl.sh.
 // Sin imports de Pi ni de typebox: lo importan shell-session.ts y el selftest.
 import { execFileSync, spawnSync } from "node:child_process";
-import { accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { lookup } from "node:dns/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -503,7 +503,7 @@ export function egressModePath(root: string, ws: string): string {
   return join(root, ".gekko-state", "egress", ws);
 }
 
-function checkStateSubdir(root: string, sub: "egress" | "ovpn" | null, create: boolean): void {
+function checkStateSubdir(root: string, sub: "egress" | "ovpn" | "telegram" | null, create: boolean): void {
   const uid = process.getuid?.();
   const stateDir = join(root, ".gekko-state");
   const dirs = sub === null ? [stateDir] : [stateDir, join(stateDir, sub)];
@@ -586,6 +586,86 @@ export function writeEgressMode(root: string, ws: string, mode: EgressMode): voi
   const path = egressModePath(root, ws);
   checkStateSubdir(root, "egress", true);
   writePrivateRegularFile(path, mode + "\n", "el modo de salida");
+}
+
+// ───────── activación Telegram por workspace (spec 085) ─────────
+// La TUI y el emisor comparten esta resolución: una raíz relativa se interpreta
+// desde el directorio del lanzador y siempre se vuelve canónica antes de tocar flags.
+export function canonicalWorkspaceRoot(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.trim() === "") return;
+  try {
+    const root = realpathSync(resolve(value));
+    return lstatSync(root).isDirectory() ? root : undefined;
+  } catch { return; }
+}
+export function telegramEnabledPath(root: string, ws: string): string {
+  if (!validWorkspaceName(ws)) throw new Error(`nombre de workspace inválido: ${ws}`);
+  return join(root, ".gekko-state", "telegram", ws);
+}
+
+function telegramStateIsPrivate(root: string): boolean {
+  const uid = process.getuid?.();
+  for (const dir of [join(root, ".gekko-state"), join(root, ".gekko-state", "telegram")]) {
+    let fd: number;
+    try { fd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW); }
+    catch { return false; }
+    try {
+      const st = fstatSync(fd);
+      if (!st.isDirectory() || (uid !== undefined && st.uid !== uid) || (st.mode & 0o777) !== 0o700) return false;
+    } finally { closeSync(fd); }
+  }
+  return true;
+}
+
+// Ausente o inseguro equivale a apagado: el emisor no abre el socket para un workspace no habilitado.
+function readTelegramFlag(root: string, ws: string): "on\n" | "off\n" | undefined {
+  try {
+    const path = telegramEnabledPath(root, ws);
+    if (!telegramStateIsPrivate(root)) return;
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile() || (process.getuid?.() !== undefined && st.uid !== process.getuid!()) ||
+        (st.mode & 0o777) !== 0o600 || st.size > 64) return;
+      const value = readFileSync(fd, "utf-8");
+      return value === "on\n" || value === "off\n" ? value : undefined;
+    } finally { closeSync(fd); }
+  } catch { return; }
+}
+export function readTelegramEnabled(root: string, ws: string): boolean {
+  return readTelegramFlag(root, ws) === "on\n";
+}
+
+function fsyncTelegramDirectory(path: string): void {
+  const fd = openSync(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+// Escribe el flag privado por renombre atómico; nunca sustituye un destino existente que no sea archivo regular.
+export function writeTelegramEnabled(root: string, ws: string, enabled: boolean, readBack: (root: string, ws: string) => "on\n" | "off\n" | undefined = readTelegramFlag,
+  rename: (oldPath: string, newPath: string) => void = renameSync, fsyncDirectory: (path: string) => void = fsyncTelegramDirectory): void {
+  if (typeof enabled !== "boolean") throw new Error(`activación Telegram inválida '${String(enabled)}'`);
+  const path = telegramEnabledPath(root, ws);
+  checkStateSubdir(root, "telegram", true);
+  try {
+    const target = lstatSync(path);
+    if (!target.isFile()) throw new Error(`'${path}' no es un archivo regular: no se escribe la activación Telegram`);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT") throw e;
+  }
+  const tmp = `${path}.tmp-${process.pid}-${Math.random().toString(16).slice(2)}`;
+  try {
+    const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    try { fchmodSync(fd, 0o600); writeSync(fd, enabled ? "on\n" : "off\n"); fsyncSync(fd); }
+    finally { closeSync(fd); }
+    rename(tmp, path);
+    fsyncDirectory(dirname(path));
+  } catch (e) {
+    try { unlinkSync(tmp); } catch { /* preserve the original write error */ }
+    throw e;
+  }
+  if (readBack(root, ws) !== (enabled ? "on\n" : "off\n")) throw new Error(`no se pudo verificar la activación Telegram en '${path}'`);
 }
 
 // ───────── red por workspace: VPN (.ovpn) bajo .gekko-state/ovpn/<ws> (spec 053) ─────────
@@ -1195,7 +1275,7 @@ No workspace is set for this session. Do not create engagement directories. If t
 - Mode in force at launch: \`${mode}\`. The result of \`session_new\` ends with \`lugar=os\` or \`lugar=toolbox\`: where that shell was born, and where its commands run.
 - If \`session_new\` fails naming a toolbox state (\`levantando\`, \`caída\`), stop and tell the operator. Do not retry elsewhere and do not move the commands to \`bash\`.
 - In toolbox mode the container sees only the workspace (read-write; \`exec\`, \`scope.txt\` and \`AUTHORIZATION.md\` are read-only there, and \`.pi-sessions\` is empty) and \`.claude/tools\` (read-only): write artifacts, scripts and loot inside the workspace directory.
-- The guard counts this HOST's own addresses as always in scope, not the container's: a payload or listener that names the container's own address (its tun0 or eth0) is blocked as out of scope until the operator adds that address to \`scope.txt\`. Ask the operator.
+- The guard counts as always in scope this HOST's own addresses and, in toolbox mode, the container's own address. This does not change the authorized targets in \`scope.txt\`.
 - In toolbox mode the container's network is filtered from outside and you cannot change it: only the IPv4 addresses and ranges in \`scope.txt\` are reachable. Everything else is dropped, DNS and package mirrors included: name a target by IP, by the name the operator gave it in \`scope.txt\` (\`IP  # name\`, already in \`/etc/hosts\`), or put its vhost in \`/etc/hosts\` yourself, and do not \`apt install\`/\`pip install\`/\`git clone\` from there. The VPN, when there is one, is already up and runs outside your container: do not start \`openvpn\`, and do not try to add routes, interfaces or tunnels (\`ligolo-ng\` will not work); pivot through SOCKS (\`chisel\`, \`ssh -D\`). If something you need is unreachable, stop and tell the operator: only they add a host to \`scope.txt\`.
 - Toolbox network egress has two modes (the operator can switch live in \`/gekko-policy\`; incompatible with VPN): \`scope\` (default, above: only \`scope.txt\`, no DNS/internet) and \`internet\` (public IPv4 and DNS are reachable from toolbox shells, while private/LAN/Tailscale/metadata/bridge ranges stay blocked unless in \`scope.txt\`). Egress mode in force at launch: \`${egress}\`. Mode \`internet\` does NOT widen authorized scope (\`scope.md\`): use domain names and the container's default DNS (do NOT pass literal DNS server IPs like \`@1.1.1.1\` or \`-r 8.8.8.8\` — the guard still blocks literal IPv4s outside \`scope.txt\`).
 - The operator attaches to a toolbox shell with \`docker exec -it ${box} tmux attach -t '=session-name'\` (the \`=\` inside the quotes asks tmux for an exact name match).`;

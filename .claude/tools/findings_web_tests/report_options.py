@@ -101,7 +101,7 @@ def selftest_spec060_web(ok, tmp: Path) -> None:
         # 3. The preview follows the unsent value; printing and downloading use the saved draft (REQ-RPT-095)
         shown_page = req("/w/w060/reporte", "tipo=tecnico&idioma=en")[2].decode()
         hidden_preview = send({"usar_artefactos": "ocultar"}, lang="en")[2].decode()
-        ok("REQ-RPT-095", "ev.txt" in shown_page and "Artifact:" in shown_page
+        ok("REQ-RPT-096", "ev.txt" in shown_page and "Artifact:" in shown_page
            and "ev.txt" not in hidden_preview and "Artifact:" not in hidden_preview and 'aria-pressed="true">Ocultar' in hidden_preview
            and 'name="ocultar_artefactos" value="1"' in hidden_preview
            and not (draft_file / "tecnico.json").exists(),
@@ -113,7 +113,7 @@ def selftest_spec060_web(ok, tmp: Path) -> None:
         base_dl = pins()  # the saved draft without the toggle: the byte baseline of today
         hidden_save = send({"accion": "guardar", "resumen": "Resumen 060", "ocultar_artefactos": "1"}, lang="en")[0]
         hidden_saved = json.loads((draft_file / "tecnico.json").read_bytes()).get("ocultar_artefactos")
-        ok("REQ-RPT-095", base_save == 303 and base_keyless and hidden_save == 303 and hidden_saved is True,
+        ok("REQ-RPT-096", base_save == 303 and base_keyless and hidden_save == 303 and hidden_saved is True,
            "guardar persists ocultar_artefactos only when hidden (a showing save writes no key, byte-for-byte today's draft)")
         hidden_dl = pins()
         cli60 = subprocess.run([sys.executable, "-I", str(HERE / "findings.py"), "render", "--ledger", str(ws / "findings.jsonl"),
@@ -126,7 +126,7 @@ def selftest_spec060_web(ok, tmp: Path) -> None:
            "with the saved toggle hidden, .md, .html, .imprimir and the CLI .md carry neither the Artifact label nor the path, differ from the baseline and leave findings.jsonl intact (REQ-LED-012 untouched)")
 
         # 5. Back to showing: byte-for-byte identical to the baseline; the drawer never lists artifacts (REQ-RPT-096)
-        ok("REQ-RPT-095", send({"accion": "guardar", "resumen": "Resumen 060", "ocultar_artefactos": "0"}, lang="en")[0] == 303
+        ok("REQ-RPT-096", send({"accion": "guardar", "resumen": "Resumen 060", "ocultar_artefactos": "0"}, lang="en")[0] == 303
            and b'"ocultar_artefactos"' not in (draft_file / "tecnico.json").read_bytes(),
            "mostrar saves with no key (the showing draft is today's bytes)")
         shown_dl = pins()
@@ -140,7 +140,7 @@ def selftest_spec060_web(ok, tmp: Path) -> None:
         page_a, fields_a = draft_fields()
         post("/w/w060/reporte/borrador", {**fields_a, "accion": "guardar", "resumen": "v1"})
         stale_out = post("/w/w060/reporte/borrador", {**fields_a, "accion": "guardar", "resumen": "v2", "ocultar_artefactos": "1"})[2].decode()
-        ok("REQ-RPT-095", send({"accion": "guardar", "ocultar_artefactos": "2"}, lang="en")[0] == 422
+        ok("REQ-RPT-096", send({"accion": "guardar", "ocultar_artefactos": "2"}, lang="en")[0] == 422
            and send({"usar_artefactos": "quizá"}, lang="en")[0] == 422
            and "No se guardó nada." in send({"accion": "guardar", "ocultar_artefactos": "2"}, lang="en")[2].decode()
            and send({"usar_papel": "a4", "usar_artefactos": "ocultar"}, lang="en")[0] == 400
@@ -255,7 +255,7 @@ def selftest_spec061_web(ok, tmp: Path) -> None:
 
         # 3. Preview follows the unsent value: sheet with empty span, slot «Sin logo», chip «Sin logo», Autor untouched, nothing saved (REQ-RPT-097)
         hidden_preview = send({"usar_logo": "ocultar"})[2].decode()
-        ok("REQ-RPT-097", head_hidden in hidden_preview and head_claro not in hidden_preview and claro not in hidden_preview.split('<div class="preview', 1)[1].split('</section>', 1)[0]
+        ok("REQ-RPT-098", head_hidden in hidden_preview and head_claro not in hidden_preview and claro not in hidden_preview.split('<div class="preview', 1)[1].split('</section>', 1)[0]
            and 'name="usar_logo" value="mostrar"' in hidden_preview and '<input type="hidden" name="ocultar_logo" value="1"' in hidden_preview
            and '<span class="id-empty">Sin logo</span>' in hidden_preview and re.search(r'id="identidad-p"[^>]*>.*?<span class="chip">([^<]+)</span>', hidden_preview, re.S)[1] == "Sin logo"
            and "Security team" in hidden_preview and "Prepared by" in hidden_preview
@@ -319,7 +319,7 @@ def selftest_spec061_web(ok, tmp: Path) -> None:
         (brand_root() / "gekko" / "marcas" / f"{id_61}.json").unlink()
         gone_page = req("/w/w061/reporte", "tipo=tecnico&idioma=en")[2].decode()
         gone_dl = req("/w/w061/reporte.html", urlencode({**pinquery(), "logo": id_61}))
-        ok("REQ-RPT-097", 'La marca elegida ya no existe o no es válida: la página muestra «Sin logo» y las descargas darán 409' in gone_page
+        ok("REQ-RPT-058", 'La marca elegida ya no existe o no es válida: la página muestra «Sin logo» y las descargas darán 409' in gone_page
            and gone_dl[0] == 409 and gone_dl[2] == "La marca elegida ya no existe".encode(),
            "with the brand deleted and the logo hidden, the page notice says «Sin logo» (not Gekko) while keeping the 409 warning, and the download still answers 409 «La marca elegida ya no existe»")
         (ws / ".gekko-web" / "marca-elegida").unlink()
@@ -330,7 +330,7 @@ def selftest_spec061_web(ok, tmp: Path) -> None:
         page_vis, fields_vis = draft_fields()
         assert send({"accion": "guardar", "resumen": "v1", "ocultar_logo": "1"})[0] == 303
         stale_out = post("/w/w061/reporte/borrador", {**fields_vis, "accion": "guardar", "resumen": "v2"})[2].decode()
-        ok("REQ-RPT-097", send({"usar_logo": "vaya"})[0] == 422 and "No se guardó nada." in send({"usar_logo": "vaya"})[2].decode()
+        ok("REQ-RPT-098", send({"usar_logo": "vaya"})[0] == 422 and "No se guardó nada." in send({"usar_logo": "vaya"})[2].decode()
            and send({"accion": "guardar", "ocultar_logo": "2"})[0] == 422
            and send({"usar_papel": "a4", "usar_logo": "ocultar"})[0] == 400
            and "Logo guardado vigente: oculto" in stale_out

@@ -1,4 +1,12 @@
-import { tmuxCommand, parseExecMode, ledgerCliOnly, writeExecMode, toolboxName, netName, opName, egressEntries, egressScopeUpdate, scopeName, scopePairs, hostsUpdate, validWorkspaceName, parseIpAddr, hostHasTmux } from "./gekko-workspace.ts";
+import { tmuxCommand, parseExecMode, ledgerCliOnly, writeExecMode, toolboxName, netName, opName, egressEntries, egressScopeUpdate, scopeName, scopePairs, hostsUpdate, validWorkspaceName, parseIpAddr, hostHasTmux, canonicalWorkspaceRoot, readTelegramEnabled, writeTelegramEnabled } from "./gekko-workspace.ts";
+import { emitNotifyEvent, ensureNotifier, probeNotifier } from "./gekko-notify.ts";
+import { operatorConfirm, startApprovalServer, type OpenPrompt, type PromptMeta } from "./gekko-telegram-approval.ts";
+
+export type TelegramNotifier = {
+  probe: () => Promise<{ configured: boolean; running: boolean }>;
+  ensure: (input: { root: string; ws: string }) => Promise<{ ok: boolean }>;
+};
+const productionTelegramNotifier: TelegramNotifier = Object.freeze({ probe: probeNotifier, ensure: ensureNotifier });
 import { scopeWildcard, egressRules, rulesetValid, parseEgressMode, readEgressMode, writeEgressMode, readWorkspaceNetwork, readWorkspaceOvpn, parsePublicDns, resolvUpdate, type EgressMode } from "./gekko-workspace.ts";
 /**
  * gekko-guard — governance model-facing para el agente Pi, como hook de tools.
@@ -57,19 +65,27 @@ import {
   newActivity, onToolStart, onToolEnd, projectActivity,
   newKbLog, recordKb, recordKbFromCommand, kbSummary,
   pruneClosedShells, liveShellAlive, nextShellState,
-  panelDetailLines, policyRows, viewRows, policyOverlayBody, toggleTechnique, kbViewLines, auditLine, mimicryNote, MIMICRY_MARK, oneLine,
+  panelDetailLines, policyRows, viewRows, policyOverlayBody, toggleTechnique, kbViewLines, auditLine, mimicryNote, MIMICRY_MARK, oneLine, POLICY_TECHNIQUES, policyChecked,
   currentDuration, nextDuration, policyMinsFromEnv, resetPolicyDuration,
   panelTick, buildPanelState, readCompactionEnabled, parseShortstat, renderBar, parseFindingSummary, type FindingSummary, type PanelState, type PanelIo,
   DEFAULT_APPEARANCE, APPEARANCE_CHOICES, APPEARANCE_KEYS, validateAppearancePrefs, parseAppearancePrefs, mergeAppearancePrefs,
   filterAppearanceFields, extractContainerNetIps, renderRail, resolveTheme, handleKey, parseUi, serializeUi,
   renderShortcutsBar, renderPanelFocusBar, renderSummaryOverlay, renderPreferencesOverlay, renderPolicyOverlay, OPERATOR_OVERLAY_WIDTH, styleOverlayBox,
   tmuxConsoleStyle,
-  type AppearancePrefs, type PanelIndicators, type PanelUi,
+  type AppearancePrefs, type PanelIndicators, type PanelUi, type TelegramState,
   runtime, type Mode, type PanelDetail, type ChangeClass, type GuardHealth, type Probe, type AliveResult,
   execRow, execConfirmLines, execStepKey, execStateAtLoad, containerIdentityVerdict, CONTAINER_ID_RE,
   egressRow, egressConfirmLines,
   type ExecAction, type ExecConfirmInput, type ExecInput, type ExecMode, type ShellPlace, type EgressConfirmInput,
 } from "./gekko-panel.ts";
+
+// The remote channel must use the exact duration parser that initializes currentDuration.
+// Normalize only leading zeroes to distinguish its fallback (60) from an explicit valid value.
+export function remoteDurationValid(raw: string | undefined): boolean {
+  if (raw === undefined) return true;
+  const parsed = policyMinsFromEnv(raw);
+  return raw.trim().replace(/^0+(?=\d)/, "") === String(parsed);
+}
 
 // ───────── FIREWALL: mirror de .claude/tools/sanitize_target_content.py ─────────
 // shortcut: mantener en sync con el Python canónico (ambos tienen selftest); migrar a
@@ -2163,7 +2179,7 @@ export function coordPathViolations(guardSrc: string, coordSrc: string): string[
   return out;
 }
 
-export default function gekkoGuard(pi: ExtensionAPI) {
+export function createGekkoGuard(pi: ExtensionAPI, telegramNotifier: TelegramNotifier = productionTelegramNotifier) {
   const scopePath = process.env.GEKKO_SCOPE ?? "scope.txt";
   let scopeMtime = 0;
   try { scopeMtime = statSync(scopePath).mtimeMs; } catch { /* keep 0 */ }
@@ -2222,6 +2238,49 @@ export default function gekkoGuard(pi: ExtensionAPI) {
   let gitBusy = false, gitAt = 0;
   let socks5Val: "activo" | "inactivo" | null = null, socks5Busy = false, socks5At = 0;
   let pdfVal: "listo" | "no instalado" | "sin podman" | null = null, pdfBusy = false, pdfAt = 0;
+  let telegramProbe = { configured: false, running: false }, telegramProbeBusy = false, telegramProbeAt = 0, telegramProbeQueued = false;
+  const telegramProbeCallbacks = new Set<() => void>();
+  const telegramRoot = () => canonicalWorkspaceRoot(process.env.GEKKO_WS_ROOT || fileURLToPath(new URL("..", import.meta.url)));
+  const telegramIndicator = (ws: ReturnType<typeof activeWorkspace>): TelegramState => {
+    const root = telegramRoot();
+    if (!telegramProbe.configured) return "sin configurar";
+    if (!root || !ws || !readTelegramEnabled(root, ws.name)) return "desactivado";
+    return telegramProbe.running ? "activo" : "caído";
+  };
+  function refreshTelegramProbe(force = false, changed?: () => void): void {
+    if (changed) telegramProbeCallbacks.add(changed);
+    const now = Date.now();
+    if (telegramProbeBusy) { if (force) telegramProbeQueued = true; return; }
+    if (!force && now - telegramProbeAt < 3000) return;
+    telegramProbeBusy = true; telegramProbeAt = now;
+    const repaint = () => {
+      const callbacks = [...telegramProbeCallbacks];
+      if (!telegramProbeQueued) telegramProbeCallbacks.clear();
+      for (const callback of callbacks) callback();
+    };
+    void telegramNotifier.probe().then((next) => {
+      const prior = telegramProbe;
+      telegramProbe = { configured: next.configured === true, running: next.running === true };
+      if (prior.configured !== telegramProbe.configured || prior.running !== telegramProbe.running) refreshAfterAsync();
+      repaint();
+    }, () => {
+      const prior = telegramProbe;
+      telegramProbe = { configured: prior.configured, running: false };
+      if (prior.running) refreshAfterAsync();
+      repaint();
+    }).finally(() => {
+      telegramProbeBusy = false;
+      if (telegramProbeQueued) { telegramProbeQueued = false; refreshTelegramProbe(true); }
+    });
+  }
+  function ensureTelegram(source: "activation" | "session_start", ws: NonNullable<ReturnType<typeof activeWorkspace>>, changed?: () => void, failed?: () => void): void {
+    const root = telegramRoot();
+    if (!root) { audit("tui", "rechazado", "telegram", `${source}: raíz de workspace inválida`); failed?.(); return; }
+    void telegramNotifier.ensure({ root, ws: ws.name }).then((result) => {
+      if (!result.ok) { audit("tui", "rechazado", "telegram", `${source}: notificador no disponible`); failed?.(); }
+      refreshTelegramProbe(true, changed);
+    }, () => { audit("tui", "rechazado", "telegram", `${source}: notificador no disponible`); failed?.(); refreshTelegramProbe(true, changed); });
+  }
   const socks5Port = (): number => {
     const n = Number(process.env.GEKKO_OP_SOCKS_PORT ?? 1080);
     return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 1080;
@@ -2390,7 +2449,7 @@ export default function gekkoGuard(pi: ExtensionAPI) {
           try { roles[t] = ctx.ui.theme.getFgAnsi(t); } catch { /* token missing in this theme → fallback palette */ }
         }
         const ap = activeAppearance.theme === "Claro" ? "light" : activeAppearance.theme === "Violeta" ? "violet" : activeAppearance.theme === "Oscuro" ? "dark"
-          : (/light/i.test(String(ctx.ui.theme.name ?? "")) ? "light" : "dark");
+          : (/light/i.test(String(ctx.ui.theme?.name ?? "")) ? "light" : "dark");
         return { appearance: ap, noColor: !!process.env.NO_COLOR || activeAppearance.theme === "Sin color", roles };
       },
       workspace: () => { const w = process.env.GEKKO_WORKSPACE?.trim(); return w && w !== "none" ? w : null; },
@@ -2408,6 +2467,7 @@ export default function gekkoGuard(pi: ExtensionAPI) {
           vpnConfigured,
           socks5: socks5Val,
           socks5Port: socks5Port(),
+          telegram: telegramIndicator(ws),
           pdf: pdfVal,
         };
       },
@@ -2622,10 +2682,10 @@ export default function gekkoGuard(pi: ExtensionAPI) {
   // Spec 008: republish panel.json every 2 s (theme, NO_COLOR, git, ledger, compaction, ctx %). Same shape as
   // refreshShellsLive: TUI only, unref'd, whole body guarded, a stale ctx is dropped (never reused).
   function refreshPanelLive(): void {
-    try {
-      if (!lastCtx?.hasUI) return;
-      publish(lastCtx);
-    } catch { lastCtx = undefined; }
+    if (!lastCtx?.hasUI) return;
+    // The Telegram probe is best-effort telemetry: its fault must not suppress panel publication.
+    try { refreshTelegramProbe(); } catch { /* preserve the live panel context */ }
+    try { publish(lastCtx); } catch { lastCtx = undefined; }
   }
   const panelTimer = setInterval(refreshPanelLive, 2000);
   if (typeof panelTimer.unref === "function") panelTimer.unref();
@@ -2954,7 +3014,57 @@ export default function gekkoGuard(pi: ExtensionAPI) {
     } catch { /* nunca romper pi por la traza */ }
   }
 
-  pi.on("session_start", (_ev, ctx) => {
+  type ApprovalPrompt = { prompt: OpenPrompt; meta: PromptMeta };
+  const approvalPrompts = new Map<string, ApprovalPrompt>();
+  let approvalServer: Awaited<ReturnType<typeof startApprovalServer>> | undefined;
+  let approvalServerEpoch = 0, approvalLifecycle = Promise.resolve();
+  const approvalPanelState = () => process.env.GEKKO_PANEL_STATE;
+  const closeApprovalPrompts = () => {
+    for (const { prompt } of approvalPrompts.values()) prompt.close();
+    approvalPrompts.clear();
+  };
+  const stopApprovalServer = (): Promise<void> => {
+    approvalServerEpoch++;
+    closeApprovalPrompts();
+    approvalLifecycle = approvalLifecycle.then(async () => {
+      const server = approvalServer; approvalServer = undefined;
+      if (server) await server.stop().catch(() => {});
+    });
+    return approvalLifecycle;
+  };
+  const notifyApproval = (kind: "dialog" | "resolved", id: string, meta: PromptMeta) => {
+    const panel = approvalPanelState() ?? "";
+    const launch = /\.([0-9]+)\.json$/.exec(panel)?.[1] ?? process.env.GEKKO_LAUNCH_ID ?? String(process.pid);
+    const ws = process.env.GEKKO_WORKSPACE;
+    if (ws) void emitNotifyEvent({ type: "event", launch, ws, kind, dialog: { id, ...meta } }).catch(() => {});
+  };
+  const startApprovalServerForTui = (ctx: ExtensionContext): Promise<void> => {
+    // Every launch invalidates the preceding endpoint before deciding whether this launch is eligible.
+    const panelState = approvalPanelState(), epoch = ++approvalServerEpoch;
+    closeApprovalPrompts();
+    approvalLifecycle = approvalLifecycle.then(async () => {
+      const prior = approvalServer; approvalServer = undefined;
+      if (prior) await prior.stop().catch(() => {});
+      if (epoch !== approvalServerEpoch || ctx.mode !== "tui" || !panelState) return;
+      try {
+        const server = await startApprovalServer({ panelState, revalidate: (id, technique) => {
+          const open = approvalPrompts.get(id);
+          const liveExec = parseExecMode(process.env.GEKKO_EXEC ?? null);
+          return !!open && open.meta.technique === technique && open.meta.exec === "toolbox" && open.meta.exec === liveExec;
+        } });
+        if (epoch === approvalServerEpoch) approvalServer = server;
+        else await server.stop().catch(() => {});
+      } catch (cause) {
+        // Do not advertise a remote approval path that did not start; the confirmation stays local-only.
+        const code = cause instanceof Error && new Set(["parent_unsafe", "channel_unsafe", "auth_failed", "listen_failed", "rename_failed", "publish_failed", "no_runtime", "path_too_long"]).has(cause.message) ? cause.message : "start_failed";
+        audit("telegram", "servidor_aprobacion_no_disponible", "telegram", `reason=${code}`);
+      }
+    });
+    return approvalLifecycle;
+  };
+  pi.on("session_shutdown", () => { void stopApprovalServer(); });
+  pi.on("session_start", async (_ev, ctx) => {
+    await startApprovalServerForTui(ctx);
     applyConsoleAppearance(ctx);
     lastCtx = ctx;                                // capture a TUI ctx for the live shell refresher
     footerMounted = false;                        // a fresh session/ctx: mount the bar again (setFooter is idempotent)
@@ -2979,8 +3089,59 @@ export default function gekkoGuard(pi: ExtensionAPI) {
     if (runtime.notice && ctx.hasUI) ctx.ui.notify(`GEKKO: ${runtime.notice}`, "warning");
     // El scope (approvedHosts, runtime.scope) NO se re-lee acá: es la línea base aprobada del diff de reloadScope. Re-leerla
     // dejaba entrar sin confirm un host escrito por el modelo antes de un /new o resume (GAP-40).
+    const telegramWorkspace = activeWorkspace(), telegramWorkspaceRoot = telegramRoot();
+    refreshTelegramProbe(true);
+    if (telegramWorkspace && telegramWorkspaceRoot && readTelegramEnabled(telegramWorkspaceRoot, telegramWorkspace.name)) ensureTelegram("session_start", telegramWorkspace);
     render(ctx);
   });
+
+  function openTelegramView(ctx: ExtensionContext): void {
+    const unavailable = "GEKKO: Telegram se activa sólo desde la TUI de Pi.";
+    if (!ctx.hasUI || ctx.mode !== "tui" || typeof (ctx.ui as { custom?: unknown }).custom !== "function") {
+      if (ctx.hasUI && typeof ctx.ui.notify === "function") ctx.ui.notify(unavailable, "warning");
+      else console.error(unavailable);
+      return;
+    }
+    const ws = activeWorkspace();
+    if (ws && !telegramRoot()) ensureTelegram("activation", ws);
+    ctx.ui.custom((tui: { requestRender(): void }, _theme: unknown, _kb: unknown, done: (r: undefined) => void) => {
+      let closed = false, error: string | null = null;
+      const repaint = () => tui.requestRender();
+      refreshTelegramProbe(true, repaint);
+      const lines = (): string[] => {
+        const root = telegramRoot();
+        const state = telegramIndicator(ws);
+        if (!ws) return ["GEKKO · Telegram", "", "No hay un workspace válido: no se puede activar Telegram.", "", "Esc/q: cerrar"];
+        if (!root) return ["GEKKO · Telegram", "", "No se pudo resolver la raíz del workspace: Telegram no se activó.", "", "Esc/q: cerrar"];
+        const enabled = readTelegramEnabled(root, ws.name);
+        if (!telegramProbe.configured && !enabled) return ["GEKKO · Telegram", "", `Workspace: ${ws.name}`, "Estado: sin configurar", "", "Configurá Telegram en una terminal:", "node toolbox/gekko-notify.ts setup", "", "Esc/q: cerrar"];
+        return ["GEKKO · Telegram", "", `Workspace: ${ws.name}`, `Estado: ${state}`, ...(error ? ["", `Error: ${error}`] : []), "", enabled ? "Enter/Espacio: Desactivar" : "Enter/Espacio: Activar", "Esc/q: cerrar"];
+      };
+      return {
+        render(width: number): string[] { return styleOverlayBox(lines(), width, activeAppearance, !!process.env.NO_COLOR); },
+        handleInput(data: string): void {
+          if (closed) return;
+          if (data === "q" || data === "Q" || data === "\x1b" || data === "\x03" || data === "\x04") { closed = true; done(undefined); return; }
+          if (data !== " " && data !== "\r" && data !== "\n") return;
+          const root = telegramRoot();
+          if (!ws || !root) return;
+          const enabled = readTelegramEnabled(root, ws.name);
+          if (!enabled && !telegramProbe.configured) return;
+          try {
+            writeTelegramEnabled(root, ws.name, !enabled);
+            error = null;
+            if (!enabled) ensureTelegram("activation", ws, repaint, () => { error = "No se pudo iniciar el notificador."; repaint(); });
+            refreshTelegramProbe(true, repaint);
+            repaint();
+          } catch (cause) {
+            error = cause instanceof Error && cause.message ? cause.message : "No se pudo guardar la activación de Telegram.";
+            audit("tui", "rechazado", "telegram", "no se pudo guardar la activación");
+            repaint();
+          }
+        },
+      };
+    }, { overlay: true, overlayOptions: { width: 72, minWidth: 48, maxHeight: "92%", anchor: "center" } });
+  }
 
   // Tras una compactación el modelo perdió contexto: repetir una llamada ya hecha es legítimo,
   // no un loop. Se limpian las DOS memorias de loop (racha consecutiva + salidas recientes); los
@@ -3049,6 +3210,14 @@ export default function gekkoGuard(pi: ExtensionAPI) {
   pi.registerShortcut("alt+p", {
     description: "GEKKO: abre la checklist de pre-autorización",
     handler: (ctx) => openPolicyView(ctx),
+  });
+  pi.registerCommand("gekko-telegram", {
+    description: "GEKKO: muestra y activa/desactiva Telegram para este workspace (sólo TUI)",
+    handler: async (_args, ctx) => openTelegramView(ctx),
+  });
+  pi.registerShortcut("alt+t", {
+    description: "GEKKO: abre la activación de Telegram por workspace",
+    handler: (ctx) => openTelegramView(ctx),
   });
   // Operador: modo de ejecución. `off` detiene el contenedor de ESTE workspace y deja el modo en os (AC17). Sólo en la TUI.
   pi.registerCommand("gekko-toolbox", {
@@ -3271,9 +3440,42 @@ export default function gekkoGuard(pi: ExtensionAPI) {
         const adm = admitChange(runtime.mode.effective, hay, runtime.auth, Date.now(), ctx.hasUI, cmd);
         if (adm.action === "block") return deny(adm.reason);        // sin TUI, confirm requerido
         if (adm.action === "confirm") {                             // confirm ⇒ hay TUI (plan §3)
-          const okc = await ctx.ui.confirm(`GEKKO · modo ${runtime.mode.effective.toUpperCase()}`, adm.reason);
-          if (!okc) return deny(`${adm.reason} — operador rechazó`);
-          audit(ev.toolName, "confirmado", adm.cls, cmd);
+          const duration = currentDuration(runtime, process.env.GEKKO_POLICY_MINS);
+          // A malformed environment value must not silently acquire the fallback duration on a remote channel:
+          // preserve the local confirmation, which has no remotely advertised duration to misrepresent.
+          const rawPolicyMins = process.env.GEKKO_POLICY_MINS;
+          const remoteDurationIsValid = remoteDurationValid(rawPolicyMins);
+          const telegramEligible = ctx.mode === "tui" && process.env.GEKKO_EXEC === "toolbox" && approvalServer !== undefined
+            && remoteDurationIsValid && typeof duration === "number" && POLICY_TECHNIQUES.some((technique) => technique.key === adm.cls);
+          if (!telegramEligible) {
+            const okc = await ctx.ui.confirm(`GEKKO · modo ${runtime.mode.effective.toUpperCase()}`, adm.reason);
+            if (!okc) return deny(`${adm.reason} — operador rechazó`);
+            audit(ev.toolName, "confirmado", adm.cls, cmd);
+          } else {
+            const meta: PromptMeta = { technique: adm.cls, duration, exec: "toolbox" };
+            let opened: OpenPrompt | undefined, resolved = false;
+            const resolveNotice = () => {
+              if (!opened || resolved) return;
+              resolved = true; approvalPrompts.delete(opened.id); notifyApproval("resolved", opened.id, meta);
+            };
+            let answer;
+            try {
+              answer = await operatorConfirm(ctx.ui, `GEKKO · modo ${runtime.mode.effective.toUpperCase()}`, adm.reason, meta, {
+                onOpen: (prompt) => { opened = prompt; approvalPrompts.set(prompt.id, { prompt, meta }); notifyApproval("dialog", prompt.id, meta); },
+              });
+            } finally { resolveNotice(); }
+            if (answer.channel === "telegram") {
+              audit("telegram", answer.approved ? "confirmado" : "rechazado", adm.cls,
+                `user=${answer.user ?? ""} scope=${answer.scope} duration=${duration}`);
+            }
+            if (!answer.approved) return deny(`${adm.reason} — operador rechazó`);
+            // Grant-only: toggleTechnique would revoke an existing grant.
+            if (answer.channel === "telegram" && answer.scope === "technique" && !policyChecked(runtime.auth, adm.cls, Date.now())) {
+              runtime.auth = toggleTechnique(runtime.auth, adm.cls, Date.now(), duration);
+              render(ctx);
+            }
+            audit(ev.toolName, answer.channel === "telegram" ? `confirmado:telegram:${answer.scope}` : "confirmado", adm.cls, cmd);
+          }
         } else {
           // auto-aprobado por casilla tildada: NO hubo pregunta ⇒ la traza es la única evidencia
           const cls = classifyChanges(hay);
@@ -3370,6 +3572,8 @@ export default function gekkoGuard(pi: ExtensionAPI) {
     return ev.structuredContent !== undefined && !r.failed ? { content, structuredContent: ev.structuredContent } : { content };
   });
 }
+
+export default function gekkoGuard(pi: ExtensionAPI) { createGekkoGuard(pi); }
 
 // El selftest vive en gekko-guard-selftest.ts; este sigue siendo su punto de entrada.
 if (process.env.GEKKO_GUARD_SELFTEST) void import("./gekko-guard-selftest.ts").then((m) => m.runGuardSelftest());

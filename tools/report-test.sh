@@ -49,7 +49,7 @@ echo "WS $(grep -c '^ok REQ-' "$W/WS.log")"
 check "vista previa aislada y sin ejecutar otras familias" \
   "python3 -I '$REPO/.claude/tools/findings_web_selftest.py' preview > '$W/preview.log' &&
    grep -Fxq 'selftest preview OK' '$W/preview.log' &&
-   grep -q '^ok REQ-RPT-100 ' '$W/preview.log' && ! grep -q '^ok REQ-RPT-001 ' '$W/preview.log'"
+   grep -q '^ok REQ-RPT-107 ' '$W/preview.log' && ! grep -q '^ok REQ-RPT-001 ' '$W/preview.log'"
 
 # comando suelto: serve sobre una raíz temporal y un puerto libre propio (nunca el 4355)
 mkdir -p "$W/root/engagements/demo-ws"

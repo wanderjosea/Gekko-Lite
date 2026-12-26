@@ -146,7 +146,7 @@ def selftest_brand_choice_web(ok, tmp: Path) -> None:
     stale_pin = request("/w/ws-a/reporte.html", urlencode({"tipo": "tecnico", "idioma": "es", "ledger": read_ledger(root, "ws-a").digest,
                                                           "borrador": read_draft(wss["ws-a"], "tecnico")[1], "logo": shown_pin}))
     new_pin = download("ws-a", "html")
-    ok("REQ-RPT-057", all(not any(t in text for t in ("<input", "<form", "<label", "Marca del emisor", "Gekko (por defecto)")) for text in leaving)
+    ok("REQ-RPT-050", all(not any(t in text for t in ("<input", "<form", "<label", "Marca del emisor", "Gekko (por defecto)")) for text in leaving)
        and edited_id == id_a and brand(id_a).sha256 != shown_pin and stale_pin[0] == 409 and "content-disposition" not in stale_pin[1]
        and new_pin[0] == 200 and "content-disposition" in new_pin[1] and brand(id_a).sha256 in page("ws-a")[2],
        "the .html/.imprimir carry no control of the brand; the brand edited after the page was shown makes the pinned download a 409 without a file, and the new pin works")

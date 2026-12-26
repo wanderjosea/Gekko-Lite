@@ -66,17 +66,17 @@ def selftest_remediated_web(ok, tmp: Path) -> None:
        and row_ids(request(ctx, "/w/R/", "status=remediated", extra=SAME_ORIGIN)[2], "R") == [1], "the list has the st-remediated badge and the filter")
     page_rep = request(ctx, "/w/R/reporte", extra=SAME_ORIGIN)[2]
     body_en = report_body_for([r for _, r in read_ledger(root, "R").rows], "en", "tecnico", None, "R")
-    ok("REQ-RPT-046", "Remediated (1)" in body_en and "re-ejecutado tras el parche: 403" in body_en and "Retest" in body_en
+    ok("REQ-LED-011", "Remediated (1)" in body_en and "re-ejecutado tras el parche: 403" in body_en and "Retest" in body_en
        and "<li><b>1</b><span>Remediated</span></li>" in body_en and "OLD-BLOCKER-CANARY" not in body_en and "STALE-NOTE" not in body_en
        and body_en.index("F-4") < body_en.index("F-1"), "the HTML report has the remediated block after the open ones, the count apart and no old blocker or stale note")
     crit_rows = [{"id": "F-1", **base, "severity": "low", "status": "confirmed", "corroboration": "s"},
                  {"id": "F-2", **base, "severity": "critical", "status": "remediated", "corroboration": "s", "retest": "r"}]
-    ok("REQ-RPT-046", '<li class="t-critical"><b>0</b>' in report_body_for(crit_rows, "es", "ejecutivo", None, "R")
+    ok("REQ-LED-011", '<li class="t-critical"><b>0</b>' in report_body_for(crit_rows, "es", "ejecutivo", None, "R")
        and '<li class="t-critical"><b>0</b>' in report_body_for(crit_rows, "en", "tecnico", None, "R"),
        "the HTML severity tiles leave the remediated critical row out")
     ok("REQ-RPT-070", body_limit("/w/C/f/1/comentario", "multipart/form-data; boundary=x") == MULTIPART_BODY,
        "a comment form with images (multipart) gets the multipart body limit")
-    ok("REQ-RPT-046", post(1, "confirmed")[0] == 303 and row_of(1)["retest"] == "re-ejecutado tras el parche: 403"
+    ok("REQ-LED-011", post(1, "confirmed")[0] == 303 and row_of(1)["retest"] == "re-ejecutado tras el parche: 403"
        and "re-ejecutado" not in report_body_for([r for _, r in read_ledger(root, "R").rows], "en", "tecnico", None, "R"),
        "back to confirmed keeps the note in the ledger and the report shows it nowhere")
 

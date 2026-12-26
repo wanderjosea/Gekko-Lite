@@ -222,7 +222,7 @@ def check_template_edits(ok, tmp, ctx, base, post5, ejec) -> None:
        "D-T13-4: los dos .cfg-grid de la lista cuelgan de un .pl-form, el ancestro contenedor `ed` que el editor ya tiene, para que a 390 px pasen a una columna (REQ-RPT-104)")
     ok("REQ-RPT-104", '<span class="chip"></span>' not in cuerpo_l14 and '<span class="chip"></span>' not in cuerpo_edit_sinws,
        'P063B-I-06: los bloques sin texto de estado no dibujan un <span class="chip"> vacío')
-    ok("REQ-RPT-100", "#plantilla label:has(>input[type=checkbox]),#plantilla label:has(>input[type=radio]){display:inline-flex;align-items:center;gap:6px}" in _chrome.PLANTILLAS_CSS
+    ok("UI", "#plantilla label:has(>input[type=checkbox]),#plantilla label:has(>input[type=radio]){display:inline-flex;align-items:center;gap:6px}" in _chrome.PLANTILLAS_CSS
        and len(_chrome.VIEW_CSS["plantillas"].encode()) <= _chrome.CSS_MAX_BYTES,
        "P063B-I-04: la regla de alineación de checkboxes y radios vive en PLANTILLAS_CSS y la vista plantillas servida sigue bajo CSS_MAX_BYTES (medida en tasks.md)")
 

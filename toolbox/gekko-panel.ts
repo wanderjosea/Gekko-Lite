@@ -1326,6 +1326,7 @@ export type AppearanceFooter = "Completo" | "Compacto";
 export type AppearanceTechniques = "Compacto" | "Todas";
 export type AppearanceChanges = "Colapsada" | "Oculta";
 export type AppearanceTmuxStatus = "Visible" | "Oculta";
+export type AppearanceSections = "Planas" | "Cajas";
 export type AppearancePrefs = {
   theme: AppearanceTheme;
   position: AppearancePosition;
@@ -1336,6 +1337,7 @@ export type AppearancePrefs = {
   techniques: AppearanceTechniques;
   changes: AppearanceChanges;
   tmuxStatus: AppearanceTmuxStatus;
+  sections: AppearanceSections;
 };
 export const APPEARANCE_CHOICES: { [K in keyof AppearancePrefs]: readonly AppearancePrefs[K][] } = {
   theme: ["Oscuro", "Claro", "Violeta", "Sin color"],
@@ -1347,6 +1349,7 @@ export const APPEARANCE_CHOICES: { [K in keyof AppearancePrefs]: readonly Appear
   techniques: ["Compacto", "Todas"],
   changes: ["Colapsada", "Oculta"],
   tmuxStatus: ["Visible", "Oculta"],
+  sections: ["Planas", "Cajas"],
 };
 export const DEFAULT_APPEARANCE: AppearancePrefs = {
   theme: "Oscuro",
@@ -1358,6 +1361,7 @@ export const DEFAULT_APPEARANCE: AppearancePrefs = {
   techniques: "Compacto",
   changes: "Colapsada",
   tmuxStatus: "Visible",
+  sections: "Cajas",
 };
 export const APPEARANCE_KEYS = Object.keys(DEFAULT_APPEARANCE) as (keyof AppearancePrefs)[];
 const REQUIRED_APPEARANCE_KEYS = ["theme", "position", "width", "greeting", "separator", "footer"] as const;
@@ -1406,12 +1410,16 @@ export function dockWidthForPreset(cols: number, preset: AppearanceWidth, minCol
   return preset === "Estrecho" ? narrow : preset === "Amplio" ? wide : normal;
 }
 
+export const TELEGRAM_STATES = ["activo", "desactivado", "sin configurar", "caído"] as const;
+export type TelegramState = typeof TELEGRAM_STATES[number];
+export const isTelegramState = (value: unknown): value is TelegramState => typeof value === "string" && (TELEGRAM_STATES as readonly string[]).includes(value);
 export type PanelIndicators = {
   toolboxIp?: string | null;
   vpnIp?: string | null;
   vpnConfigured?: boolean;
   socks5?: "activo" | "inactivo" | null;
   socks5Port?: number | null;
+  telegram?: TelegramState;
   pdf?: "listo" | "no instalado" | "sin podman" | null;
 };
 const IPV4_TXT_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
@@ -1560,6 +1568,11 @@ export function buildPanelState(rt: PanelRuntime, x: PanelExtras, now: number): 
       const port = Number.isInteger(ind.socks5Port) && ind.socks5Port! > 0 && ind.socks5Port! <= 65535 ? `:${ind.socks5Port}` : "";
       indGuardRows.push(row(ind.socks5 === "activo" ? "●" : "·", ind.socks5 === "activo" ? "ok" : "dim", "socks5", ind.socks5 === "activo" ? `activo${port}` : "inactivo"));
     }
+    if (isTelegramState(ind.telegram)) {
+      const role = ind.telegram === "activo" ? "ok" : ind.telegram === "caído" ? "danger" : ind.telegram === "sin configurar" ? "warn" : "dim";
+      const glyph = ind.telegram === "activo" ? "●" : ind.telegram === "caído" ? "✗" : ind.telegram === "sin configurar" ? "?" : "·";
+      indGuardRows.push(row(glyph, role, "telegram", ind.telegram));
+    }
   }
   const pdfVal = ind?.pdf === "listo" || ind?.pdf === "no instalado" || ind?.pdf === "sin podman" ? ind.pdf : null;
   const cards: PanelCard[] = [
@@ -1626,6 +1639,7 @@ export function buildPanelState(rt: PanelRuntime, x: PanelExtras, now: number): 
     ...(typeof ind.vpnConfigured === "boolean" ? { vpnConfigured: ind.vpnConfigured } : {}),
     ...(ind.socks5 === "activo" || ind.socks5 === "inactivo" || ind.socks5 === null ? { socks5: ind.socks5 } : {}),
     ...(Number.isInteger(ind.socks5Port) && ind.socks5Port! > 0 && ind.socks5Port! <= 65535 ? { socks5Port: ind.socks5Port } : {}),
+    ...(isTelegramState(ind.telegram) ? { telegram: ind.telegram } : {}),
     ...(pdfVal ? { pdf: pdfVal } : {}),
   } : undefined;
   return {
@@ -1686,6 +1700,7 @@ export function parsePanelState(text: string): { ok: true; state: PanelState } |
     if (ind.vpnConfigured !== undefined && typeof ind.vpnConfigured !== "boolean") return { ok: false, reason: "indicators inválido" };
     if (ind.socks5 !== undefined && ind.socks5 !== null && ind.socks5 !== "activo" && ind.socks5 !== "inactivo") return { ok: false, reason: "indicators inválido" };
     if (ind.socks5Port !== undefined && ind.socks5Port !== null && !(Number.isInteger(ind.socks5Port) && ind.socks5Port > 0 && ind.socks5Port <= 65535)) return { ok: false, reason: "indicators inválido" };
+    if (ind.telegram !== undefined && !isTelegramState(ind.telegram)) return { ok: false, reason: "indicators inválido" };
     if (ind.pdf !== undefined && ind.pdf !== null && ind.pdf !== "listo" && ind.pdf !== "no instalado" && ind.pdf !== "sin podman") return { ok: false, reason: "indicators inválido" };
   }
   return { ok: true, state: j as PanelState };
@@ -1785,7 +1800,7 @@ export function renderRail(
     return s && (sgr || bold) ? `${bold ? "\x1b[1m" : ""}${sgr}${s}\x1b[0m` : s;
   };
   const ink = (s: string, bold = false): string => (s && (surf.ink || bold) ? `${bold ? "\x1b[1m" : ""}${surf.ink}${s}\x1b[0m` : s);
-  const prefs = state.prefs ?? { ...DEFAULT_APPEARANCE, techniques: "Todas" as const };
+  const prefs = state.prefs ?? { ...DEFAULT_APPEARANCE, techniques: "Todas" as const, sections: "Planas" as const }; // sin prefs (panel.json heredado): estilo plano histórico
   const compactMode = prefs.techniques === "Compacto";
   const sepChar = separatorGlyph(prefs.separator);
   const age = now - state.ts;
@@ -1839,14 +1854,19 @@ export function renderRail(
 
   // Cabecera, separadores y pie estilo pi-b: dependen sólo del tamaño del terminal (no de qué tarjetas
   // están abiertas) para que abrir/colapsar una tarjeta nunca haga aparecer o desaparecer separadores.
-  let total = shown.reduce((n, s) => n + 1 + s.rows.length, 0);
+  // Secciones enmarcadas: cada tarjeta suma borde superior e inferior; muy angosto → estilo plano.
+  const boxed = prefs.sections === "Cajas" && cw >= 16;
+  const cardChrome = boxed ? 2 : 1;
+  let total = shown.reduce((n, s) => n + cardChrome + s.rows.length, 0);
   const useChrome = showChrome && (total + 3 <= h || h >= 32);
   const showGreeting = useChrome && prefs.greeting === "Visible" && h >= 26 && (h >= 34 || total + 4 <= h);
   const chromeTop = useChrome ? (showGreeting ? 3 : 2) : 0; // título + [saludo] + separador
   const chromeFoot = useChrome ? 1 : 0;
   const sepCount = shown.length > 1 ? shown.length - 1 : 0;
-  const spaced = useChrome && h >= 30;
-  const budget = Math.max(0, h - chromeTop - chromeFoot - (spaced ? sepCount : 0));
+  let spaced = useChrome && h >= 30;
+  let budget = Math.max(0, h - chromeTop - chromeFoot - (spaced ? sepCount : 0));
+  // Cajas: los bordes ya separan; si no entra todo, se sacan las líneas en blanco antes de plegar tarjetas.
+  if (boxed && spaced && total > budget) { spaced = false; budget = Math.max(0, h - chromeTop - chromeFoot); }
 
   // AC3: auto-collapse from the last card until it fits; pinned (GUARD) never yields.
   // Si el operador acaba de elegir una tarjeta (ui.cursor), las demás no fijadas ceden antes que ella.
@@ -1855,6 +1875,20 @@ export function renderRail(
   for (let i = shown.length - 1; i >= 0 && total > budget; i--)
     if (!shown[i].c.pinned && shown[i].open) { total -= shown[i].rows.length; shown[i].open = false; shown[i].rows = []; }
   if (total > budget) for (const s of shown) if (s.c.id === "guard" && s.open) s.rows = body(s.c, false);
+  // Cajas: plegar de atrás para adelante puede dejar lugar libre; se reabren las tarjetas que entran,
+  // primero la elegida (ui.cursor) y después en orden, sin pasarse del presupuesto.
+  if (boxed) {
+    let used = shown.reduce((n, s) => n + cardChrome + s.rows.length, 0);
+    const order = [...shown.filter((s) => s.c.id === ui.cursor), ...shown.filter((s) => s.c.id !== ui.cursor)];
+    for (const s of order) {
+      if (s.open || !wantOpen(s.c)) continue;
+      const r = body(s.c);
+      if (used + r.length <= budget) { s.open = true; s.rows = r; used += r.length; }
+    }
+  }
+  // Si ni plegando entra enmarcado, se dibuja exactamente como Planas (mismo plegado y cabecera): nunca una caja cortada.
+  if (boxed && shown.reduce((n, s) => n + cardChrome + s.rows.length, 0) > budget)
+    return renderRail({ ...state, prefs: { ...prefs, sections: "Planas" } }, width, height, theme, ui, now, staleMs, opts);
 
   const lines: string[] = [], hits: Hit[] = [];
   const margin = padX ? " " : "";
@@ -1897,42 +1931,58 @@ export function renderRail(
     const isSel = ui.cursor === c.id;
     const left = `${isSel ? "› " : ""}${open ? "▾" : "▸"} ${own(c, stripControl(c.title))}`;
     const txt = stripControl(guardStale ? "guard ?" : open ? c.right : c.summary);
-    const L = fit(left, cw), room = cw - cells(L) - 2;
-    const note = txt && room > 0 ? fit(txt, room) : "";
-    const gap = Math.max(0, cw - cells(L) - cells(note));
-    const titleStr = (isSel ? "\x1b[4m" : "") + (isSel ? col("accent", L, true) : ink(L, true));
     const rowBg = isSel ? (surf.selBg || surf.bg) : surf.bg;
-    if (note) {
-      const pad = " ".repeat(Math.max(2, gap));
-      const padClipped = cells(L) + cells(pad) + cells(note) <= cw ? pad : " ".repeat(Math.max(0, cw - cells(L) - cells(note)));
-      push(titleStr + padClipped + col(guardStale ? "danger" : isSel ? "accent" : "dim", note, guardStale || isSel), rowBg);
+    const noteRole = guardStale ? "danger" : isSel ? "accent" : "dim";
+    if (boxed) {
+      // ╭─ ▾ TÍTULO ─────── nota ─╮ : 3 + título + 1 + relleno(≥1) + [1 + nota] + 3 = cw
+      const L = fit(left, cw - 8), room = cw - 8 - cells(L) - 1;
+      const note = txt && room > 0 ? fit(txt, room) : "";
+      const fill = cw - 7 - cells(L) - (note ? cells(note) + 1 : 0);
+      const titleStr = (isSel ? "\x1b[4m" : "") + (isSel ? col("accent", L, true) : ink(L, true));
+      push(col("box", "╭─ ") + titleStr + " " + col("box", "─".repeat(Math.max(1, fill))) + (note ? " " + col(noteRole, note, guardStale || isSel) : "") + col("box", " ─╮"), rowBg);
     } else {
-      push(titleStr, rowBg);
+      const L = fit(left, cw), room = cw - cells(L) - 2;
+      const note = txt && room > 0 ? fit(txt, room) : "";
+      const gap = Math.max(0, cw - cells(L) - cells(note));
+      const titleStr = (isSel ? "\x1b[4m" : "") + (isSel ? col("accent", L, true) : ink(L, true));
+      if (note) {
+        const pad = " ".repeat(Math.max(2, gap));
+        const padClipped = cells(L) + cells(pad) + cells(note) <= cw ? pad : " ".repeat(Math.max(0, cw - cells(L) - cells(note)));
+        push(titleStr + padClipped + col(noteRole, note, guardStale || isSel), rowBg);
+      } else {
+        push(titleStr, rowBg);
+      }
     }
     hits.push({ row: lines.length - 1, card: c.id, action: "toggle", open });
-    for (const r of rows) {
+    // Contenido de una fila (glifo + etiqueta/valor) en `avail` celdas.
+    const rowText = (r: PanelRow, avail: number): string => {
       const lab = own(c, stripControl(r.label));
       const val = stripControl(r.value);
       const g = fit(stripControl(r.glyph), 1);
-      if (cw < 4) { push(col(r.role, g || " ")); continue; }
-      const innerW = cw - 4;
-      if (!val) {
-        push(`  ${col(r.role, g || " ")} ${ink(fit(lab, innerW))}`);
-      } else {
-        const lMax = Math.max(1, Math.min(cells(lab), innerW - 4));
-        const lFit = fit(lab, lMax);
-        const vMax = Math.max(0, innerW - cells(lFit) - 2);
-        const vFit = fit(val, vMax);
-        const sp = Math.max(2, innerW - cells(lFit) - cells(vFit));
-        if (cells(lFit) + sp + cells(vFit) <= innerW && lFit && vFit) {
-          const valStyled = (r.role === "danger" || r.role === "warn") ? col(r.role, vFit) : ink(vFit);
-          push(`  ${col(r.role, g || " ")} ${col("dim", lFit)}${" ".repeat(sp)}${valStyled}`);
-        } else {
-          push(`  ${col(r.role, g || " ")} ${ink(pairCells(innerW, lab, val, 2))}`);
-        }
+      const innerW = avail - 2;
+      if (!val) return `${col(r.role, g || " ")} ${ink(fit(lab, innerW))}`;
+      const lMax = Math.max(1, Math.min(cells(lab), innerW - 4));
+      const lFit = fit(lab, lMax);
+      const vMax = Math.max(0, innerW - cells(lFit) - 2);
+      const vFit = fit(val, vMax);
+      const sp = Math.max(2, innerW - cells(lFit) - cells(vFit));
+      if (cells(lFit) + sp + cells(vFit) <= innerW && lFit && vFit) {
+        const valStyled = (r.role === "danger" || r.role === "warn") ? col(r.role, vFit) : ink(vFit);
+        return `${col(r.role, g || " ")} ${col("dim", lFit)}${" ".repeat(sp)}${valStyled}`;
       }
+      return `${col(r.role, g || " ")} ${ink(pairCells(innerW, lab, val, 2))}`;
+    };
+    for (const r of rows) {
+      if (boxed) {
+        const t = rowText(r, cw - 4);
+        push(col("box", "│") + " " + t + " ".repeat(Math.max(0, cw - 4 - vlen(t))) + " " + col("box", "│"));
+        continue;
+      }
+      if (cw < 4) { push(col(r.role, fit(stripControl(r.glyph), 1) || " ")); continue; }
+      push(`  ${rowText(r, cw - 2)}`);
     }
-    if (spaced && idx < shown.length - 1) pushRule();
+    if (boxed) push(col("box", `╰${"─".repeat(cw - 2)}╯`));
+    if (spaced && idx < shown.length - 1) { if (boxed) push(""); else pushRule(); }
   }
 
   if (useChrome && lines.length < h) {
@@ -1954,13 +2004,13 @@ export function renderRail(
 // fallback palette of design.md §4.5 for `appearance`; noColor → {} (renderRail then emits only 0/1m).
 const rgb = (h: string, layer = 38): string => `\x1b[${layer};2;${parseInt(h.slice(1, 3), 16)};${parseInt(h.slice(3, 5), 16)};${parseInt(h.slice(5, 7), 16)}m`;
 export const FALLBACK_HEX: Record<"dark" | "light" | "violet", Record<string, string>> = {
-  dark: { dim: "#A2B4B2", border: "#405254", accent: "#C0F425", ok: "#7FDFD4", warn: "#E3B341", danger: "#FF7B72" },
-  light: { dim: "#465D56", border: "#9CAD9F", accent: "#376400", ok: "#006B69", warn: "#8A4B00", danger: "#B42318" },
-  violet: { dim: "#A2B4B2", border: "#58526A", accent: "#DBB9FF", ok: "#92D6F0", warn: "#E3B341", danger: "#FF7B72" },
+  dark: { dim: "#A2B4B2", border: "#405254", accent: "#C0F425", ok: "#7FDFD4", warn: "#E3B341", danger: "#FF7B72", box: "#5FA8F5" },
+  light: { dim: "#465D56", border: "#9CAD9F", accent: "#376400", ok: "#006B69", warn: "#8A4B00", danger: "#B42318", box: "#2F6FB3" },
+  violet: { dim: "#A2B4B2", border: "#58526A", accent: "#DBB9FF", ok: "#92D6F0", warn: "#E3B341", danger: "#FF7B72", box: "#9A8CFF" },
 };
 const PI_ALIAS: Record<string, string[]> = { // our role ← names Pi's theme may publish (ours first)
   accent: ["accent"], ok: ["ok", "success"], warn: ["warn", "warning"], danger: ["danger", "error"],
-  dim: ["dim", "muted"], border: ["border"],
+  dim: ["dim", "muted"], border: ["border"], box: ["box"], // box: sólo nuestro; no hereda el border de Pi
 };
 export function resolveTheme(state: Pick<PanelState, "theme">): RailTheme {
   if (state.theme.noColor) return {};
@@ -2195,7 +2245,7 @@ export type PrefsHit = { y: number; x: number; end: number; kind: "search" | "fi
 const PREF_LABELS: Record<keyof AppearancePrefs, string> = {
   theme: "Tema", position: "Posición del panel", width: "Ancho del panel",
   greeting: "Saludo", separator: "Separadores", footer: "Barra inferior",
-  techniques: "Densidad", changes: "Tarjeta Cambios", tmuxStatus: "Barra tmux",
+  techniques: "Densidad", changes: "Tarjeta Cambios", tmuxStatus: "Barra tmux", sections: "Secciones",
 };
 const PREF_DESC: Record<keyof AppearancePrefs, string> = {
   theme: "Cambia los colores del panel, atajos y menús.",
@@ -2207,6 +2257,7 @@ const PREF_DESC: Record<keyof AppearancePrefs, string> = {
   techniques: "Compacto resume técnicas pasivas y ceros; Todas muestra cada fila.",
   changes: "Oculta quita la tarjeta CAMBIOS del panel (sigue en panel.json).",
   tmuxStatus: "Oculta la barra inferior de tmux en esta sesión de Pi.",
+  sections: "Cajas encierra cada sección del panel en un marco redondeado.",
 };
 const normEs = (s: string): string => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 export function filterAppearanceFields(query: string): (keyof AppearancePrefs)[] {

@@ -97,7 +97,7 @@ constraints, active REQs and mandatory gates when removing obsolete coverage.
 Two speeds, split by the **trust boundary** — everything that decides what the model
 may do, or what the operator sees about security state (file list:
 `specs/SECURITY-GUARDRAILS-SPEC.md` §1; it is a boundary of trust, not of file type).
-- **Inside the boundary → spec-first.** `specs/SECURITY-GUARDRAILS-SPEC.md` is the
+- **Inside the boundary → spec-first.** `specs/SECURITY-GUARDRAILS-SPEC.md` indexes the requirements in `specs/guardrails/`. Together they form the
   living statement of what is **proven** about the boundary *now* (read each REQ as exactly what its WHEN/THEN exercises, not as a guarantee of the whole class): each `REQ-<AREA>-<NNN>` is a
   MUST + WHEN/THEN with ≥1 executed selftest case (the gate fails on a REQ with no
   case, or a case with no REQ). New features use `/spec-new` with an HITL gate per

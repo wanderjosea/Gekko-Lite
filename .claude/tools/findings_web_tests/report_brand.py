@@ -453,7 +453,7 @@ def check_branded_documents(ok, tmp, ctx, request, post) -> None:
        and all(key.lower() != "content-disposition" for key, _ in logo_old[1])
        and logo_unpinned[0] == 200 and "Empresa A ficticia" in brand_page and builtin_response[2] == built_html_response[2],
        "AC17 A/B outputs, preview, provenance and logo pins stay isolated and the built-ins stay unmarked")
-    ok("REQ-RPT-057", len(link_params) == 3 and all(set(params) == {"tipo", "idioma", "ledger", "borrador", "plantilla", "logo", "logo_cliente"}
+    ok("REQ-RPT-050", len(link_params) == 3 and all(set(params) == {"tipo", "idioma", "ledger", "borrador", "plantilla", "logo", "logo_cliente"}
                                                        and params["logo"] == [mark_a.sha256] for params in link_params)
        and logo_old[0] == logo_bad[0] == 409 and logo_unpinned[0] == 200
        and all(key.lower() != "content-disposition" for key, _ in logo_old[1]),

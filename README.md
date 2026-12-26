@@ -63,43 +63,47 @@ gitignored and never published.
 
 ## Architecture
 
-**Running a tool call** (Pi checks every call in code; Claude Code and Codex rely on the
-rules; the container is the hard boundary for all three):
+[Install from scratch](docs/install-update.md) · [Architecture and data flow](docs/ARCHITECTURE.md)
+
+**Pi sessions and isolation**
 
 ```mermaid
 flowchart TB
-    Op(["Operator"]) --> H["Agent harness<br/>Claude Code · Codex · Pi"]
-    H -->|"Pi"| G["gekko-guard<br/>checks every tool call<br/>fences every result"]
-    H -->|"Claude Code / Codex<br/>(rules only)"| TB
-    G --> TB["Toolbox container<br/>egress filter from scope.txt · hard boundary"]
-    TB --> T(["Authorized target"])
-    H -.->|"model"| LLM["OpenAI-compatible endpoint"]
+    Start["tools/pi-hitl.sh"] --> Pi["Pi on host"]
+    Pi --> Model["Configured provider"]
+    Pi --> Guard["gekko-guard"]
+    Guard --> Host["Host Bash and OS mode sessions"]
+    Guard --> Box["Toolbox mode sessions"]
+    Box --> Net["gekko-net per workspace"]
+    Scope["scope.txt"] -->|default policy| Net
 ```
 
-**From findings to the client report:**
+**Finding storage and reporting**
 
 ```mermaid
 flowchart LR
-    A["Agent + shells"] -->|"findings"| W["Workspace<br/>findings.jsonl"]
-    W --> R["Report module<br/>127.0.0.1 only"]
-    R --> D["Technical / Executive<br/>Markdown · HTML · PDF"]
-    R -.->|"optional chat"| LLM["OpenAI-compatible endpoint"]
+    CLI["findings.py"] --> Core["Shared validation"]
+    Web["Reports on loopback"] --> Core
+    Core -->|active workspace| DB[("Local PostgreSQL")]
+    Core -->|checks quotes| Files["Local evidence"]
+    Legacy["Legacy JSONL"] -.->|explicit import| DB
+    Web --> Output["Reports and optional PDF"]
 ```
 
 - **Agent harness:** the contract (`CLAUDE.md` / `AGENTS.md`), rules, subagents and skills.
-  The endpoint is set with `GEKKO_LLM_URL` and `GEKKO_LLM_KEY`.
+  Setup configures `provider` with `GEKKO_LLM_URL`, `GEKKO_MODEL` and
+  `GEKKO_PROVIDER_KEY` (defaults to `GEKKO_LLM_KEY` on first install).
 - **gekko-guard** (Pi only, best-effort): before a call it checks scope, DoS, destructive
   actions, brute-force, loops and call caps; after a result it sanitizes and fences the
   output as untrusted. It also drives the TUI panel.
-- **Toolbox container** `gekko-tb-NAME`: only the workspace is mounted; no network of its
+- **Toolbox container** `gekko-tb-NAME`: mounts the workspace and read-only helpers, with no network of its
   own: it joins the sidecar `gekko-net-NAME`, whose nftables filter allows only `scope.txt`
   (optional per-workspace VPN or `internet` egress that still blocks private ranges).
-- **Workspace** `engagements/NAME/`: `scope.txt`, `findings.jsonl`, tmux shells.
+- **Workspace** `engagements/NAME/`: `scope.txt`, evidence and logs. Active ledger writes go to PostgreSQL.
 - **Report module:** `findings.py` → `findings_web.py`, en / es; status changes (including
   *Remediated*), evidence, comments with screenshots, the «Adjuntos» gallery, brands,
   the report editor and an optional chat with the Provider.
-- **Spec and gates:** every requirement has an executed test case; selftests and
-  `.githooks` run them.
+- **Spec and gates:** every requirement has an executed test case; the [guard gate](#tests) checks the [area index](specs/SECURITY-GUARDRAILS-SPEC.md#3-requirements).
 - **Subagents:** recon-mapper, finding-analyzer, finding-verifier, coverage-critic,
   exploit-developer, report-writer, code-auditor, code-reviewer, knowledge-curator,
   content-strategist.
@@ -133,28 +137,38 @@ container.
 
 ## Getting started
 
-1. Read `CLAUDE.md` and `.claude/rules/`.
-2. Enable the commit guards: `git config core.hooksPath .githooks`.
-3. Install and configure: [`docs/install-update.md`](docs/install-update.md) (Pi profile,
-   local PostgreSQL for the ledger, updates and recovery).
-4. Build the toolbox: see `toolbox/README.md`.
+### Pi
 
-**Claude Code.** Open the repo root; the contract, rules, agents and skills load
-automatically.
-
-**Pi.** Point it at any OpenAI-compatible endpoint and launch through the single
-launcher, which loads `gekko-guard`, the shell extension and the report module:
+Read `CLAUDE.md` and `.claude/rules/`. Have a trusted OpenAI-compatible URL
+ending in `/v1`, an API key and the exact model ID ready for the prompts.
 
 ```bash
-git clone https://github.com/wanderjosea/Gekko-Lite.git && cd Gekko-Lite
-export GEKKO_LLM_URL="http://<host>:<port>/v1"
-read -rsp 'API key: ' GEKKO_LLM_KEY && export GEKKO_LLM_KEY && echo
-./setup.sh            # once: writes the Pi provider config, nothing secret in the repo
-./tools/pi-hitl.sh    # choose or create a workspace; scope lives in engagements/NAME/scope.txt
+git clone https://github.com/wanderjosea/Gekko-Lite.git
+cd Gekko-Lite
+git config core.hooksPath .githooks
+./setup.sh --revision
+./setup.sh --check-only
+./setup.sh
+pi --version
+GEKKO_WORKSPACE=none ./tools/pi-hitl.sh
 ```
 
-Details: [`docs/pi-hitl.md`](docs/pi-hitl.md), [`docs/integration/pi.md`](docs/integration/pi.md)
-and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+Expect Pi 1.10.0. Send a synthetic message to verify the model. Setup stores
+credentials in `.gekko-state/env` (0600, ignored by Git). See the
+[installation guide](docs/install-update.md) for prerequisites and recovery.
+
+Run `./tools/pi-hitl.sh` interactively for the workspace menu.
+[Prepare PostgreSQL](docs/install-update.md#local-postgresql) and
+[activate the workspace](docs/install-update.md#activate-a-workspace) before
+recording findings. The [toolbox](toolbox/README.md) is optional.
+
+The side panel supports boxed and flat sections. [Telegram notifications
+and PIN approvals](docs/telegram.md) are optional and off by default.
+Review what leaves the machine before enabling them.
+
+### Other clients
+
+**Claude Code.** Open the repo root to load the contract, rules, agents and skills.
 
 **Codex / other harnesses.** Contract (`AGENTS.md`) and agent profiles only, no hook guard. See `PORTING.md` for what ports directly and what
 needs adaptation.
@@ -186,6 +200,7 @@ workspace; the living guardrails spec ships in `specs/`.
 |---|---|
 | Guard, panel, workspace and the requirement-trace gate | `GEKKO_GUARD_SELFTEST=1 node --experimental-strip-types toolbox/gekko-guard.ts` |
 | Ledger, report module, sanitizer, HTTP views and downloads | `bash tools/report-test.sh` |
+| TUI with isolated tmux | `bash tools/tui-test.sh` |
 | Ledger only | `python3 .claude/tools/findings.py selftest` |
 | Launcher and workspace menu (real launcher, fake `pi`) | `bash tools/ws-test.sh` |
 | Toolbox and egress filter with real Docker | `bash tools/toolbox-test.sh` |

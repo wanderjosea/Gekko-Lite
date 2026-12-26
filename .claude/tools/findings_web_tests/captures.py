@@ -196,14 +196,14 @@ def selftest_report_captures_web(ok, tmp: Path) -> None:
         executive = everything("ejecutivo")
         page_executive = page("ejecutivo")
     assert opened, "centinela R1: spy_open nunca se disparó en executive report"
-    ok("REQ-RPT-063", executive == without["ejecutivo"] and all(r[0] == 200 for r in executive.values()) and not any("evidencia" in parts for _, parts in opened)
+    ok("REQ-RPT-062", executive == without["ejecutivo"] and all(r[0] == 200 for r in executive.values()) and not any("evidencia" in parts for _, parts in opened)
        and re.sub("[0-9a-f]{12,64}", "H", page_executive[2]) == re.sub("[0-9a-f]{12,64}", "H", page_without[2]),
        "the Executive report is the same with and without captures in the rows (.md, .html, .imprimir and the page) and opens nothing in evidencia/")
     technical = everything("tecnico")
     preview = page()
     texts = [r[2] for r in technical.values()] + [preview[2]]
     leaked = [x for x in (*sha_out, *(b64(o)[:40] for o in others), "GPS-CANARY") if any(x in t for t in texts)]
-    ok("REQ-RPT-063", not leaked and technical["html"][2].count("<figure ") == 2,
+    ok("REQ-RPT-062", not leaked and technical["html"][2].count("<figure ") == 2,
        f"the capture of a hypothesis, a refuted and an uncorroborated row is in no download and not in the preview (leaked {leaked})")
 
     # WS-11: the figure, its shape and its CSS
