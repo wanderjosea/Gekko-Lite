@@ -61,6 +61,7 @@ export type PanelIndicators = {
   vpnConfigured?: boolean;
   socks5?: "activo" | "inactivo" | null;
   socks5Port?: number | null;
+  operatorBridge?: boolean;
   telegram?: TelegramState;
   pdf?: "listo" | "no instalado" | "sin podman" | null;
 };
@@ -222,7 +223,7 @@ export function buildPanelState(rt: PanelRuntime, x: PanelExtras, now: number): 
       row(gOk ? "●" : "✗", gOk ? "ok" : "danger", "guard", guardWord),
       row("▸", "accent", "modo", mode + (rt.mode.pending ? " (pendiente)" : "") + (rt.mode.error ? " (error)" : "")),
       row(rt.destructive ? "!" : "·", rt.destructive ? "warn" : "dim", "destructivo", rt.destructive ? "ON" : "OFF"),
-      row(rt.subagents === true ? "!" : "·", rt.subagents === true ? "warn" : "dim", "subagentes", rt.subagents === true ? "permitidos, SIN guard" : "tools bloqueadas"),
+      row(rt.subagents ? "!" : "·", rt.subagents ? "warn" : "dim", "subagentes", rt.subagents === "files" ? "sólo archivos" : rt.subagents ? "permitidos, SIN guard" : "tools bloqueadas"),
       ...(x.execMode === "pending" ? [row("·", "warn", "ejecución", "pendiente · Alt+W")] : []),
       ...(exec ? [row(exec.state === "caída" ? "✗" : exec.state === "levantando" ? "?" : "▸", exec.state === "caída" ? "danger" : exec.state === "levantando" ? "warn" : "accent", "ejecución", execText(exec))] : []),
       ...(exec && egressWord(exec) ? [
@@ -282,6 +283,7 @@ export function buildPanelState(rt: PanelRuntime, x: PanelExtras, now: number): 
     ...(typeof ind.vpnConfigured === "boolean" ? { vpnConfigured: ind.vpnConfigured } : {}),
     ...(ind.socks5 === "activo" || ind.socks5 === "inactivo" || ind.socks5 === null ? { socks5: ind.socks5 } : {}),
     ...(Number.isInteger(ind.socks5Port) && ind.socks5Port! > 0 && ind.socks5Port! <= 65535 ? { socks5Port: ind.socks5Port } : {}),
+    ...(typeof ind.operatorBridge === "boolean" ? { operatorBridge: ind.operatorBridge } : {}),
     ...(isTelegramState(ind.telegram) ? { telegram: ind.telegram } : {}),
     ...(pdfVal ? { pdf: pdfVal } : {}),
   } : undefined;
@@ -343,6 +345,7 @@ export function parsePanelState(text: string): { ok: true; state: PanelState } |
     if (ind.vpnConfigured !== undefined && typeof ind.vpnConfigured !== "boolean") return { ok: false, reason: "indicators inválido" };
     if (ind.socks5 !== undefined && ind.socks5 !== null && ind.socks5 !== "activo" && ind.socks5 !== "inactivo") return { ok: false, reason: "indicators inválido" };
     if (ind.socks5Port !== undefined && ind.socks5Port !== null && !(Number.isInteger(ind.socks5Port) && ind.socks5Port > 0 && ind.socks5Port <= 65535)) return { ok: false, reason: "indicators inválido" };
+    if (ind.operatorBridge !== undefined && typeof ind.operatorBridge !== "boolean") return { ok: false, reason: "indicators inválido" };
     if (ind.telegram !== undefined && !isTelegramState(ind.telegram)) return { ok: false, reason: "indicators inválido" };
     if (ind.pdf !== undefined && ind.pdf !== null && ind.pdf !== "listo" && ind.pdf !== "no instalado" && ind.pdf !== "sin podman") return { ok: false, reason: "indicators inválido" };
   }

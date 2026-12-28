@@ -15,6 +15,7 @@ export type VpnCommandDeps = {
   pending: () => boolean;
   configuring: () => boolean;
   refreshContainerIps: () => Promise<void>;
+  networkChanged: () => void;
 };
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
@@ -75,6 +76,7 @@ export function registerVpnCommand(pi: ExtensionAPI, deps: VpnCommandDeps): void
           if (!removed.ok) { say(t("No se reemplazó la red: {error}", { error: removed.error }), "error"); return; }
         }
         writeWorkspaceNetwork(root, ws, next);
+        deps.networkChanged();
         const restarted = await changeToToolbox();
         await deps.refreshContainerIps();
         say(restarted.note, restarted.ok ? "info" : "error");
@@ -83,7 +85,7 @@ export function registerVpnCommand(pi: ExtensionAPI, deps: VpnCommandDeps): void
       const reconnect = async (): Promise<void> => {
         if (!activeOvpn) { say(t("El workspace no tiene una VPN configurada."), "warning"); return; }
         const result = reconnectWorkspaceVpn({ root, ws, image, ovpn: activeOvpn, run: realRun });
-        if (result.ok) { await deps.refreshContainerIps(); say(t("VPN reconectada · {ip}", { ip: result.vpnIp })); return; }
+        if (result.ok) { await deps.refreshContainerIps(); deps.networkChanged(); say(t("VPN reconectada · {ip}", { ip: result.vpnIp })); return; }
         if (!result.needsRecreate) { say(t("No se pudo reconectar la VPN ({reason}).", { reason: result.reason }), "error"); return; }
         if (result.reason === "net_missing") { say(t("gekko-net-{ws} no está en marcha.", { ws }), "error"); return; }
         const yes = await ctx.ui.confirm(t("GEKKO · recrear red"), t("La VPN o su destino cambió. Recrear gekko-net/gekko-tb cerrará las shells activas. ¿Continuar?"));
@@ -94,6 +96,7 @@ export function registerVpnCommand(pi: ExtensionAPI, deps: VpnCommandDeps): void
         if (!removed.ok) { say(t("No se reemplazó la red: {error}", { error: removed.error }), "error"); return; }
         const restarted = await changeToToolbox();
         await deps.refreshContainerIps();
+        if (restarted.ok) deps.networkChanged();
         say(restarted.note, restarted.ok ? "info" : "error");
       };
 

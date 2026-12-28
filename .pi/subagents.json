@@ -2,5 +2,6 @@
   "maxConcurrent": 1,
   "maxConcurrentForeground": 1,
   "maxSubagentDepth": 0,
-  "backgroundByDefault": false
+  "backgroundByDefault": false,
+  "fallbackSubagent": false
 }

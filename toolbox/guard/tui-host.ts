@@ -86,7 +86,7 @@ import { type GuardState, type Limits, checkLimits, forgetLoops, intEnv, newStat
 import { containerRuntimeBlock, coordEnvBlock, launchEnvironmentBlock, operatorToolBlock } from "./operator-tools.ts";
 import { envFlag, osShellsActive, osTmuxNotice, toOsBlockNote } from "./os-shells.ts";
 import { type Cidr, LOCAL_TOOLS, hostsOf, onGuardError, parseScopeLine, scanInput, scopeAdded, scopeFromHosts, scopeText } from "./scope.ts";
-import { SUBAGENTS_DENY, SUBAGENT_TOOLS, findSubagentSchedules } from "./subagents.ts";
+import { SUBAGENTS_DENY, SUBAGENT_TOOLS, findSubagentSchedules, type SubagentHost } from "./subagents.ts";
 import {
   type ExecChange, type ExecDialog, type GuardExecState, type TelegramNotifier, NO_WORKSPACE_NOTE, activeWorkspace, boundedReason, changeEgressMode, changeToOs, changeToToolbox,
   checkToolbox, currentEgressMode, effectiveVpn, execDialogView, getGuardExecState, lookupContainer, netRecorder, openExecDialog,
@@ -98,6 +98,9 @@ import { applyConsoleAppearance, applySidebarAppearance, displayedAppearance, lo
 import { registerEndpointCommand } from "./tui-endpoint.ts";
 import { registerReportCommand, startReport } from "./tui-report.ts";
 import { registerVpnCommand } from "./tui-vpn.ts";
+import { retiredTargets, retiredTargetsPrompt } from "../workspace/target-history.ts";
+import { rootDir, workspaceDir } from "../workspace/base.ts";
+import { notifyBridgeNetworkChange, registerBridgeCommands, stopOwnedProcesses, type BridgeState } from "./tui-bridge.ts";
 
 export {
   COORD_DIAG_CODES, COORD_FAIL_CLOSED_TEXT, COORD_TOOLS, formatCoordInboxBatch, formatCoordToolResult, type FormattedCoordInbox,
@@ -161,6 +164,8 @@ export type GuardHostState = {
   postCompactPending?: boolean;
   stopLiveTimers?: () => void;
   exec: GuardExecState;
+  bridge: BridgeState;
+  subagents?: SubagentHost;
 };
 export const POST_COMPACT_NOTE = "[GEKKO · POST-COMPACT] Contexto compactado: ejecuta findings.py list sobre el ledger activo y lee la sección '## Estado' de notes.md (créala si falta) antes del siguiente paso contra el objetivo.";
 export type GuardResultBindings = {
@@ -175,6 +180,7 @@ export type GuardResultBindings = {
   sessionCwd: string | undefined;
   allowDestructive: boolean;
   allowSubagents: () => boolean;
+  subagents: SubagentHost;
   allowSelfEdit: boolean;
   panelForced: boolean;
   faultInject: boolean;
@@ -235,10 +241,15 @@ export function mountGuardTuiHost(
   let scope = scopeFromHosts(startHosts, startText);
   setScopeHostPairs(scope.pairs, false);
   let approvedHosts = startHosts;
+  let retired: string[] = [];
   let approvedText = startText;
   const allowDestructive = !pending && envFlag("GEKKO_ALLOW_DESTRUCTIVE");
   let allowSubagents = !pending && isHostUncontainedNow() && envFlag("GEKKO_ALLOW_SUBAGENTS");
   const allowSelfEdit = !pending && envFlag("GEKKO_ALLOW_SELF_EDIT");
+  let allowUnguarded = allowSubagents; // lo confirmado en toolbox (sólo archivos) no abre los subagentes sin guard del modo os
+  const isContained = (): boolean => !isHostUncontainedNow() && parseExecMode(process.env.GEKKO_EXEC ?? null) !== "os";
+  const subagentsEnabled = (): boolean => allowSubagents && (isContained() || allowUnguarded);
+  const publishSubagentState = (): void => { runtime.subagents = subagentsEnabled() && (isContained() ? "files" : true); };
   const harness = harnessPaths(); // las rutas se fijan al cargar: un cambio posterior del entorno no las mueve
   const sessionCwd = process.env.GEKKO_WORKSPACE_DIR ? resolveThroughLinks(process.env.GEKKO_WORKSPACE_DIR) : undefined; // donde nacen las shells session_*
   // Manifiesto de KB (spec 020): se carga UNA vez; ningún handler lo recarga (REQ-FW-011).
@@ -249,6 +260,19 @@ export function mountGuardTuiHost(
     maxTokens: intEnv("GEKKO_MAX_TOKENS", 0), // 0=off (el campo usage de pi es best-effort)
   };
   const state = gs.state;
+  const subagents: SubagentHost = (gs.subagents = {
+    enabled: subagentsEnabled,
+    contained: isContained,
+    run: null,
+    bounds: () => ({ wsDir: process.env.GEKKO_WORKSPACE_DIR || undefined, repoRoot: guardRepoRoot, allowSelfEdit: false, skipContainment: !isContained() }),
+    kbTrust,
+    reportChange: (agent, path) => {
+      const shown = boundedReason(path); // el nombre lo elige el hijo: sin controles ni saltos de línea en la TUI
+      subagents.run?.changed.add(shown);
+      audit(agent, "archivo-cambiado", "subagente", shown);
+      if (lastCtx?.hasUI) lastCtx.ui.notify(t("GEKKO: {agent} cambió {path}", { agent, path: shown }), "info");
+    },
+  });
 
   // ── Native panel (spec 001). State lives in the shared `runtime` singleton (gekko-panel.ts):
   // the guard owns mode/admission/activity/KB; shell-session publishes verified shells into it.
@@ -262,7 +286,7 @@ export function mountGuardTuiHost(
   const faultInject = /^(?:1|true|yes)$/i.test(process.env.GEKKO_GUARD_FAULT ?? "");
   runtime.guard = { present: true, ok: true }; // guard loaded → broker+firewall live (AC15)
   runtime.destructive = !pending && allowDestructive;
-  runtime.subagents = allowSubagents;
+  publishSubagentState();
   runtime.notice = pending ? null : osTmuxNotice(); // spec 059 (D2): aviso visible si en os con workspace falta tmux y la regla no puede aplicar
   runtime.scope = startHosts;
   if (!pending) void pushEgressScope(); // spec 030: un lateral que quedó de otra sesión toma el scope de hoy aunque se lance en `os` (sin lateral no hace nada)
@@ -331,6 +355,7 @@ export function mountGuardTuiHost(
     }, () => { audit("tui", "rechazado", "telegram", `${source}: notificador no disponible`); failed?.(); refreshTelegramProbe(true, changed); });
   }
   const socks5Port = (): number => {
+    if (gs.bridge.port) return gs.bridge.port;
     const n = Number(process.env.GEKKO_OP_SOCKS_PORT ?? 1080);
     return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 1080;
   };
@@ -438,8 +463,9 @@ export function mountGuardTuiHost(
           toolboxIp: containerNetIps.toolboxIp,
           vpnIp: containerNetIps.vpnIp,
           vpnConfigured,
-          socks5: socks5Val,
+          socks5: gs.bridge.port ? "activo" : socks5Val,
           socks5Port: socks5Port(),
+          operatorBridge: !!gs.bridge.port,
           telegram: telegramIndicator(ws),
           pdf: pdfVal,
         };
@@ -515,6 +541,7 @@ export function mountGuardTuiHost(
     if (st) { lastState = st; try { footerRender?.(); shortcutsRender?.(); } catch { /* tui gone */ } }
   }
   function render(ctx: ExtensionContext): void {
+    publishSubagentState();
     if (!ctx.hasUI) return;
     if (pending) {
       ctx.ui.setStatus("gekko", `${t(PENDING_NOTE)} · Alt+W`);
@@ -718,6 +745,7 @@ export function mountGuardTuiHost(
         // Si el CLI rechazó la Toolbox antes de verificarla, no tocar ese lateral por nombre.
         syncFilter = mode === "os" || result.ok || result.filterApplied === true;
         if (!result.ok) throw new Error(result.note);
+        if (!wasPending) warnBridgeSnapshot(ctx);
         // Las shells de Toolbox sobreviven al paso a OS.
         if (!wasPending && mode === "os" && reviewedText !== previousText) await pushEgressScope();
         if (wasPending) {
@@ -729,6 +757,7 @@ export function mountGuardTuiHost(
       }, {
         pending: wasPending, scope: approvedText, mode: parseExecMode(process.env.GEKKO_EXEC ?? null),
         egress: currentEgressMode(), toolbox: runtime.exec,
+        operatorTools: !wasPending,
         recoverScope: async staged => {
           scopeMtime = 0;
           if (wasPending) adoptReviewedScope(previousText);
@@ -738,6 +767,12 @@ export function mountGuardTuiHost(
           }
         },
       });
+      if (typeof committed === "string") {
+        configuring = false;
+        runtime.configuring = false;
+        await bridgeCommands.run(committed, committed === "proxy" ? "on" : "", ctx);
+        return;
+      }
       if (!committed || !appliedMode) {
         if (attempted || committed) throw new Error(t("la configuración no se confirmó"));
         return;
@@ -802,9 +837,17 @@ export function mountGuardTuiHost(
     try {
       if (pending || configuring) throw new Error(t("Configuración en curso"));
       const unlock = lockPolicy(review);
-      try { announceExec(await change(unlock.fd)); }
+      try {
+        const result = await change(unlock.fd);
+        announceExec(result);
+        if (result.ok) warnBridgeSnapshot();
+      }
       finally { unlock(); }
     } catch (e) { announceExec({ ok: false, note: "GEKKO: " + boundedReason(String(e)) }); }
+  }
+
+  function warnBridgeSnapshot(ctx = lastCtx): void {
+    if (ctx?.hasUI) notifyBridgeNetworkChange(gs.bridge, (message, level) => ctx.ui.notify(message, level));
   }
 
   // Interactive pre-authorization checklist (spec 001 AC04/AC14): a navigable overlay that is a VISUAL
@@ -1175,7 +1218,10 @@ export function mountGuardTuiHost(
     });
     return approvalLifecycle;
   };
-  pi.on("session_shutdown", () => { gs.stopLiveTimers?.(); void stopApprovalServer(); });
+  pi.on("session_shutdown", (ev) => {
+    gs.stopLiveTimers?.(); void stopApprovalServer();
+    if (ev.reason === "quit") stopOwnedProcesses(gs.bridge);
+  });
   pi.on("session_start", async (_ev, ctx) => {
     gs.postCompactPending = false;
     await startApprovalServerForTui(ctx);
@@ -1187,10 +1233,13 @@ export function mountGuardTuiHost(
       appearanceLoadFailed = false;
       ctx.ui.notify(t("GEKKO: no se pudo leer la apariencia guardada. Se usan los valores iniciales."), "warning");
     }
+    refreshRetired(ctx);
     resetState(state);
     resetMode(runtime.mode);                      // new session → DEFAULT (AC01)
     allowSubagents = isHostUncontainedNow() && envFlag("GEKKO_ALLOW_SUBAGENTS");
-    runtime.subagents = allowSubagents;
+    allowUnguarded = allowSubagents;
+    subagents.run = null;
+    publishSubagentState();
     if (!isHostUncontainedNow() && parseExecMode(process.env.GEKKO_EXEC ?? null) === "toolbox") {
       const scheds = findSubagentSchedules(guardRepoRoot);
       if (scheds.length > 0) {
@@ -1315,24 +1364,30 @@ export function mountGuardTuiHost(
   pi.on("before_agent_start", (ev, ctx) => {
     const notice = takeModeNotice(runtime.mode);
     const ws = onboardingSession && !pending && activeWorkspace();
-    if (!notice && !ws) return;
+    if (!notice && !ws && !retired.length) return;
     let base = ev.systemPrompt ?? ctx.getSystemPrompt();
     if (ws) {
       const mode = parseExecMode(process.env.GEKKO_EXEC ?? null);
       if (mode) {
-        const current = workspacePromptBlock(ws.name, ws.dir, mode, process.env.GEKKO_TOOLBOX, allowSubagents, currentEgressMode() ?? "scope", osShellsActive());
+        const current = workspacePromptBlock(ws.name, ws.dir, mode, process.env.GEKKO_TOOLBOX, subagentsEnabled(), currentEgressMode() ?? "scope", osShellsActive());
         base = base.replace(pendingWorkspacePrompt(ws.name), "").trimEnd() + "\n\n" + activeInstructions + "\n\n" + current;
       }
     }
+    if (retired.length) base = base.trimEnd() + "\n\n" + retiredTargetsPrompt(retired.map(h => oneLine(h)));
     return { systemPrompt: notice ? base + "\n\n" + notice : base };
   });
 
   // Keyboard-reachable controls (AC14). /gekko-mode [default|aggressive] sets or toggles; /gekko-panel
   // toggles the detail view; Alt+G toggles the mode. All route through setMode → requestMode.
   const commandIdle = () => runtime.activity.inflight.size === 0;
+  const bridgeCommands = registerBridgeCommands(pi, {
+    state: gs.bridge, pending: () => pending, configuring: () => configuring,
+    refresh: () => { try { if (lastCtx) render(lastCtx); } catch { /* sesión reemplazada */ } },
+    say: (message, level) => { try { lastCtx?.ui.notify(message, level); } catch { /* sesión reemplazada */ } },
+  });
   registerVpnCommand(pi, {
     idle: commandIdle, pending: () => pending, configuring: () => configuring,
-    refreshContainerIps,
+    refreshContainerIps, networkChanged: () => warnBridgeSnapshot(),
   });
   registerReportCommand(pi, { pending: () => pending, refresh: () => { if (lastCtx) render(lastCtx); } });
   registerEndpointCommand(pi, { idle: commandIdle, pending: () => pending, configuring: () => configuring });
@@ -1424,12 +1479,15 @@ export function mountGuardTuiHost(
         const review = policyReview(ws.name, ctx);
         if (!review) return;
         let unlock: (() => void) | undefined;
+        const modeBefore = process.env.GEKKO_EXEC;
         try {
-          say(await toolboxOff(async text => {
+          const note = await toolboxOff(async text => {
             if (!await ctx.ui.confirm("GEKKO · /gekko-toolbox off", text)) return false;
             unlock = lockPolicy(review);
             return true;
-          }));
+          });
+          say(note);
+          if (process.env.GEKKO_EXEC !== modeBefore) warnBridgeSnapshot(ctx);
         } finally { unlock?.(); }
         render(ctx);
       } catch (e) { say(t("GEKKO: /gekko-toolbox falló: {error}", { error: boundedReason((e as Error).message) }), "error"); }
@@ -1493,30 +1551,32 @@ export function mountGuardTuiHost(
         lastCtx = ctx;
         const parsed = parseAgentsCommand(args);
         if (parsed === "invalid") { say(t("uso: /gekko-agents [on|off]"), "warning"); return; }
-        const target = parsed === "toggle" ? !allowSubagents : parsed === "on";
-        if (target && !isHostUncontainedNow() && parseExecMode(process.env.GEKKO_EXEC ?? null) !== "os") {
-          say(t("GEKKO: /gekko-agents on está bloqueado en modo toolbox (spec 097 AC15: requiere --dangerously-skip-containment)."), "warning");
-          return;
-        }
-        if (target === allowSubagents) {
-          say(t("GEKKO: las tools de subagentes ya están {state}", { state: allowSubagents ? t("permitidas (SIN guard)") : t("bloqueadas") }), "info");
+        const contained = isContained();
+        const target = parsed === "toggle" ? !subagentsEnabled() : parsed === "on";
+        // `off` borra toda confirmación, también la que hoy no rige por el modo (confirmada en toolbox y sesión en os).
+        if (target ? subagentsEnabled() : !allowSubagents) {
+          const state = !target ? t("bloqueadas") : contained ? t("permitidas (sólo agentes de archivos)") : t("permitidas (SIN guard)");
+          say(t("GEKKO: las tools de subagentes ya están {state}", { state }), "info");
           return;
         }
         if (target) {
           const okc = await ctx.ui.confirm(
             "GEKKO · /gekko-agents on",
-            t("Cada subagente corre SIN gekko-guard (su bash no pasa por scope, DoS, destructivo ni límites, y en toolbox corre en el host).\n¿Habilitar las tools de subagentes en esta sesión?"),
+            contained
+              ? t("Sólo knowledge-curator (escribe en kb/), content-strategist (escribe en content/) y code-auditor (no escribe), de a uno y en primer plano. Sin shell; las protecciones de Gekko van dentro de sus herramientas.\n¿Habilitarlos en esta sesión?")
+              : t("Cada subagente corre SIN gekko-guard (su bash no pasa por scope, DoS, destructivo ni límites, y en toolbox corre en el host).\n¿Habilitar las tools de subagentes en esta sesión?"),
           );
           if (!okc) { say(t("GEKKO: cancelado — las tools de subagentes siguen bloqueadas (usá /gekko-agents on cuando quieras habilitarlas)"), "info"); return; }
         }
         allowSubagents = target;
-        runtime.subagents = allowSubagents;
+        allowUnguarded = target && !contained;
+        if (!target && subagents.run) subagents.run.revoked = true;
         render(ctx);
         say(
-          allowSubagents
-            ? t("GEKKO: subagentes habilitados en esta sesión (SIN guard). Usá /gekko-agents off para bloquearlos de nuevo.")
-            : t("GEKKO: tools de subagentes bloqueadas de nuevo."),
-          allowSubagents ? "warning" : "info",
+          !target ? t("GEKKO: tools de subagentes bloqueadas de nuevo.")
+            : contained ? t("GEKKO: subagentes de archivos habilitados en esta sesión. Usá /gekko-agents off para cortarlos.")
+              : t("GEKKO: subagentes habilitados en esta sesión (SIN guard). Usá /gekko-agents off para bloquearlos de nuevo."),
+          target ? "warning" : "info",
         );
       } catch (e) { say(t("GEKKO: /gekko-agents falló: {error}", { error: boundedReason((e as Error).message) }), "error"); }
     },
@@ -1586,6 +1646,16 @@ export function mountGuardTuiHost(
   // Hot-reload de scope.txt GATEADO (ver scopeAdded): quitar hosts se aplica solo; AGREGAR requiere
   // al operador — confirmación en TUI, y rechazo en run headless (fail-closed). Así una escritura del
   // modelo sobre su propio allowlist no tiene efecto, venga del tool de escritura o de bash.
+  function refreshRetired(ctx: ExtensionContext): void {
+    const ws = activeWorkspace();
+    if (!ws || pending || ws.dir !== workspaceDir(rootDir(), ws.name)) { retired = []; return; }
+    try {
+      const result = retiredTargets(rootDir(), ws.name, approvedHosts);
+      retired = result.retired;
+      if (result.fresh && ctx.hasUI) ctx.ui.notify(t("GEKKO: cambió el objetivo. El modelo revalidará flags, tickets y notas de {hosts} antes de usarlos.", { hosts: retired.map(h => oneLine(h)).join(", ") }), "warning");
+    } catch (error) { console.error(`[gekko-guard] objetivos anteriores: ${oneLine(String(error))}`); }
+  }
+
   async function reloadScope(ctx: ExtensionContext): Promise<void> {
     let mt = 0;
     try { mt = statSync(scopePath).mtimeMs; } catch { return; } // sin archivo → mantener el último scope
@@ -1604,6 +1674,7 @@ export function mountGuardTuiHost(
         runtime.lastBlock = `GEKKO: ampliación de scope RECHAZADA (${shown}) — sigue vigente el scope anterior, menos lo que el archivo quitó`;
         console.error(`[gekko-guard] ${runtime.lastBlock}`);
         await pushEgressScope();
+        warnBridgeSnapshot(ctx);
         render(ctx);
         return;
       }
@@ -1614,6 +1685,8 @@ export function mountGuardTuiHost(
     setScopeHostPairs(scope.pairs);
     runtime.scope = hosts;
     await pushEgressScope(); // spec 030: el filtro del lateral recibe el mismo scope que acaba de quedar vigente
+    warnBridgeSnapshot(ctx);
+    refreshRetired(ctx);
     render(ctx);
   }
 
@@ -1679,13 +1752,18 @@ export function mountGuardTuiHost(
   });
   pi.on("tool_execution_end", (ev, ctx) => {
     onToolEnd(runtime.activity, ev.toolCallId, ev.isError ? "error" : "ok");
+    const run = subagents.run;
+    if (run && run.toolCallId === ev.toolCallId) {
+      subagents.run = null;
+      if (ctx.hasUI) ctx.ui.notify(t("GEKKO: {agent} terminó; archivos cambiados: {files}", { agent: run.type, files: [...run.changed].join(", ") || t("ninguno") }), "info");
+    }
     runtime.counts[ev.isError ? "error" : "ok"] += 1; // card SESIÓN (spec 008); los bloqueos se cuentan en deny()
     render(ctx);
   });
 
   mountResultEnforcement({
     gs, state, limits, kbTrust, kbRoot: KB_ROOT, pendingNote: PENDING_NOTE, repoRoot: guardRepoRoot,
-    harness, sessionCwd, allowDestructive, allowSubagents: () => allowSubagents, allowSelfEdit,
+    harness, sessionCwd, allowDestructive, allowSubagents: subagentsEnabled, subagents, allowSelfEdit,
     panelForced, faultInject, scope: () => scope, reloadScope, confirmAdmission,
     lastContext: () => lastCtx, render,
     pending: () => pending, ready: () => ready, configuring: () => configuring,

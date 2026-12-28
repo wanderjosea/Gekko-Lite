@@ -4,11 +4,14 @@
 import { setLanguage } from "./panel/i18n.ts";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { piCoreDir } from "./pi-core-selftest.ts";
+import { fileSubagentCases } from "./gekko-subagent-selftest.ts";
 import { ledgerCliOnly, netName, egressEntries, egressEntry, egressRules, hostsUpdate, nftScopeMatches, scopeIntervalsEqual, parseLedgerCliArgv, checkLocalPath, checkLocalToolInput, createToolboxBashOperations, isSecretName, minimalContainerEnv, validContainerCwd, wrapEditOps, wrapWriteOps } from "./gekko-workspace.ts";
 import type { ExtensionAPI, ToolCallEvent, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import { tmpdir, networkInterfaces } from "node:os";
 import { existsSync, readdirSync, readFileSync, statSync, symlinkSync, realpathSync, writeFileSync, mkdirSync, mkdtempSync, utimesSync, unlinkSync, rmSync } from "node:fs";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { scopeFromHosts } from "./guard/scope.ts";
 import { createHash } from "node:crypto";
 import * as http from "node:http";
@@ -16,6 +19,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolve, join, basename, dirname } from "node:path";
 import { admitChange, authorizedFor, canOfferAggressive, classifyChanges, DEFAULT_APPEARANCE, execSessionDecision, guardStatusLine, kbAttribute, mimicryNote, MIMICRY_MARK, policyChecked, registerShell, requestMode, runtime, targetIp, toggleTechnique, type ExecMode } from "./gekko-panel.ts";
 import gekkoGuard, { COORD_DIAG_CODES, COORD_FAIL_CLOSED_TEXT, COORD_TOOLS, DELIM_CLOSE, DELIM_OPEN, KB_CLOSE, KB_OPEN, LIST_RE, POST_COMPACT_NOTE, changeToOs, changeToToolbox, checkLimits, checkToolbox, decideWithOwnIps, collectStrings, coordEnvBlock, coordPathViolations, decide, destructiveReason, execDeps, execPathViolations, fenceNote, fingerprint, forgetLoops, formatCoordInboxBatch, formatCoordToolResult, getContainerLocalIps, getContainerNetIps, getGuardSingleton, getOsShellSwitches, intEnv, ipToInt, isAgentsCommand, isSubagentMention, kbFlagged, kbVerifiedRead, kbWrap, loadKbTrust, loadScope, localScope, maskFor, netRecorder, newState, onGuardError, operatorToolBlock, osTmuxNotice, parseContainerIps, parseScopeLine, parseTarget, processContent, pushEgressScope, recordResult, refreshContainerIps, resetGuardSingletonForTest, resetState, resultPolicy, sanitize, sanitizeContent, scanInput, scopeAdded, scriptBodies, setContainerLocalIps, setContainerNetIps, setOsShellSwitches, setScopeHostPairs, shortIpv4Matches, tokensOf, toolboxBashBlock, toolboxOff, touchesLoot, wrap, type Cidr, type ExecRunResult, type GuardState, type KbTrust, type Limits, type Scope } from "./gekko-guard.ts";
+import { browserUrl, burpConfig, cleanBridgeError, ensureBridge, filteredOperatorEnv, launchBurp, notifyBridgeNetworkChange, registerBridgeCommands, stopBridge, type BridgeState } from "./guard/tui-bridge.ts";
 
 const GUARD_FILE = fileURLToPath(new URL("./gekko-guard.ts", import.meta.url)); // los contratos por texto leen el fuente del guard, no este archivo
 const GUARD_DIR = fileURLToPath(new URL("./guard/", import.meta.url));
@@ -902,7 +906,10 @@ export async function runGuardSelftest() {
   await policy058GuardCases(req, ok);
   await coord073GuardCases(req, ok);
   await fase3GuardCases(req, ok);
+  await bridge106GuardCases(req, ok);
+  await retiredTargetCases(req, ok);
   await spec097GuardCases(req, ok);
+  await fileSubagentCases(req, ok);
 
   if (bad) console.error(`\ngekko-guard selftest: ${bad} FAILED`);
   else console.log("gekko-guard selftest: all passed");
@@ -1239,6 +1246,12 @@ async function providerNoticeCases(req: (id: string) => void, ok: (condition: bo
         sessionId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", cacheRetention: "none", prepareNextTurn: () => undefined,
       });
     } catch (error) { disguisedChildReason = String((error as Error).message); }
+    const childId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    getGuardSingleton().subagents!.run = { type: "code-auditor", toolCallId: "t", childSessionId: childId, changed: new Set() };
+    let lockedReason = "";
+    try { await sessionRuntime.runtime.prepareRequest(alpha, { sessionId: childId }); }
+    catch (error) { lockedReason = String((error as Error).message); }
+    ok(/subagentes bloqueados/.test(lockedReason), "107-AC1: sin /gekko-agents on, ni una sesión hija reclamada llega al proveedor");
     ok(/subagentes bloqueados/.test(childReason), "097 AC15: runtime rechaza una sesión hija en toolbox aunque nazca desde /agents");
     ok(compactPassed, "097 AC15: resumen padre de Pi conserva su request con routing id propio");
     ok(/subagentes bloqueados/.test(disguisedChildReason), "097 AC15: cacheRetention none no disfraza un turno hijo normal");
@@ -3421,6 +3434,222 @@ async function fase3GuardCases(req: (id: string) => void, ok: (c: boolean, m: st
       else process.env[k] = v;
     }
     rmSync(wireTmp, { recursive: true, force: true });
+  }
+}
+
+async function bridge106GuardCases(req: (id: string) => void, ok: (c: boolean, m: string) => void): Promise<void> {
+  req("REQ-OP-011");
+  class FakeChild extends EventEmitter {
+    stdin = new PassThrough(); stdout = new PassThrough(); stderr = new PassThrough(); killed = false; detached = false;
+    kill(): boolean { this.killed = true; this.emit("close", 1); return true; }
+    unref(): void { this.detached = true; }
+  }
+  const oldSpawn = execDeps.spawn, oldRun = execDeps.run;
+  const savedProviderKeys = { basalt: process.env.GEKKO_BASALT_KEY, anthropic: process.env.ANTHROPIC_API_KEY };
+  const oldEnv = { ws: process.env.GEKKO_WORKSPACE, dir: process.env.GEKKO_WORKSPACE_DIR, exec: process.env.GEKKO_EXEC,
+    burp: process.env.GEKKO_BURP, path: process.env.PATH };
+  const root = mkdtempSync(join(tmpdir(), "gekko-106-")), wsDir = join(root, "bridge");
+  mkdirSync(wsDir);
+  process.env.GEKKO_WORKSPACE = "bridge"; process.env.GEKKO_WORKSPACE_DIR = wsDir; process.env.GEKKO_EXEC = "toolbox";
+  process.env.GEKKO_BASALT_KEY = "provider-secret"; process.env.ANTHROPIC_API_KEY = "provider-secret-2";
+  try {
+    const calls: Array<{ file: string; args: string[]; options: Record<string, unknown>; child: FakeChild }> = [];
+    execDeps.spawn = ((file: string, args: string[], options: Record<string, unknown>) => {
+      const child = new FakeChild(); calls.push({ file, args, options, child }); return child;
+    }) as typeof execDeps.spawn;
+    const state: BridgeState = {};
+    let ready = false;
+    const first = ensureBridge(state, "bridge").then(result => { ready = result.ok; return result; });
+    await Promise.resolve();
+    ok(!ready && calls.length === 1 && calls[0].file === "bash" && calls[0].options.shell === false &&
+      calls[0].args.slice(-5).join(" ") === "socks bridge --port 1080 --watch-stdin" && !calls[0].args.includes("--dns") &&
+      (calls[0].options.env as NodeJS.ProcessEnv).GEKKO_BASALT_KEY === undefined,
+      "106: el hijo recibe argv sin shell y no queda listo antes del anuncio del motor");
+    calls[0].child.stdout.write("socks5h://127.0.0.1:1080\n");
+    ok((await first).ok && ready && state.port === 1080, "106: el anuncio exacto del motor marca el puente listo");
+    ok((await ensureBridge(state, "bridge")).reused === true && calls.length === 1, "106: un segundo comando reutiliza el puente de la sesión");
+    ok(stopBridge(state) && calls[0].child.stdin.writableEnded, "106: apagar cierra por stdin sólo el hijo propio");
+
+    const previousWs = new FakeChild(), switched: BridgeState = { child: previousWs as never, port: 1080, workspace: "old" };
+    const switching = ensureBridge(switched, "bridge");
+    await Promise.resolve();
+    ok(previousWs.stdin.writableEnded && calls.at(-1)!.args.includes("bridge"), "106 R2: cambiar de workspace cierra primero el puente anterior");
+    calls.at(-1)!.child.stdout.write("socks5h://127.0.0.1:1081\n");
+    await switching; stopBridge(switched);
+
+    const busyState: BridgeState = {};
+    const busy = ensureBridge(busyState, "bridge");
+    await Promise.resolve();
+    calls.at(-1)!.child.stderr.write("bind: address already in use\n"); calls.at(-1)!.child.emit("close", 1);
+    await Promise.resolve();
+    const fallback = calls.at(-1)!;
+    ok(fallback.args.includes("0"), "106: puerto 1080 ocupado reintenta con puerto libre");
+    fallback.child.stdout.write("socks5h://127.0.0.1:43123\n");
+    ok((await busy).ok && busyState.port === 43123, "106: publica el puerto real elegido por el motor");
+    stopBridge(busyState);
+
+    const failedState: BridgeState = {}, failed = ensureBridge(failedState, "bridge");
+    await Promise.resolve();
+    calls.at(-1)!.child.stderr.write("\u001b[31mengine failed policy_token=supersecret\u0007\n"); calls.at(-1)!.child.emit("close", 1);
+    const failure = await failed;
+    ok(!failure.ok && !failure.reason.includes("supersecret") && !/[\x00-\x1f\x7f-\x9f]/.test(failure.reason),
+      "106: fallo del motor muestra sólo una razón acotada, saneada y sin policy_token");
+    ok(cleanBridgeError("one\nlast\u0007") === "last", "106: el error visible usa la última línea saneada");
+
+    const cancelled: BridgeState = {}, cancelling = ensureBridge(cancelled, "bridge");
+    await Promise.resolve();
+    const slow = calls.at(-1)!.child; slow.kill = () => { slow.stdout.write("socks5h://127.0.0.1:1080\n"); setImmediate(() => slow.emit("close", 1)); return true; };
+    ok(stopBridge(cancelled) && !(await cancelling).ok && cancelled.child === undefined && cancelled.launching === undefined,
+      "106: apagar durante el arranque lo cancela; el puente no se abre después");
+
+    const said: string[] = [];
+    const commands: Record<string, (args: string, ctx: unknown) => Promise<void> | void> = {};
+    const callsBeforeGates = calls.length;
+    const commandState: BridgeState = { child: calls[0].child as never, port: 1080, workspace: "bridge" };
+    registerBridgeCommands({ registerCommand: (name: string, def: { handler: typeof commands[string] }) => { commands[name] = def.handler; } } as unknown as ExtensionAPI,
+      { state: commandState, pending: () => false, configuring: () => false, refresh() {}, say: (message) => { said.push(message); } });
+    const notices: string[] = [], ctx = (mode: string, hasUI: boolean) => ({ mode, hasUI, isIdle: () => true, hasPendingMessages: () => false,
+      ui: { notify: (message: string) => notices.push(message) } });
+    await commands["gekko-proxy"]("on", ctx("rpc", true));
+    await commands["gekko-proxy"]("on", ctx("print", false));
+    process.env.GEKKO_EXEC = "os"; await commands["gekko-proxy"]("on", ctx("tui", true)); process.env.GEKKO_EXEC = "toolbox";
+    ok(calls.length === callsBeforeGates && notices.some(n => /TUI local/.test(n)) && notices.some(n => /modo OS/.test(n)),
+      "106: remoto, headless y OS no abren puente; sólo existen comandos, no tools del modelo");
+
+    const browserChild = new FakeChild(), browserCalls: Array<{ args: string[]; env: NodeJS.ProcessEnv; shell: boolean }> = [];
+    execDeps.spawn = ((_file: string, args: string[], options: { env: NodeJS.ProcessEnv; shell: boolean }) => { browserCalls.push({ args, env: options.env, shell: options.shell }); return browserChild; }) as typeof execDeps.spawn;
+    await commands["gekko-browser"]("https://example.test/", { ...ctx("tui", true), isIdle: () => false, hasPendingMessages: () => true });
+    ok(browserCalls.length === 1 && browserCalls[0].args.includes("browser") && browserCalls[0].shell === false && browserCalls[0].env.GEKKO_BASALT_KEY === undefined &&
+      browserCalls[0].env.ANTHROPIC_API_KEY === undefined && commandState.browsers?.has(browserChild as never) === true,
+      "106 R2: navegador arranca sin espera durante un turno, por argv sin shell, sin claves de provider y queda bajo el singleton");
+    const crashed = new FakeChild(), lostState: BridgeState = {};
+    let replaced = false;
+    const staleCtx = { ...ctx("tui", true), get ui() { if (replaced) throw new Error("ctx reemplazado"); return { notify() {} }; } };
+    execDeps.spawn = (() => crashed) as unknown as typeof execDeps.spawn;
+    await commands["gekko-browser"]("", staleCtx); replaced = true;
+    const saidBefore = said.length; crashed.emit("close", 1);
+    ok(said.length === saidBefore + 1, "106: un navegador que cae tras /reload avisa por la sesión vigente y no lanza con el ctx viejo");
+    const lostChild = new FakeChild(); let lost = 0;
+    execDeps.spawn = (() => lostChild) as unknown as typeof execDeps.spawn; lostState.lost = () => { lost++; };
+    const opening = ensureBridge(lostState, "bridge"); await Promise.resolve(); lostChild.stdout.write("socks5h://127.0.0.1:1080\n"); await opening;
+    lostChild.emit("close", 1);
+    ok(lost === 1 && lostState.port === undefined, "106: un puente que muere solo se avisa y deja de figurar abierto");
+    browserChild.stderr.write("browser failed policy_token=hidden-value\n"); browserChild.emit("close", 9);
+    ok(commandState.browsers?.has(browserChild as never) === false && said.some(n => /navegador/.test(n) && /browser failed/.test(n) && !n.includes("hidden-value")),
+      "106 R2: salida no cero del navegador se notifica saneada y libera el hijo");
+
+    process.env.GEKKO_BURP = join(root, "missing-burp"); process.env.PATH = "";
+    await commands["gekko-burpsuite"]("", ctx("tui", true));
+    ok(said.some(n => /no está instalado/.test(n) && /127\.0\.0\.1:1080/.test(n) && /DNS por SOCKS/.test(n)),
+      "106: Burp ausente conserva el puente y muestra host, puerto y DNS por SOCKS");
+
+    let burpFailed = 0; const burpChild = new FakeChild(); let burpArgv: string[] = [], burpEnv: NodeJS.ProcessEnv = {};
+    execDeps.spawn = ((_file: string, args: string[], options: { env: NodeJS.ProcessEnv }) => { burpArgv = args; burpEnv = options.env; return burpChild; }) as typeof execDeps.spawn;
+    const launched = launchBurp(commandState, "/fake/BurpSuite", 43123, () => { burpFailed++; }), mode = statSync(launched.config).mode & 0o777;
+    const config = JSON.parse(readFileSync(launched.config, "utf8"));
+    ok(mode === 0o600 && burpArgv.length === 1 && burpArgv[0] === `--config-file=${launched.config}` && config.project_options.connections.socks_proxy.port === 43123 &&
+      config.project_options.connections.socks_proxy.dns_over_socks === true && config.project_options.connections.socks_proxy.use_user_options === false &&
+      config.project_options.connections.socks_proxy.username === "" && config.project_options.connections.socks_proxy.password === "" &&
+      config.user_options === undefined && burpEnv.GEKKO_BASALT_KEY === undefined,
+      "106: configuración de proyecto Burp es 0600, usa SOCKS/DNS y no usa opciones personales");
+    burpChild.emit("close", 0);
+    ok(!existsSync(launched.config) && burpFailed === 0, "106: configuración temporal de Burp se elimina al cerrar");
+    launchBurp(commandState, "/fake/BurpSuite", 43123, () => { burpFailed++; }); burpChild.emit("close", 255);
+    ok(burpFailed === 1, "106: Burp que termina con error se avisa; no queda anunciado como abierto");
+
+    const zapChild = new FakeChild(), savedRoot = process.env.GEKKO_WS_ROOT, savedZap = process.env.GEKKO_ZAP;
+    let zapCall: { file: string; args: string[]; env: NodeJS.ProcessEnv } | undefined;
+    execDeps.spawn = ((file: string, args: string[], options: { env: NodeJS.ProcessEnv }) => { zapCall = { file, args, env: options.env }; return zapChild; }) as typeof execDeps.spawn;
+    try {
+      process.env.GEKKO_WS_ROOT = root; process.env.GEKKO_ZAP = join(root, "zap.sh"); writeFileSync(process.env.GEKKO_ZAP, "#!/bin/sh\n", { mode: 0o700 });
+      await commands["gekko-zap"]("", ctx("tui", true));
+      const profile = join(root, ".gekko-state", "zap", "bridge"), args = zapCall?.args ?? [];
+      ok(zapCall?.file === process.env.GEKKO_ZAP && args[args.indexOf("-dir") + 1] === profile && (statSync(profile).mode & 0o777) === 0o700 && !profile.startsWith(wsDir) &&
+        ["enabled=true", "host=127.0.0.1", "port=1080", "version=5", "dns=true"].every(v => args.includes(`network.connection.socksProxy.${v}`)) &&
+        zapCall?.env.GEKKO_BASALT_KEY === undefined, "106: ZAP recibe el SOCKS5 en un perfil propio fuera de la carpeta montada, sin claves");
+      zapChild.emit("close", 1);
+      ok(said.some(n => /OWASP ZAP se cerró con un error/.test(n)), "106: ZAP que termina con error se avisa");
+      said.length = 0; writeFileSync(join(profile, "zap.log"), "INFO inicio\nFATAL GuiBootstrap - ZAP GUI is not supported on a headless environment.\nRun ZAP inline or in daemon mode.\n");
+      await commands["gekko-zap"]("", ctx("tui", true)); zapChild.emit("close", 1);
+      ok(said.some(n => /necesita Java 17/.test(n)) && !said.some(n => /ZAP se cerró con un error/.test(n)), "106: sin Java gráfico el aviso dice qué instalar");
+      said.length = 0; rmSync(join(profile, "zap.log")); await commands["gekko-zap"]("", ctx("tui", true));
+      writeFileSync(join(profile, "arranque.log"), "Exiting: ZAP requires a minimum of Java 17 to run, found \n"); zapChild.emit("close", 1);
+      ok(said.some(n => /necesita Java 17/.test(n)), "106: sin Java, o con uno viejo, el aviso también dice qué instalar");
+    } finally {
+      if (savedRoot === undefined) delete process.env.GEKKO_WS_ROOT; else process.env.GEKKO_WS_ROOT = savedRoot;
+      if (savedZap === undefined) delete process.env.GEKKO_ZAP; else process.env.GEKKO_ZAP = savedZap;
+    }
+    ok(browserUrl("https://example.test/a")?.startsWith("https://") === true && browserUrl("http://example.test")?.startsWith("http://") === true &&
+      browserUrl("-https://example.test") === null && browserUrl("file:///etc/passwd") === null,
+      "106: navegador acepta sólo HTTP(S) y nunca una URL que empiece con guion");
+    ok(filteredOperatorEnv({ PATH: "/bin", GEKKO_LLM_KEY: "x", GEKKO_BASALT_KEY: "y", ANTHROPIC_API_KEY: "z" }).PATH === "/bin" &&
+      Object.keys(filteredOperatorEnv({ GEKKO_LLM_KEY: "x", GEKKO_BASALT_KEY: "y", ANTHROPIC_API_KEY: "z", AWS_BEARER_TOKEN_BEDROCK: "w" })).length === 0,
+      "106 R2: el entorno de hijos elimina claves de proveedores");
+    const warnings: string[] = [], warningState: BridgeState = { browsers: new Set([new FakeChild() as never]) };
+    ok(notifyBridgeNetworkChange(warningState, message => warnings.push(message)) && warnings.length === 1 && warnings[0].includes("/gekko-proxy off") &&
+      !notifyBridgeNetworkChange({}, message => warnings.push(message)) && warnings.length === 1,
+      "106 R2: un cambio de scope/red avisa una vez sólo si hay puente o navegador abierto");
+    const source = guardSource();
+    ok(/async function reloadScope[\s\S]*?warnBridgeSnapshot\(ctx\)/.test(source) &&
+      /networkChanged: \(\) => warnBridgeSnapshot\(\)/.test(source) && /if \(result\.ok\) warnBridgeSnapshot\(\)/.test(source),
+      "106 R2: scope reload, VPN y cambios de toolbox/internet cablean el aviso en sus puntos de aplicación");
+
+    const burpDir = join(root, "burp-open"); mkdirSync(burpDir);
+    const singleton = getGuardSingleton(), lifecycle = new FakeChild(), lifecycleBrowser = new FakeChild();
+    singleton.bridge = { child: lifecycle as never, port: 1080, workspace: "bridge", browsers: new Set([lifecycleBrowser as never]), burpDirs: new Set([burpDir]) };
+    const handlers1: Record<string, Array<(ev: { reason: string }) => void>> = {};
+    gekkoGuard({ on: (name: string, fn: never) => { (handlers1[name] ??= []).push(fn); }, registerCommand() {}, registerShortcut() {}, getFlag() { return false; } } as unknown as ExtensionAPI);
+    for (const handler of handlers1.session_shutdown ?? []) handler({ reason: "reload" });
+    const kept = getGuardSingleton().bridge.child === lifecycle && !lifecycle.stdin.writableEnded;
+    const keptBrowser = !lifecycleBrowser.killed && existsSync(burpDir);
+    const handlers2: Record<string, Array<(ev: { reason: string }) => void>> = {};
+    gekkoGuard({ on: (name: string, fn: never) => { (handlers2[name] ??= []).push(fn); }, registerCommand() {}, registerShortcut() {}, getFlag() { return false; } } as unknown as ExtensionAPI);
+    for (const handler of handlers2.session_shutdown ?? []) handler({ reason: "quit" });
+    ok(kept && keptBrowser && lifecycle.stdin.writableEnded && lifecycleBrowser.killed && !existsSync(burpDir),
+      "106 R2: /reload conserva puente/navegador; quit cierra sólo sus hijos propios y borra la configuración temporal de Burp");
+  } finally {
+    execDeps.spawn = oldSpawn; execDeps.run = oldRun; resetGuardSingletonForTest();
+    for (const [key, value] of Object.entries(oldEnv)) {
+      const name = key === "ws" ? "GEKKO_WORKSPACE" : key === "dir" ? "GEKKO_WORKSPACE_DIR" : key === "exec" ? "GEKKO_EXEC" : key === "burp" ? "GEKKO_BURP" : "PATH";
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+    if (savedProviderKeys.basalt === undefined) delete process.env.GEKKO_BASALT_KEY; else process.env.GEKKO_BASALT_KEY = savedProviderKeys.basalt;
+    if (savedProviderKeys.anthropic === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = savedProviderKeys.anthropic;
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function retiredTargetCases(req: (id: string) => void, ok: (c: boolean, m: string) => void): Promise<void> {
+  req("REQ-SCP-007");
+  const root = mkdtempSync(join(tmpdir(), "gekko-targets-")), dir = join(root, "engagements", "caja"), scopeFile = join(dir, "scope.txt");
+  const keys = ["GEKKO_WS_ROOT", "GEKKO_WORKSPACE", "GEKKO_WORKSPACE_DIR", "GEKKO_SCOPE", "GEKKO_EXEC"] as const;
+  const saved = keys.map(key => [key, process.env[key]] as const);
+  mkdirSync(dir, { recursive: true });
+  // Cada llamada es un arranque nuevo de Pi: el recuerdo tiene que venir del disco.
+  const launch = async (scope: string) => {
+    writeFileSync(scopeFile, scope); resetGuardSingletonForTest();
+    const handlers: Record<string, Array<(ev: unknown, ctx: unknown) => unknown>> = {}, notices: string[] = [];
+    gekkoGuard({ on: (name: string, fn: never) => { (handlers[name] ??= []).push(fn); }, registerCommand() {}, registerShortcut() {}, getFlag() { return false; } } as unknown as ExtensionAPI);
+    const ctx = { mode: "rpc", hasUI: true, cwd: root, getSystemPrompt: () => "BASE", isIdle: () => true, sessionManager: { getEntries: () => [], getBranch: () => [], getSessionId: () => "s" },
+      ui: { notify: (m: string) => notices.push(m), setStatus() {}, setWidget() {}, setFooter() {}, setTitle() {}, confirm: async () => true, theme: { fg: (_c: string, x: string) => x } } };
+    for (const fn of handlers.session_start ?? []) await fn({ reason: "startup" }, ctx);
+    let prompt = "BASE";
+    for (const fn of handlers.before_agent_start ?? []) prompt = ((await fn({ systemPrompt: prompt }, ctx)) as { systemPrompt?: string } | undefined)?.systemPrompt ?? prompt;
+    for (const fn of handlers.session_shutdown ?? []) await fn({ reason: "quit" }, ctx);
+    return { prompt, warned: notices.some(n => n.includes("198.51.100.7")) };
+  };
+  try {
+    Object.assign(process.env, { GEKKO_WS_ROOT: root, GEKKO_WORKSPACE: "caja", GEKKO_WORKSPACE_DIR: dir, GEKKO_SCOPE: scopeFile, GEKKO_EXEC: "toolbox" });
+    const first = await launch("198.51.100.7\n"), changed = await launch("198.51.100.8\n"), later = await launch("198.51.100.8\n");
+    ok(!first.prompt.includes("Target changed") && !first.warned, "scope: sin cambio de objetivo no hay aviso (control)");
+    ok(/198\.51\.100\.7[^]*re-validate/.test(changed.prompt) && changed.warned, "scope: al cambiar la IP el modelo recibe que lo anterior es histórico y el operador lo ve");
+    ok(later.prompt.includes("198.51.100.7") && !later.warned, "scope: en los arranques siguientes el modelo lo conserva y el operador no recibe el aviso repetido");
+    const file = join(root, ".gekko-state", "targets", "caja"), before = readFileSync(file, "utf8");
+    ok(!(await launch("")).warned && readFileSync(file, "utf8") === before && (statSync(file).mode & 0o777) === 0o600, "scope: un scope vacío no retira objetivos; el registro es 0600 y queda fuera del workspace");
+  } finally {
+    resetGuardSingletonForTest();
+    for (const [key, value] of saved) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    rmSync(root, { recursive: true, force: true });
   }
 }
 

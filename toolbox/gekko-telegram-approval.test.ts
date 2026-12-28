@@ -186,7 +186,7 @@ test("T3c server serializes split answer frames while revalidation is pending", 
         socket.write(JSON.stringify({ type: "answer", channel: "telegram", prompt: first.id, value: true, scope: "call", technique: "network", user: 1 }) + "\n");
         await entered.promise;
         socket.write(JSON.stringify({ type: "answer", channel: "telegram", prompt: second.id, value: true, scope: "call", technique: "network", user: 2 }) + "\n");
-        await tick();
+        await new Promise<void>((resolve) => setTimeout(resolve, 20)); // el servidor debe leer el segundo mensaje antes de cerrar: sin leer, el cierre llega como ECONNRESET
         release.resolve(true);
       });
       socket.on("data", (chunk: string) => { buffer += chunk; let nl; while ((nl = buffer.indexOf("\n")) >= 0) { replies.push(JSON.parse(buffer.slice(0, nl))); buffer = buffer.slice(nl + 1); } });

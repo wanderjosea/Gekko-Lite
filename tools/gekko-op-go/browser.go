@@ -221,10 +221,22 @@ func moveDownloadsSafe(downloads, workspace string) bool {
 	return true
 }
 
+// Brave y Chrome arrancan con un script que lanza el binario como hijo: esperar sólo al script dejaría la ventana abierta.
+func stopGroup(pgid int) {
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if syscall.Kill(-pgid, 0) != nil {
+			return
+		}
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGKILL)
+}
+
 func runBrowserCommand(cmd *exec.Cmd, cleanup func(), downloads, workspace, temp string) error {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sig)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		cleanup()
 		return err
@@ -235,14 +247,15 @@ func runBrowserCommand(cmd *exec.Cmd, cleanup func(), downloads, workspace, temp
 	select {
 	case err = <-wait:
 	case <-sig:
-		_ = cmd.Process.Signal(syscall.SIGTERM)
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		select {
 		case <-wait:
 		case <-time.After(3 * time.Second):
-			_ = cmd.Process.Kill()
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			<-wait
 		}
 	}
+	stopGroup(cmd.Process.Pid)
 	cleanup()
 	if moveDownloadsSafe(downloads, workspace) {
 		_ = os.RemoveAll(temp)

@@ -24,7 +24,7 @@ KB_HASH_CONSTANTS = frozenset({"aad3b435b51404eeaad3b435b51404ee", "31d6cfe0d16a
 KB_V4_RE = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?!\d|\.\d)")
 KB_V6_RE = re.compile(r"(?<![\w:.])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![\w:])")
 KB_HASH_RE = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{64}|[0-9A-Fa-f]{40}|[0-9A-Fa-f]{32})(?![0-9A-Fa-f])|\$(?:1|2[aby]|5|6|y|krb5tgs|krb5asrep)\$\S{8,}")
-KB_SECRET_RE = re.compile(r"(?i)\b(?:password|passwd|pwd|pass|token|secret|api[_-]?key)[ \t]*[=:][ \t]*([^\s'\"&,;)]+)|\bauthorization:[ \t]*(?:(?:bearer|basic)[ \t]+)?([^\s'\"]+)")
+KB_SECRET_RE = re.compile(r"(?i)\b(?:password|passwd|pwd|pass|token|secret|api[_-]?key)[\"']?[ \t]*[=:][ \t]*[\"']?([^\s'\"&,;)]+)|\bauthorization:[ \t]*(?:(?:bearer|basic)[ \t]+)?([^\s'\"]+)")
 KB_PLACEHOLDER_RE = re.compile(r"<[^<>]*>|\$\{?\w+\}?|\{[^{}]*\}|\^\w+\^|[A-Z][A-Z0-9_]{2,}|\*+|x{3,}|\.\.\.")
 KB_ENG_PATH_RE = re.compile(r"engagements/(?!<)[\w.-]")
 KB_WORKSPACES_MAX = 1000

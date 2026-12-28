@@ -124,7 +124,7 @@ toolbox apply. Full diagrams, module table and roadmap: **`docs/ARCHITECTURE.md`
   `gekko-tb-<ws>` with only the workspace and read-only `.claude/tools/` mounted (only a
   strict `ledgerCliOnly` `findings.py` call runs on the host via `execFile`, no shell).
   `LOCAL_TOOLS` are confined to the active workspace / allowed repo subtrees (excluding
-  `engagements/` and `.gekko-state/`), and subagents are blocked in `toolbox` v1. Live VPN
+  `engagements/` and `.gekko-state/`), and in `toolbox` only three file subagents run (`/gekko-agents on`). Live VPN
   and model provider setup run from `/gekko-vpn` and `/gekko-endpoint`
   (`tools/gekko-endpoint.sh` → single-writer `tools/setup_profile.py`) without `setup.sh`.
 - **`toolbox/gekko-guard.ts`** is the thin decision kernel (~430 LOC) backed by `toolbox/guard/*`,

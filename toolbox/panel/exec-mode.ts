@@ -19,7 +19,7 @@ export const plain = (s: unknown, max = REASON_MAX): string => stripControl(Stri
 // Palabras fijas que el panel publica en español: se traducen sólo al dibujar, y sólo si coinciden exactas (el resto puede ser dato).
 const PANEL_WORDS = new Set([
   "HALLAZGOS", "TÉCNICAS", "SESIÓN", "CAMBIOS", "AGRESIVO", "FALLÓ", "AUSENTE", "lista", "levantando", "caída", "sin estado", "filtrada", "sin confirmar",
-  "modo", "destructivo", "subagentes", "permitidos, SIN guard", "tools bloqueadas", "controles", "estrictos", "ejecución", "pendiente · Alt+W", "salida",
+  "modo", "destructivo", "subagentes", "permitidos, SIN guard", "sólo archivos", "tools bloqueadas", "controles", "estrictos", "ejecución", "pendiente · Alt+W", "salida",
   "internet (LAN bloq.)", "sin target", "sin datos", "inactiva", "activo", "inactivo", "desactivado", "sin configurar", "caído", "último bloqueo",
   "SIN CONTENCIÓN / host", "GEKKO_EGRESS inválido", "estado sin determinar", "GEKKO_TOOLBOX no es un ID de contenedor de 64 caracteres hexadecimales",
   "fail-closed (vacío)", "indisponible", "sin recuento", "no se pudo consultar el registro", "confirmado", "hipótesis", "por validar", "refutado",

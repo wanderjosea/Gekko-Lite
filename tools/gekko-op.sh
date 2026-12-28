@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Acceso del operador a la red filtrada de la toolbox (spec 051/098):
-#   tools/gekko-op.sh socks  <ws> [--dns IPv4] [--allow-public-dns] [--port 1080] [--http-port N]
+#   tools/gekko-op.sh socks  <ws> [--dns IPv4] [--allow-public-dns] [--port 1080] [--http-port N] [--watch-stdin]
 #   tools/gekko-op.sh forward <ws> [--dns IPv4] [--allow-public-dns] <[bind:]target:port>...
 #   tools/gekko-op.sh browser <ws> [--dns IPv4] [--allow-public-dns] [--port N] [url]
 #   tools/gekko-op.sh shell  <ws> [cmd...]        # shell CLI aislada en gekko-op-<ws> (cwd /root; workspace en $GEKKO_WORKSPACE_DIR)
@@ -23,7 +23,7 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 usage() {
   cat >&2 <<'EOF'
 uso:
-  tools/gekko-op.sh socks  <workspace> [--dns <ipv4>] [--allow-public-dns] [--port 1080] [--http-port <puerto>]
+  tools/gekko-op.sh socks  <workspace> [--dns <ipv4>] [--allow-public-dns] [--port 1080] [--http-port <puerto>] [--watch-stdin]
   tools/gekko-op.sh forward <workspace> [--dns <ipv4>] [--allow-public-dns] <[bind_port:]target:target_port>...
   tools/gekko-op.sh browser <workspace> [--dns <ipv4>] [--allow-public-dns] [--port N] [url]
   tools/gekko-op.sh shell  <workspace> [comando...]
@@ -138,7 +138,7 @@ case "$cmd" in
   socks)
     port="${GEKKO_OP_SOCKS_PORT:-1080}"
     http_port=""
-    dns_ip=""; allow_public=0
+    dns_ip=""; allow_public=0; watch_stdin=0
     while [ $# -gt 0 ]; do
       case "$1" in
         --port|-p)
@@ -152,6 +152,8 @@ case "$cmd" in
           dns_ip="$2"; shift 2 ;;
         --allow-public-dns)
           allow_public=1; shift ;;
+        --watch-stdin)
+          watch_stdin=1; shift ;;
         *) usage ;;
       esac
     done
@@ -175,6 +177,7 @@ case "$cmd" in
     bridge_args=(serve --policy-fd 3 --op-id "$op_id" --sock-dir "$sock_dir" --host 127.0.0.1 --port "$port")
     [ -z "$http_port" ] || bridge_args+=(--http-port "$http_port")
     [ -z "$dns_ip" ] || bridge_args+=(--dns "$dns_ip")
+    [ "$watch_stdin" -eq 0 ] || bridge_args+=(--watch-stdin)
     exec bash "$repo_root/tools/gekko-op-bin.sh" "$op_bin_dir" "${bridge_args[@]}" 3< <(printf "%s" "$policy_token")
     ;;
 

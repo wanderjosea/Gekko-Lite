@@ -27,7 +27,8 @@ It encodes the attack patterns and exact commands this team has designed.
 - Delegate to at most one subagent at a time. Wait for its completion before starting
   another; never fan out parallel work or delegate from a subagent. Subagents run in the
   foreground only (never `run_in_background: true`); Pi config caps concurrency at one
-  and disables nested delegation.
+  and disables nested delegation. In toolbox mode only `knowledge-curator`, `content-strategist` and `code-auditor` can
+  run (after the operator's `/gekko-agents on`), with file tools and no shell; do not ask them to run commands.
 - Thorough enumeration first; let evidence drive the next step. Do not jump to
   exploitation before matching recon findings against the KB.
 - **When a vector fails 2–3 times, stop and re-plan.** Grinding a dead hypothesis

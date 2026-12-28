@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -31,7 +32,7 @@ func TestBrowserSignalMovesDownloadsAndRemovesProfile(t *testing.T) {
 	if os.Getenv("GEKKO_BROWSER_SIGNAL_CHILD") == "1" {
 		runtime := os.Getenv("GEKKO_BROWSER_RUNTIME")
 		browser := filepath.Join(runtime, "brave-browser")
-		script := "#!/bin/sh\nprofile=\nfor arg do case \"$arg\" in --user-data-dir=*) profile=${arg#*=};; esac; done\ndownloads=$(sed -n 's/.*\"default_directory\":\"\\([^\"]*\\)\".*/\\1/p' \"$profile/Default/Preferences\")\nprintf proof > \"$downloads/proof.txt\"\ntrap 'exit 0' TERM\nwhile :; do sleep 1; done\n"
+		script := "#!/bin/sh\nprofile=\nfor arg do case \"$arg\" in --user-data-dir=*) profile=${arg#*=};; esac; done\ndownloads=$(sed -n 's/.*\"default_directory\":\"\\([^\"]*\\)\".*/\\1/p' \"$profile/Default/Preferences\")\n(trap '' HUP; exec sleep 300) &\necho $! > \"${0%/*}/hijo.pid\"\nprintf proof > \"$downloads/proof.txt\"\ntrap 'exit 0' TERM\nwhile :; do sleep 1; done\n"
 		if err := os.WriteFile(browser, []byte(script), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -95,6 +96,18 @@ func TestBrowserSignalMovesDownloadsAndRemovesProfile(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(filepath.Join(ws, "loot", "downloads", "proof.txt")); err != nil || string(raw) != "proof" {
 		t.Fatalf("download=%q err=%v", raw, err)
+	}
+	rawPID, err := os.ReadFile(filepath.Join(runtime, "hijo.pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if syscall.Kill(pid, 0) == nil {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		t.Fatal("el binario lanzado por el script del navegador sobrevivió al cierre")
 	}
 	if matches, _ := filepath.Glob(filepath.Join(runtime, "op-browser-*")); len(matches) != 0 {
 		t.Fatalf("perfil temporal conservado: %v", matches)

@@ -33,7 +33,8 @@ The operator selected the engagement workspace \`${name}\` for this session: \`$
 - It is already scaffolded. Do NOT create another engagement tree; work inside this directory.
 - Layout: \`scope.txt\` (allowlist the broker loads), \`AUTHORIZATION.md\`, \`notes.md\`, \`scripts/\`, \`canaries/\`, \`loot/\`.
 ${shells}
-- The environment variable \`GEKKO_WORKSPACE_DIR\` holds the workspace path and is available to every command, including those run by subagents.${subagentsEnabled ? `
-- Subagents run WITHOUT the guard (operator enabled them with GEKKO_ALLOW_SUBAGENTS=1): put the workspace path in their prompt.` : ""}
+- The environment variable \`GEKKO_WORKSPACE_DIR\` holds the workspace path and is available to every command, including those run by subagents.${!subagentsEnabled ? "" : mode === "toolbox" ? `
+- The operator enabled the file-only subagents (\`Agent\` tool, one at a time, foreground, only \`subagent_type\`, \`prompt\`, \`description\`): knowledge-curator (writes kb/), content-strategist (writes content/) and code-auditor (read-only). They have no shell.` : `
+- Subagents run WITHOUT the guard (operator enabled them with GEKKO_ALLOW_SUBAGENTS=1): put the workspace path in their prompt.`}
 `;
 }

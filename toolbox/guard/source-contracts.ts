@@ -20,10 +20,14 @@ export function execPathViolations(guardSrc: string, shellSrc: string): string[]
   const internetCmd = region(/^ {2}pi\.registerCommand\("gekko-internet"/m, "\n  });\n");
   const vpnCmd = region(/^ {2}pi\.registerCommand\("gekko-vpn"/m, "\n  });\n");
   const endpointCmd = region(/^ {2}pi\.registerCommand\("gekko-endpoint"/m, "\n  });\n");
+  const proxyCmd = region(/^ {2}pi\.registerCommand\("gekko-proxy"/m, "\n  });\n");
+  const browserCmd = region(/^ {2}pi\.registerCommand\("gekko-browser"/m, "\n  });\n");
+  const burpCmd = region(/^ {2}pi\.registerCommand\("gekko-burpsuite"/m, "\n  });\n");
+  const zapCmd = region(/^ {2}pi\.registerCommand\("gekko-zap"/m, "\n  });\n");
   const bringUp = region(/^export async function changeToToolbox\(/m, "\n}\n"), toOs = region(/^export function changeToOs\(/m, "\n}\n");
   const egressSwitch = region(/^export async function changeEgressMode\(/m, "\n}\n");
   const off = region(/^export async function toolboxOff\(/m, "\n}\n");
-  if (!overlay || !command || !internetCmd || !vpnCmd || !endpointCmd || !bringUp || !toOs || !egressSwitch || !off) out.push("no se encontró el overlay, /gekko-toolbox, /gekko-internet, /gekko-vpn, /gekko-endpoint, changeToToolbox, changeToOs, changeEgressMode o toolboxOff");
+  if (!overlay || !command || !internetCmd || !vpnCmd || !endpointCmd || !proxyCmd || !browserCmd || !burpCmd || !zapCmd || !bringUp || !toOs || !egressSwitch || !off) out.push("no se encontró el overlay o un comando de operador requerido");
   const inside = (i: number, ...regions: ([number, number] | null)[]) => regions.some((r) => r && i >= r[0] && i < r[1]);
   if (/\bregisterTool\s*\(/.test(prod)) out.push("el guard registra una tool para el modelo");
   for (const m of prod.matchAll(MODE_CHANGERS)) {
@@ -46,7 +50,7 @@ export function execPathViolations(guardSrc: string, shellSrc: string): string[]
     const key = dynamicEnv[1].trim();
     if (key !== "name") out.push(`el guard indexa process.env con una clave dinámica: ${key}`);
   }
-  for (const [label, at] of [["el overlay", overlay], ["Alt+W", workspaceView], ["/gekko-toolbox", command], ["/gekko-internet", internetCmd], ["/gekko-vpn", vpnCmd], ["/gekko-endpoint", endpointCmd]] as const)
+  for (const [label, at] of [["el overlay", overlay], ["Alt+W", workspaceView], ["/gekko-toolbox", command], ["/gekko-internet", internetCmd], ["/gekko-vpn", vpnCmd], ["/gekko-endpoint", endpointCmd], ["/gekko-proxy", proxyCmd], ["/gekko-browser", browserCmd], ["/gekko-burpsuite", burpCmd], ["/gekko-zap", zapCmd]] as const)
     if (at && !/ctx\.mode\s*(?:===|!==)\s*"tui"/.test(prod.slice(at[0], at[1]))) out.push(`${label} no se rehúsa por ctx.mode`);
   // Spec 058 (REQ-TMUX-019): /gekko-mirrors vive en shell-session.ts, es del operador y la rehúsa fuera de la TUI; reopenMirrors (la función que abre
   // ventanas por orden explícita) sólo se llama desde ese comando, y nunca se registra como tool del modelo.

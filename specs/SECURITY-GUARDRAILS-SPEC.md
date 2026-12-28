@@ -49,6 +49,7 @@ operator sees about security state. Files:
 
 - `toolbox/gekko-guard.ts`
 - `toolbox/guard/*`
+- `toolbox/agents/*` and `toolbox/gekko-subagent-selftest.ts`, with the definitions `.pi/agents/{knowledge-curator,content-strategist,code-auditor}.md` (file subagents, REQ-BRK-014)
 - `toolbox/gekko-panel.ts`
 - `toolbox/panel/*`
 - `toolbox/gekko-banner.ts`
@@ -136,6 +137,11 @@ The canonical list the hook reads:
 ```trust-boundary
 toolbox/gekko-guard.ts
 toolbox/guard/*
+toolbox/agents/*
+toolbox/gekko-subagent-selftest.ts
+.pi/agents/knowledge-curator.md
+.pi/agents/content-strategist.md
+.pi/agents/code-auditor.md
 toolbox/gekko-panel.ts
 toolbox/panel/*
 toolbox/gekko-banner.ts

@@ -430,7 +430,7 @@ async function launchPrepare(argv: string[]): Promise<number> {
   const baseText = mode === "pending" ? "" : readFileSync(promptBase!, "utf-8");
   const block = mode === "pending" ? pendingWorkspacePrompt(requireName(ws))
     : ws === WS_NONE ? workspacePromptBlock(null, null)
-    : workspacePromptBlock(requireName(ws), wsDir, mode, undefined, /^(?:1|true|yes)$/i.test(process.env.GEKKO_ALLOW_SUBAGENTS ?? ""), egress, hostHasTmux());
+    : workspacePromptBlock(requireName(ws), wsDir, mode, undefined, mode === "os" && /^(?:1|true|yes)$/i.test(process.env.GEKKO_ALLOW_SUBAGENTS ?? ""), egress, hostHasTmux());
   mkdirSync(dirname(promptOut!), { recursive: true });
   let promptFd: number;
   try { promptFd = openSync(promptOut!, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o600); }
@@ -508,7 +508,7 @@ async function runCli(argv: string[]): Promise<number> {
           else throw new CliError(`prompt admite salida 'scope'/'internet' o shells de os 'on'/'off', no '${a}'`);
         }
         const osShells = osShellsArg === "auto" ? hostHasTmux() : osShellsArg === "on";
-        console.log(workspacePromptBlock(requireName(name), dir, mode, undefined, /^(?:1|true|yes)$/i.test(process.env.GEKKO_ALLOW_SUBAGENTS ?? ""), egressArg, osShells));
+        console.log(workspacePromptBlock(requireName(name), dir, mode, undefined, mode === "os" && /^(?:1|true|yes)$/i.test(process.env.GEKKO_ALLOW_SUBAGENTS ?? ""), egressArg, osShells));
         return 0;
       }
       case "mode": console.log(launchMode(name)); return 0;

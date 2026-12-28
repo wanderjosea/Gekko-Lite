@@ -80,10 +80,17 @@ for types without a file. Parent and subagent share one model, so the parent wai
 of competing for context. If scheduled tasks were enabled in Pi, disable them in `/agents`
 -> **Settings** -> **Scheduling**, since scheduled triggers can bypass the concurrency queue.
 
-**Subagent tools are blocked by default.** A subagent builds its own resource loader and does
+**Subagents in toolbox mode.** `/gekko-agents on` in the TUI, with confirmation, enables only `knowledge-curator`
+(writes `kb/`), `content-strategist` (writes `content/`) and `code-auditor` (writes nothing), one at a time and in the
+foreground, without restarting Pi or removing the container. They have no shell: their `gk_*` tools come from
+`toolbox/agents/`, which confines reads and writes, fences what is read and refuses to write target data (by pattern:
+review the diff before committing; the curator does not touch the `kb/README.md` index). `/gekko-agents off` stops the
+running one. Mentions, `/agents`, schedules and nesting stay blocked. It needs `pi-subagents`.
+
+**Subagent tools are blocked by default.** A common subagent builds its own resource loader and does
 not receive the guard loaded with `-e`: its `bash` would run with no scope, DoS or limit
 checks. The guard denies the four `pi-subagents` tools (`Agent`, `SubagentWorkflow`,
-`get_subagent_result`, `steer_subagent`) unless you launch with `GEKKO_ALLOW_SUBAGENTS=1` or
+`get_subagent_result`, `steer_subagent`) unless you launch with `GEKKO_ALLOW_SUBAGENTS=1` (mode `os`) or
 enable them in the TUI with `/gekko-agents [on|off]` (asks for confirmation when enabling);
 the banner and the GUARD card show the state. **An `@agent` mention typed in the TUI and the
 schedules in `.pi/subagent-schedules/` do not go through those tools and start an unguarded
@@ -260,6 +267,8 @@ of `/gekko-policy` (Alt+P). The TUI strings are quoted as they appear:
 - **VPN per workspace:** attach a `.ovpn` to a toolbox workspace from **Alt+W -> Network -> VPN**, with `--ovpn /path/to/file.ovpn` when creating it, or when reopening it from the launcher menu (key `n` changes the network `s`/`v`/`i`; stored under `.gekko-state/ovpn/<name>`, outside the container). `tools/pi-hitl.sh` and `tools/gekko-op.sh` read it on their own; `GEKKO_OVPN` in the environment is only an explicit override. OpenVPN runs in `gekko-net-<name>` and starts by itself; the model neither sees nor stops it. With a VPN the scope is reachable only through the tunnel (if it drops, nothing leaves through the host network). Do not use the same `.ovpn` in two tunnels at once: they kick each other, and the banner warns when two running sidecars mount the same file. The network diagrams are in [`toolbox/vpn-modes.md`](../toolbox/vpn-modes.md).
 - **`/gekko-vpn [status|reconnect|off]`:** inside Pi (TUI only, with an active configured workspace and no turn running) it shows the VPN state, reconnects the current profile, or switches to another `.ovpn`, to `scope`-only egress or to `internet` without leaving the session. Changing the network replaces the sidecar containers and closes their shells, so it asks for confirmation.
 - **Operator access without Kali (`tools/gekko-op.sh`):** connects your local tools to the workspace's filtered network and VPN through a static Go engine (`tools/gekko-op-go/`, built with `CGO_ENABLED=0` by `tools/gekko-op-bin.sh` and mounted read-only into the container, with the policy token passed over FD 3) and an own container `gekko-op-<name>` (same image, no `NET_ADMIN`/`tun`/`MKNOD`, isolated in processes, `$HOME`, `/tmp` and tmux from `gekko-tb-<name>`):
+  - **From Pi:** `/gekko-proxy [on|off|status]`, `/gekko-browser [url]`, `/gekko-burpsuite` and `/gekko-zap` open the same paths without another terminal; they are also in `Alt+W` and work while the model has a turn in flight. They need the local TUI and an active `toolbox` workspace. The bridge and browsers survive `/reload`; leaving Pi closes only those the session opened. They do not follow a change of scope, VPN, egress or mode: the TUI warns and you restart the bridge with `/gekko-proxy off` and `on`.
+  - **Burp and ZAP:** Burp gets a temporary project configuration, never your personal profile. ZAP uses one profile per workspace in `.gekko-state/zap/<ws>`, which keeps sessions and add-ons with target data: delete it when the work ends. ZAP uses the system Java: 17 or later with window support, not the headless package (Fedora: `java-25-openjdk`; Debian/Kali: `default-jre`). They are looked up in `~/BurpSuite`, `~/ZAP_*`, `/opt/zaproxy` and `PATH`, or in `GEKKO_BURP` and `GEKKO_ZAP`; if one is missing, the bridge stays open and the TUI shows its address.
   - `tools/gekko-op.sh socks <ws> [--port 1080] [--http-port <port>]` opens a SOCKS5 bridge only on `127.0.0.1:<port>` (same local UID) over a private Unix socket unreachable from `gekko-tb-<ws>`. With `--http-port` it also publishes a strict `HTTP/1.1 CONNECT` proxy (same UID, same policy, only the `CONNECT` method) for clients that only speak `HTTP_PROXY`/`HTTPS_PROXY`. In Burp or Caido point the upstream SOCKS proxy at `127.0.0.1:1080` with DNS lookups over SOCKS (names resolve from the sidecar's `/etc/hosts`, no DNS leak); it also serves a browser, `xfreerdp` or `vncviewer`. It adds no egress of its own and rejects loopback, `0/8`, link-local, IPv6 and the container's own addresses. Keep Burp bound strictly to `127.0.0.1`.
   - `tools/gekko-op.sh forward <ws> [<bind_port>:]<target>:<port>...` forwards one or more local TCP ports to targets reachable from the workspace network.
   - `tools/gekko-op.sh browser <ws> [--port N] [url]` opens a disposable Chromium whose traffic goes only through the workspace network.

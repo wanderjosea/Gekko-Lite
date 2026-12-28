@@ -20,6 +20,7 @@ export function renderBar(state: PanelState, width: number, railVisible: boolean
   if (!railVisible || b.guard !== "ON") add(5, 0, `guard ${drawnWord(b.guard)}`);
   if (state.exec) add(5.2, 2.5, `exec ${state.exec.mode === "os" ? "os" : `toolbox ${drawnWord(state.exec.state ?? "?")}`}`); // el motivo de `caída` vive en el rail: la barra no lleva texto de docker
   if (state.exec && egressWord(state.exec)) add(5.3, 2.6, `${t("salida")} ${drawnWord(egressWord(state.exec)!)}`); // spec 030; cede antes que `exec`
+  if (state.indicators?.operatorBridge) add(5.4, 2.7, `SOCKS5 :${state.indicators.socks5Port ?? "?"}`);
   if (!railVisible) {
     add(5.5, 2, b.workspace ? `ws ${b.workspace}` : t("sin workspace"));
     add(6, 3, `scope ${b.scope}`);

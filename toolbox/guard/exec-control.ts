@@ -87,7 +87,7 @@ import { type Limits, checkLimits, forgetLoops, intEnv, newState, recordResult, 
 import { containerRuntimeBlock, coordEnvBlock, launchEnvironmentBlock, operatorToolBlock } from "./operator-tools.ts";
 import { envFlag, osShellsActive, osTmuxNotice, toOsBlockNote } from "./os-shells.ts";
 import { type Cidr, LOCAL_TOOLS, hostsOf, localScope, onGuardError, parseScopeLine, resultPolicy, scanInput, scopeAdded, scopeFromHosts, scopeText } from "./scope.ts";
-import { SUBAGENTS_DENY, SUBAGENT_TOOLS, findSubagentSchedules, isAgentsCommand, isSubagentMention } from "./subagents.ts";
+import { GUARD_SINGLETON_KEY, SUBAGENTS_DENY, SUBAGENT_TOOLS, findSubagentSchedules, isAgentsCommand, isSubagentMention } from "./subagents.ts";
 
 export {
   COORD_DIAG_CODES, COORD_FAIL_CLOSED_TEXT, COORD_TOOLS, formatCoordInboxBatch, formatCoordToolResult, type FormattedCoordInbox,
@@ -172,6 +172,7 @@ export async function decideWithOwnIps(input: Record<string, unknown>, scope: Re
 // Alt+W, el overlay de /gekko-policy y /gekko-toolbox. Ninguna tool del modelo llega a estas funciones.
 export type ExecRunResult = { code: number | null; out: string; err: string; timedOut: boolean };
 export type ExecRun = (file: string, args: string[], timeoutMs: number, lockFd?: number) => Promise<ExecRunResult>;
+export type ExecSpawn = typeof spawn;
 export type ExecChange = { ok: boolean; note: string; filterApplied?: boolean };
 export type ContainerLookup = { kind: "absent" } | { kind: "found"; id: string; running: boolean } | { kind: "error"; reason: string };
 
@@ -200,7 +201,7 @@ const realExecRun: ExecRun = (file, args, timeoutMs, lockFd) => new Promise((res
   });
 });
 // Costura de prueba: el gate inyecta un docker/CLI falso y el arnés con docker real apunta `cli` a su copia del repo.
-export const execDeps: { run: ExecRun; cli: string | null } = { run: realExecRun, cli: null };
+export const execDeps: { run: ExecRun; spawn: ExecSpawn; cli: string | null } = { run: realExecRun, spawn, cli: null };
 // Spec 039 (REQ-WS-016): una línea del registro de red al cambiar de modo y tras empujar el scope al lateral. La captura es la del
 // lanzador (`captureNetRecord`: host en `os`, el lateral gekko-net-<ws> en `toolbox`); la raíz es la del workspace activo. Nunca lanza.
 // Costura de prueba: el selftest la cambia por un espía para que las llamadas a docker de los otros casos no cambien.
@@ -232,7 +233,7 @@ export type GuardExecState = {
   hostsPushed: boolean;
   scopeHostPairs: [string, string][];
 };
-export const GUARD_SINGLETON_KEY = Symbol.for("gekko.guard.singleton");
+export { GUARD_SINGLETON_KEY };
 export function getGuardExecState(): GuardExecState {
   const global = globalThis as Record<symbol, { exec?: GuardExecState } | undefined>;
   const holder = global[GUARD_SINGLETON_KEY] ??= {};

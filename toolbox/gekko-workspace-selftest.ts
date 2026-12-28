@@ -1548,7 +1548,9 @@ export async function runWorkspaceSelftest(counts: Map<string, number> = new Map
   ok(!/delegate/i.test(block) && !/task prompt/i.test(block), "WS-008: con los subagentes bloqueados (por defecto) el prompt no manda delegar en ninguno");
   const withSubagents = workspacePromptBlock("acme", "/r/engagements/acme", "os", undefined, true);
   ok(withSubagents.includes("Subagents run WITHOUT the guard (operator enabled them with GEKKO_ALLOW_SUBAGENTS=1): put the workspace path in their prompt."), "WS-008: con GEKKO_ALLOW_SUBAGENTS encendido el prompt dice que corren SIN guard y manda pasar la ruta");
-  ok(workspacePromptBlock("acme", "/r/engagements/acme", "toolbox", "gekko-tb-acme", true).includes("WITHOUT the guard"), "WS-008: también en modo toolbox");
+  const inToolbox = workspacePromptBlock("acme", "/r/engagements/acme", "toolbox", "gekko-tb-acme", true);
+  ok(!inToolbox.includes("WITHOUT the guard") && ["knowledge-curator", "content-strategist", "code-auditor"].every((agent) => inToolbox.includes(agent)),
+    "WS-008: en toolbox nombra sólo los tres agentes de archivos");
   ok(/already scaffolded/i.test(block) && /Do NOT create another/i.test(block), "WS-008: ya está montado y no hay que crear otro árbol");
   const none = workspacePromptBlock(null, null);
   ok(!none.includes("engagements/"), "WS-008: sin workspace no nombra ninguna ruta");

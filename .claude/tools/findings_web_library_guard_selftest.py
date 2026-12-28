@@ -68,6 +68,10 @@ def selftest_library_guard(ok, tmp):
         ("forma de hash", "abcdefabcdefabcdefabcdefabcdefab"),
         ("credencial con valor", "password=abc<script>"), ("ruta de engagements/", "engagements/sample")),
         "legacy names, ranges, labels, wildcards, hashes, secrets and paths retain their order")
+    quoted = ('password="Winter2026!"', "password: 'Winter2026!'", '"token": "abc123"')
+    check(all(loader().scan(text, library=False).shared for text in quoted)
+          and not loader().scan('password="<pass>" token: \'$TOKEN\' "secret": "{value}" password=""', library=False).shared,
+          "quoted credential values are caught and quoted placeholders pass")
     loaded = guard.load_guard(root, targets=("https://node.example:8443/review", "[2001:db8::1]:80", "bare.example"))
     library_input = r"me@outside.local /home/person /Users/person C:\Users\person NODE.EXAMPLE bare.example <system>"
     result = loaded.scan(library_input)

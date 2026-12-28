@@ -183,6 +183,7 @@ type WorkspaceSession = {
   run?: Run;
   resolve?: PickIo["resolve"];
   recoverScope?(staged: string): Promise<void>;
+  operatorTools?: boolean;
 };
 
 const safeSetting = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "?");
@@ -317,7 +318,7 @@ async function preparePostgres(ui: WorkspaceUI, idle: () => boolean, root: strin
 export async function configureWorkspace(
   ui: WorkspaceUI, idle: () => boolean, apply: (text: string, mode: ExecMode, fd: number) => Promise<void>,
   session: WorkspaceSession,
-): Promise<boolean> {
+): Promise<boolean | "browser" | "burp" | "zap" | "proxy"> {
   const name = requireName(process.env.GEKKO_WORKSPACE), root = rootDir();
   const before = reviewWorkspace(name);
   const { dir, state } = before;
@@ -347,17 +348,23 @@ export async function configureWorkspace(
     const effective: WorkspaceNetwork = envVpn ? { kind: "vpn", ovpn: envVpn } : net;
     const network = mode === "toolbox" ? networkLabel(effective) : mode === "os" ? t("Host sin filtro") : t("Solo para Toolbox");
     const saveOption = session.pending ? t("Activar") : t("Guardar");
+    const browser = t("Navegador desechable"), burp = "Burp Suite", zap = "OWASP ZAP", proxy = t("Puente SOCKS5");
     const options = [
       t("Objetivos · ") + displayTargets(targets),
       t("Ejecución · ") + (mode === "os" ? "OS" : mode === "toolbox" ? "Toolbox" : t("sin elegir")),
       t("Red · ") + network,
       ...(!session.pending && postgres ? [postgresOption] : []),
+      ...(session.operatorTools ? [browser, burp, zap, proxy] : []),
       saveOption,
       cancel,
     ];
     const choice = await ui.select(`Workspace · ${nameAndType}\n${current}${saved}\n` + t("Borrador"), options);
     if (!choice || choice === cancel) return false;
-    if (choice === postgresOption && !session.pending && postgres) {
+    if (choice === browser && session.operatorTools) return "browser";
+    else if (choice === burp && session.operatorTools) return "burp";
+    else if (choice === zap && session.operatorTools) return "zap";
+    else if (choice === proxy && session.operatorTools) return "proxy";
+    else if (choice === postgresOption && !session.pending && postgres) {
       await preparePostgres(ui, idle, root, name, state?.identity, await reviewPostgres(root, name), "manual");
     } else if (choice === options[0]) {
       targets = await editWorkspaceTargets(ui, targets, session.resolve ?? resolveHost) ?? targets;

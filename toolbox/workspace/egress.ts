@@ -90,7 +90,7 @@ export function egressModePath(root: string, ws: string): string {
   return join(root, ".gekko-state", "egress", ws);
 }
 
-export function checkStateSubdir(root: string, sub: "egress" | "ovpn" | "telegram" | "onboarding" | null, create: boolean): void {
+export function checkStateSubdir(root: string, sub: "egress" | "ovpn" | "telegram" | "onboarding" | "targets" | null, create: boolean): void {
   const uid = process.getuid?.();
   const stateDir = join(root, ".gekko-state");
   const dirs = sub === null ? [stateDir] : [stateDir, join(stateDir, sub)];

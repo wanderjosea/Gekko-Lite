@@ -57,7 +57,7 @@ export function panelDetailLines(d: PanelDetail, now: number, width = 80): strin
 export type PanelRuntime = {
   mode: ModeState; activity: Activity; kb: KbLog; shells: ShellRegistry;
   lastBlock: string | null; guard: GuardHealth;
-  scope: string[]; auth: Authorization[]; destructive: boolean; subagents: boolean; detailOpen: boolean; turns: number;
+  scope: string[]; auth: Authorization[]; destructive: boolean; subagents: boolean | "files"; detailOpen: boolean; turns: number;
   counts: { ok: number; blocked: number; error: number }; // tool outcomes + blocks, for the SESIÓN card (spec 008)
   mirror: boolean; // spec 011: abrir ventana espejo por shell nueva; leer `!== false` (un singleton viejo no trae el campo)
   policyDuration?: PolicyDuration; // spec 058: duración de los toggles NUEVOS de /gekko-policy; leer con currentDuration() (un singleton viejo no trae el campo)

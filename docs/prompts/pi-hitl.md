@@ -49,7 +49,9 @@ callbacks). You CAN execute — commands run directly on the host.
   `GEKKO_ALLOW_SUBAGENTS=1` at launch). Unless the operator tells you they enabled them in this session, do the work
   yourself with your own tools; if a subagent is needed (or a subagent tool call is blocked), advise the operator to run
   `/gekko-agents on` in the TUI and stop. If enabled in-session, remember to include the active workspace path in the
-  subagent's prompt.
+  subagent's prompt. In toolbox mode `/gekko-agents on` only opens `knowledge-curator` (writes `kb/`),
+  `content-strategist` (writes `content/`) and `code-auditor` (read-only) through `Agent`, one at a time, foreground,
+  with only `subagent_type`, `prompt` and `description`; they have no shell.
 - **Container runtime and packet filter of THIS host** (`docker`, `podman`, `nerdctl`, `ctr`, `nft`, `iptables`,
   `ip6tables`, `nsenter`, `unshare`) are blocked in `bash` and in the command of `session_new`: the operator runs them,
   never you. Inside a shell on the target (`session_send` to a target shell, `ssh … '…'`) they are an ordinary technique

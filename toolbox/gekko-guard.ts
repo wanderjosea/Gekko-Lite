@@ -25,8 +25,9 @@ import { fenceNote, kbVerifiedRead, kbWrap, sanitizeContent } from "./guard/kb-v
 import { containerRuntimeBlock, coordEnvBlock, launchEnvironmentBlock, operatorToolBlock } from "./guard/operator-tools.ts";
 import { t } from "./panel/i18n.ts";
 import { LOCAL_TOOLS, hostsOf, onGuardError, resultPolicy, scanInput, scopeText } from "./guard/scope.ts";
-import { SUBAGENTS_DENY, SUBAGENT_TOOLS, isAgentsCommand, isSubagentMention } from "./guard/subagents.ts";
+import { SUBAGENTS_DENY, SUBAGENT_TOOLS, fileSubagentBlock, isAgentsCommand, isSubagentMention } from "./guard/subagents.ts";
 import { mountProviderNotice } from "./guard/provider-notice.ts";
+import { stopOwnedProcesses } from "./guard/tui-bridge.ts";
 
 export {
   COORD_DIAG_CODES,
@@ -196,17 +197,19 @@ export function getGuardSingleton(): GuardHostState {
       scopePath: null, scopeMtime: 0, approvedHosts: [], approvedText: "", lastToolboxCheckAt: 0, postCompactPending: false,
     }, current, {
       registeredApis: new WeakSet<ExtensionAPI>(), state: current?.state ?? newState(),
-      exec: current?.exec ?? getGuardExecState(),
+      exec: current?.exec ?? getGuardExecState(), bridge: current?.bridge ?? {},
     });
   }
   const singleton = global[GUARD_SINGLETON_KEY]!;
   singleton.exec ??= getGuardExecState();
+  singleton.bridge ??= {};
   return singleton;
 }
 
 export function resetGuardSingletonForTest(): void {
   const global = globalThis as Record<symbol, GuardHostState | undefined>;
   global[GUARD_SINGLETON_KEY]?.stopLiveTimers?.();
+  if (global[GUARD_SINGLETON_KEY]?.bridge) stopOwnedProcesses(global[GUARD_SINGLETON_KEY].bridge);
   if (global[GUARD_SINGLETON_KEY]) global[GUARD_SINGLETON_KEY].postCompactPending = false;
   delete global[GUARD_SINGLETON_KEY];
   runtime.skipContainment = false;
@@ -285,6 +288,12 @@ function mountResultEnforcement(pi: ExtensionAPI, bindings: GuardResultBindings)
       await bindings.reloadScope(ctx); // dentro del try: si el reload falla, el guard cae fail-closed, no pasa la llamada
       const skipNow = bindings.isHostUncontainedNow();
       if (SUBAGENT_TOOLS.has(ev.toolName) && !bindings.allowSubagents()) return deny(SUBAGENTS_DENY);
+      const isFileSubagentCall = SUBAGENT_TOOLS.has(ev.toolName) && bindings.subagents.contained();
+      if (isFileSubagentCall) {
+        if (ctx.mode !== "tui") return deny("GEKKO: en toolbox los subagentes sólo arrancan desde la TUI local.");
+        const reason = fileSubagentBlock(ev.toolName, input, bindings.subagents.run);
+        if (reason) return deny(reason);
+      }
       if (LOCAL_TOOLS.has(ev.toolName) && !skipNow && parseExecMode(process.env.GEKKO_EXEC ?? null) === "toolbox") {
         const bound = checkLocalToolInput(ev.toolName, input, ctx.cwd ?? process.cwd(), {
           wsDir: process.env.GEKKO_WORKSPACE_DIR || undefined,
@@ -343,6 +352,11 @@ function mountResultEnforcement(pi: ExtensionAPI, bindings: GuardResultBindings)
       }
       const l = checkLimits(state, ev.toolName, input, limits); // stage 4 (stateful: loop/caps)
       if (l.block) return deny(l.reason!);
+      if (isFileSubagentCall) {
+        const type = String(input.subagent_type);
+        bindings.subagents.run = { type, toolCallId: ev.toolCallId, changed: new Set() };
+        if (ctx.hasUI) ctx.ui.notify(t("GEKKO: subagente {agent} en marcha", { agent: type }), "info");
+      }
     } catch (e) {
       const r = onGuardError(e);
       runtime.guard = r.guard;

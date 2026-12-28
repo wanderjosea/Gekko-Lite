@@ -13,6 +13,14 @@ Each file here is a thin adapter: frontmatter (`name`, `description`, `tools`,
 `.claude/agents/<name>.md`. Do **not** duplicate the full prompt here — edit the
 role in `.claude/agents/` and every runtime (Claude / Codex / Pi) follows it.
 
+## File-only agents in toolbox
+
+`knowledge-curator`, `content-strategist` and `code-auditor` declare **no built-in tools**: `tools: ext:gekko-*` plus
+`extensions: toolbox/agents/gekko-*.ts` (relative to the repo root, Pi's cwd). That extension carries the read bounds,
+fencing and write checks, so a missing extension means no tools and no spawn. Never add a built-in tool to them: an
+agent with built-ins starts unprotected when the extension fails. `/gekko-agents on` enables exactly these three in
+toolbox mode (REQ-BRK-014).
+
 ## Activation
 
 1. **Install the subagents extension**: `pi install npm:@tintinweb/pi-subagents`. It
@@ -27,8 +35,9 @@ role in `.claude/agents/` and every runtime (Claude / Codex / Pi) follows it.
    mentions and `/agents`.
 
 The guard denies the subagent tools by default; enable them for a session with
-`GEKKO_ALLOW_SUBAGENTS=1` or `/gekko-agents on`. A subagent does not receive the
-guard, so read the warning in [`docs/pi-hitl.md`](../../docs/pi-hitl.md) first.
+`GEKKO_ALLOW_SUBAGENTS=1` or `/gekko-agents on`. In toolbox mode that
+command opens only the three file-only agents above. Any other subagent does not receive
+the guard, so read the warning in [`docs/pi-hitl.md`](../../docs/pi-hitl.md) first.
 
 ## Local-model constraints (why these differ from the Claude/Codex mirrors)
 

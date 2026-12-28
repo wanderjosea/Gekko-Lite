@@ -56,6 +56,11 @@ tools/ws-test.sh
 .claude/tools/kb_manifest.py
 .claude/tools/kb_manifest_selftest.py
 toolbox/gekko-harness-selftest.ts
+toolbox/agents/*
+toolbox/gekko-subagent-selftest.ts
+.pi/agents/knowledge-curator.md
+.pi/agents/content-strategist.md
+.pi/agents/code-auditor.md
 toolbox/gekko-onboarding-selftest.ts
 tools/pi-config-warnings.sh
 .claude/tools/findings_selftest.py

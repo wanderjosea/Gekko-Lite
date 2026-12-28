@@ -10,7 +10,7 @@ import { piCoreDir } from "./pi-core-selftest.ts";
 
 import { buildPanelState, runtime } from "./gekko-panel.ts";
 import { checkLocalPath, reviewWorkspace, scopeEntries } from "./gekko-workspace.ts";
-import { absolutePath, execDeps, netRecorder, parseAgentsCommand, pendingKbRead } from "./gekko-guard.ts";
+import { absolutePath, execDeps, getGuardSingleton, netRecorder, parseAgentsCommand, pendingKbRead } from "./gekko-guard.ts";
 
 type Handlers = Record<string, (ev: unknown, ctx?: unknown) => unknown>;
 type CommandHandler = (args: string, ctx: unknown) => Promise<void> | void;
@@ -343,6 +343,44 @@ export async function runHarnessSelftest(req: (id: string) => void, ok: (c: bool
     ok(!await blocks(live, "Agent", subInput) && runtime.subagents === true, "SUB: /gekko-agents sin argumentos alterna off → on tras confirmar");
     await live.commands["gekko-agents"]("", tuiCtx(false));
     ok(await blocks(live, "Agent", subInput) && runtime.subagents === false, "SUB: /gekko-agents sin argumentos alterna on → off al instante");
+    // ── REQ-BRK-014: en toolbox el permiso abre sólo los agentes de archivos, desde la TUI y de a uno ──
+    req("REQ-BRK-014");
+    resetGuardSingletonForTest();
+    const contained = mount({ GEKKO_EXEC: "toolbox" });
+    const inToolbox = async <T>(run: () => Promise<T>): Promise<T> => {
+      const saved = process.env.GEKKO_EXEC;
+      process.env.GEKKO_EXEC = "toolbox";
+      try { return await run(); }
+      finally { if (saved === undefined) delete process.env.GEKKO_EXEC; else process.env.GEKKO_EXEC = saved; }
+    };
+    const panelCtx = () => ({ ...tuiCtx(true), getContextUsage: () => undefined });
+    const fileInput = { prompt: "review toolbox/", description: "audit", subagent_type: "code-auditor" };
+    let calls = 0;
+    const agent = (input: Record<string, unknown>, ctx: unknown = panelCtx()) =>
+      inToolbox(async () => (await contained.tool_call({ toolName: "Agent", toolCallId: `a${++calls}`, input }, ctx)) as Verdict);
+    await inToolbox(() => contained.commands["gekko-agents"]("on", { mode: "headless", hasUI: false, cwd: repo, ui: { notify: () => {}, confirm: async () => true } }) as Promise<void>);
+    ok((await agent(fileInput))?.block === true, "107-AC1: en toolbox, sin activar desde la TUI, Agent sigue bloqueado");
+    await inToolbox(() => contained.commands["gekko-agents"]("on", panelCtx()) as Promise<void>);
+    ok(runtime.subagents === "files" && JSON.stringify(buildPanelState(runtime, {}, 1)).includes("sólo archivos"), "107-AC1: activado en toolbox, la card dice «sólo archivos»");
+    ok((await agent(fileInput, headless))?.block === true, "107-AC1: activado, una llamada sin TUI sigue bloqueada");
+    ok(/tipo no permitido/.test((await agent({ ...fileInput, subagent_type: "general-purpose" }))?.reason ?? ""), "107-AC2: otro tipo se niega con el motivo");
+    notes.length = 0;
+    ok((await agent(fileInput))?.block !== true && notes.some((note) => note.includes("code-auditor en marcha")), "107-AC9: arranca el agente permitido y la TUI lo dice");
+    ok(/de a uno/.test((await agent(fileInput))?.reason ?? ""), "107-AC2: con uno en marcha no arranca otro");
+    getGuardSingleton().subagents!.reportChange("code-auditor", "kb/x\n\u001b[31m.md");
+    await inToolbox(async () => contained.tool_execution_end({ toolCallId: `a${calls - 1}`, isError: false }, panelCtx()));
+    ok(notes.some((note) => note.includes("terminó") && note.includes("kb/x .md")) && !notes.some((note) => /[\n\u001b]/.test(note)) && (await agent(fileInput))?.block !== true,
+      "107-AC9: al terminar, la TUI lista lo cambiado y libera el turno");
+    ok((await contained.tool_call({ toolName: "Agent", toolCallId: "os", input: { ...fileInput, subagent_type: "general-purpose" } }, panelCtx()) as Verdict)?.block === true,
+      "107-AC1: lo confirmado en toolbox no abre los subagentes sin guard del modo os");
+    await inToolbox(() => contained.commands["gekko-agents"]("off", panelCtx()) as Promise<void>);
+    ok((await agent(fileInput))?.block === true && getGuardSingleton().subagents!.run?.revoked === true, "107-AC8: off revoca el que corre y niega los siguientes");
+    await inToolbox(() => contained.commands["gekko-agents"]("on", panelCtx()) as Promise<void>);
+    await contained.tool_execution_end({ toolCallId: "other", isError: false }, panelCtx()); // ya en os: se redibuja la card
+    ok(runtime.subagents === false, "107-AC1: al pasar a os la card deja de decir que están habilitados");
+    await contained.commands["gekko-agents"]("off", panelCtx());
+    ok((await agent(fileInput))?.block === true, "107-AC8: off en os borra también lo confirmado en toolbox");
+
     mount(); // deja el runtime compartido en el estado de siempre
     let prompt = "";
     try { prompt = readFileSync(`${repo}/docs/prompts/pi-hitl.md`, "utf-8"); } catch { /* ausente: el caso de abajo falla */ }

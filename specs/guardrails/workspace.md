@@ -95,10 +95,10 @@ Removing the default provider MUST also remove `GEKKO_PROVIDER`/`GEKKO_MODEL` fr
 In pending mode, `pendingWorkspacePrompt` MUST announce only chat and KB reading.
 After activation, the next turn MUST replace that notice with the active session's instructions (REQ-WS-019).
 `workspacePromptBlock` with an active workspace MUST include the absolute path, that the `session_*` shells are born there, that `bash` runs at the repo root, that another tree must not be created and the name of the variable `GEKKO_WORKSPACE_DIR`.
-Only when the operator enabled subagents (`GEKKO_ALLOW_SUBAGENTS`, REQ-BRK-008) it MUST add the order to pass the path when delegating, saying they run WITHOUT the guard.
+Only when the operator enabled subagents (REQ-BRK-008) it MUST add: in `os`, the order to pass the path when delegating, saying they run WITHOUT the guard; in `toolbox`, only the three file agents of REQ-BRK-014.
 Without a workspace it MUST NOT name any path.
 - **WHEN** `workspacePromptBlock("acme", "/r/engagements/acme")` without and with the subagents switch (also in toolbox mode) and `workspacePromptBlock(null, null)`.
-- **THEN** the first contains the path, `GEKKO_WORKSPACE_DIR` and the mentions of `session_` and `bash`, and does not tell the model to delegate; with the switch it carries «Subagents run WITHOUT the guard (operator enabled them with GEKKO_ALLOW_SUBAGENTS=1): put the workspace path in their prompt.»; the second does not contain `engagements/`.
+- **THEN** the first contains the path, `GEKKO_WORKSPACE_DIR` and the mentions of `session_` and `bash`, and does not tell the model to delegate; with the switch in `os` it carries «Subagents run WITHOUT the guard (operator enabled them with GEKKO_ALLOW_SUBAGENTS=1): put the workspace path in their prompt.» and in `toolbox` it names the three agents and does not say «WITHOUT the guard»; the second does not contain `engagements/`.
 - Code: `toolbox/workspace/prompt.ts` `workspacePromptBlock`, `pendingWorkspacePrompt`; `tools/pi-hitl.sh` (generated prompt)
 - Limit: it is text for the model: it does not force anything.
 
@@ -534,7 +534,7 @@ In `toolbox` without `--dangerously-skip-containment`, `bash` and `!command` MUS
 Only `findings.py` validated by `parseLedgerCliArgv` runs on the host, through `execFile` without a shell.
 `LOCAL_TOOLS` MUST stay confined to the workspace and the allowed repo.
 `changeToOs` and `/gekko-toolbox off` MUST NOT go to `os`; `checkToolbox` MUST revalidate nftables and pause on drift; `gekkoGuard()` MUST be idempotent.
-Subagents MUST be blocked in `tool_call`, `input` (`@<handle>`, `/agents`), schedules and every runtime request whose `sessionId` differs from the parent's, even if a registered command consumes the input.
+Subagents MUST be blocked in `tool_call`, `input` (`@<handle>`, `/agents`), schedules and every runtime request whose `sessionId` differs from the parent's, even if a registered command consumes the input; the only exception is the three file agents of REQ-BRK-014, enabled by the operator.
 Only Pi's internal summary form is excepted (`cacheRetention: none`, no turn/tool callbacks), used by parent compaction/tree with its own routing id; cache warming with the parent ID stays allowed.
 `parseLedgerCliArgv` MUST also accept `--screenshot`, `--screenshot-caption` and `--screenshot-caption-file` in `add` and `set`, confine file paths to the real workspace rewriting them relative to it, and expose in resolution errors only `errno.code` or `invalid_path`, never host destination paths.
 `detectImageMimeType` MUST go through the same `assertBound('read', ...)` as `access`/`readFile`.
@@ -762,6 +762,7 @@ The argv MUST force SOCKS5 even for loopback and disable QUIC, unproxied WebRTC 
 The profile and the downloads staging MUST be private `0700`, outside the workspace and the personal profile; Preferences MUST pin the staging and disable safe-browsing, prediction, suggestions and sync.
 Each profile MUST hold an exclusive `flock` during the invocation.
 The next start MUST skip profiles with an active lock, delete only its own leftovers without downloads, and warn without deleting if it finds quarantined downloads.
+On `SIGTERM` the engine MUST close the browser's whole process group, including the binary started by a wrapper script such as Brave's.
 Cleanup MUST affect only the invocation's processes/profiles and keep the quarantine if the destination under `loot/downloads` stops being safe.
 - **WHEN** compatible/hostile binaries, valid and invalid URLs, exact argv and Preferences, signals, destination symlinks, leftovers and a sentinel Chromium.
 - **THEN** only the allowed browser starts with the disposable profile and no cleanup reaches foreign resources.
@@ -786,3 +787,17 @@ It MUST reject methods other than `CONNECT`, bare `CR`/`LF`, `NUL`, `obs-fold`, 
 - **THEN** only an allowed `CONNECT` reaches the tunnel after `05 00` and no `argv` contains code or `policy_token`.
 - Code: `tools/gekko-op-go/bridge.go`, `tools/gekko-op-go/selftest.go`; `tools/gekko-op.sh`
 - Limit: same same-UID limit as REQ-OP-001; it supports neither a cleartext HTTP proxy nor TLS MITM.
+
+### REQ-OP-011 — Only the TUI operator opens and keeps the bridge, browser, Burp or ZAP of the active workspace
+The commands `/gekko-proxy`, `/gekko-browser`, `/gekko-burpsuite` and `/gekko-zap`, and their `Alt+W` actions, MUST refuse outside a local TUI with an active workspace in `toolbox` mode and finished setup; the model's turn MAY still be in flight.
+They MUST launch `tools/gekko-op.sh` with an argument list, without a shell or `--dns`; a browser URL MUST be HTTP(S) and not start with `-`.
+The bridge MUST pass `--watch-stdin`, count as ready only on the engine's `socks5h://127.0.0.1:<port>` line, retry with an ephemeral port if `1080` is taken, be reused within the session, and close the previous one before opening another workspace.
+The browser MUST start without blocking the command and be recorded next to the bridge in the singleton. `/reload` MUST keep both; on leaving Pi it MUST close the bridge through stdin and send `SIGTERM` only to its own browsers so the engine cleans their profiles.
+Visible errors MUST be bounded, without control characters or `policy_token`. Turning off during startup MUST cancel it, and a bridge that ends on its own MUST be reported by the current session, never through a replaced session's context.
+Burp MUST receive a temporary `0600` file through `--config-file=<path>` (it rejects the space-separated form), with `project_options.connections.socks_proxy` at `127.0.0.1:<port>`, DNS over SOCKS, empty user/password and `use_user_options: false` in the same object; the file MUST be deleted when Burp ends or on leaving Pi, without writing the personal profile.
+ZAP stores in its profile what it receives through `-config`, so it MUST receive the SOCKS5 with `-dir` in `.gekko-state/zap/<ws>` (`0700`), never the personal one nor the workspace folder, where the container could leave an add-on that would run on the host.
+If Burp or ZAP is missing, fails or ends with an error, the bridge MUST stay and the TUI MUST show host, port and DNS over SOCKS; if ZAP closed because Java is missing, too old or has no window support, it MUST say what to install. The browser MUST be delegated to the disposable profile of `REQ-OP-008`.
+Every child MUST receive an environment without provider credential variables. If `scope.txt`, the VPN, the egress or the Toolbox mode change with a bridge or browser open, the TUI MUST warn once that the previous snapshot is still in force and must be restarted with `/gekko-proxy off` and `on`.
+- **WHEN** the selftest injects processes for a late announcement, a taken port, a hostile failure, reuse, reload/quit, missing/closed Burp and ZAP, an active turn, a workspace/network change, an environment with keys, remote/headless/OS contexts and valid/hostile URLs.
+- **THEN** only the eligible local order opens processes; the announced port and the temporary configuration are exact, and no foreign child, profile, token or configuration is adopted or destroyed.
+- Limit: an open bridge keeps the policy and network snapshot of its start. Detection covers `GEKKO_BURP`, `BurpSuite*` under `~/BurpSuite`, `burpsuite` in `PATH`, `GEKKO_ZAP`, `~/ZAP_*`, `/opt/zaproxy` and `zap.sh`/`zaproxy` in `PATH`; it installs neither tool and sets up no certificates, extensions or MITM.

@@ -129,6 +129,12 @@ export function realEnsureOpBinDir(root: string, uid: number): string {
   return ensurePrivateDirChain([stateDir, opBinDir(root)], uid);
 }
 
+/** Perfil de ZAP del workspace. Fuera de la carpeta montada: un complemento plantado desde el contenedor correría en el host. */
+export function ensureZapDir(root: string, ws: string, uid: number): string {
+  const stateDir = join(root, ".gekko-state"), base = join(stateDir, "zap");
+  return ensurePrivateDirChain([stateDir, base, join(base, requireName(ws))], uid);
+}
+
 export type EnsureOpOpts = {
   root: string; ws: string; mode: ExecMode; image: string; ovpn?: string;
   scope?: string[]; hosts?: [string, string][]; egress?: EgressMode; dns?: string[]; uid: number; run: Run;

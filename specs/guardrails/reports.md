@@ -955,7 +955,7 @@ It MUST NOT write under `kb/`, and `.gitignore` MUST carry `/docs/kb-inbox/`.
 - an IP outside the documentation ranges, inside a network of a `scope.txt` or with leading zeros;
 - the name of a directory of `engagements/`, or a host or label of an eligible `scope.txt`, as a whole word and case-insensitively;
 - a non-empty hash of 32, 40 or 64 hex, or one with a known prefix (`$6$`, `$krb5tgs$`…);
-- a `password`, `token`, `secret`, `api_key`… or `Authorization:` credential whose value is not a placeholder;
+- a `password`, `token`, `secret`, `api_key`… (key and value with or without quotes) or `Authorization:` credential whose value is not a placeholder;
 - an `engagements/` path that is not followed by `<`, or a term of a `terminos.txt`.
 The 422 MUST show only escaped pieces of the operator's text (≤ 80 characters, up to 20, and how many were left out) with their class, never which workspace or line matched, and return the text with the same nonce and ticket.
 No field or parameter turns the guard off.

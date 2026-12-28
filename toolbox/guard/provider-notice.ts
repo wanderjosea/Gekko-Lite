@@ -10,7 +10,7 @@ import { randomBytes } from "node:crypto";
 import { runtime as panelRuntime } from "../gekko-panel.ts";
 import { parseExecMode } from "../gekko-workspace.ts";
 import { t } from "../panel/i18n.ts";
-import { SUBAGENT_TOOLS } from "./subagents.ts";
+import { isApprovedChild, SUBAGENT_TOOLS } from "./subagents.ts";
 
 const AUTH_MAX = 64 * 1024;
 const RECORD_MAX = 64 * 1024;
@@ -321,7 +321,8 @@ export function mountProviderNotice(pi: ExtensionAPI): void {
       const piSummary = request.cacheRetention === "none"
         && typeof request.prepareNextTurn !== "function" && !("toolExecution" in request);
       if (containedToolbox && typeof request.sessionId === "string"
-        && (typeof parentSessionId !== "string" || (request.sessionId !== parentSessionId && !piSummary))) {
+        && (typeof parentSessionId !== "string" || (request.sessionId !== parentSessionId && !piSummary))
+        && !isApprovedChild(request.sessionId)) {
         throw new Error(t("GEKKO: subagentes bloqueados en modo toolbox: la petición pertenece a otra sesión de Pi."));
       }
       const state = noticeState();

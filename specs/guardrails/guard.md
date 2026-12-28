@@ -208,14 +208,14 @@ With `allowDestructive=true` it MUST let `rm -rf /` through.
 - Limit: this is not "every tool". The handler exempts read/edit/write/ls/grep/find (`LOCAL_TOOLS`) from `decide`, from `scanInput` and from admission (`gekko-guard.ts`): a `write` to `scope.txt` with `10.6.6.6` in its content passes. Two of the four cases call `decide()`, which does not use `scanInput`. The wiring of the brute-force deny in the handler is tested under REQ-ADM-005.
 
 ### REQ-BRK-008 — Subagent tools are denied unless the operator enables them at launch or in the TUI, and the model does not seed the next launch's environment
-The guard MUST deny `Agent`, `SubagentWorkflow`, `get_subagent_result` and `steer_subagent`, with a reason saying that they run without the guard and how to enable them.
-It MUST enable them only with `GEKKO_ALLOW_SUBAGENTS=1|true|yes` in the environment when the extension loads (read once), or with `/gekko-agents [on|off]`: TUI only, with confirmation on enable and immediate effect when blocking.
-Enabled, it MUST keep checking the prompt with `decide`.
-The GUARD card MUST say `tools bloqueadas` or `permitidos, SIN guard`, and the model prompt MUST say that they are unavailable unless the operator enables them, and that they run without the guard.
+The guard MUST deny `Agent`, `SubagentWorkflow`, `get_subagent_result` and `steer_subagent`, with a reason saying that a common subagent runs without the guard and how to enable them.
+It MUST enable them only with `GEKKO_ALLOW_SUBAGENTS=1|true|yes` in the environment when the extension loads (only `os` without containment, read once), or with `/gekko-agents [on|off]`: TUI only, with confirmation on enable and immediate effect when blocking.
+Enabled, it MUST keep checking the prompt with `decide`; in `toolbox` they open only what REQ-BRK-014 allows, and that confirmation MUST NOT hold if the session moves to `os`; `off` MUST clear every confirmation and the card MUST follow the mode.
+The GUARD card MUST say `tools bloqueadas`, `sólo archivos` (confirmed in toolbox) or `permitidos, SIN guard`, and the model prompt MUST say that they are unavailable unless the operator enables them, and that in `os` they run without the guard.
 In `bash` and `session_new` it MUST deny every `tmux set-environment` or `setenv`, every `set-hook`, and `set-option`, `set`, `set-window-option` or `setw` of `update-environment`, `default-command` or `default-shell`, also after `sudo`, with tmux options and inside `sh -c`, `<<<`, `run-shell` or `new-window`.
 - **WHEN** the guard loaded with each value of the variable, also set after loading; a prompt with an out-of-scope IP; `/gekko-agents` outside the TUI, cancelled, confirmed and turned off; `tmux` commands that seed the environment and others that do not; the prompt texts.
 - **THEN** they are denied by default, only the operator opens them, the out-of-scope prompt is blocked all the same, and only the `tmux` commands that seed nothing pass.
-- Limit: **it denies the TOOLS; it is not the solution**: the guard is not loaded inside subagents, so enabled they run without scope, DoS, destructive or limit checks, and on the host.
+- Limit: **it denies the TOOLS; it is not the solution**: the guard is not loaded inside subagents, so enabled in `os` they run without scope, DoS, destructive or limit checks, and on the host.
   An `@agent` mention in the TUI and the schedules in `.pi/subagent-schedules/` start subagents without going through those tools.
   The list comes from pi-subagents 0.23.2: another version or package may register other tools.
   Of the environment, these pass: `tmux source-file`, `new-session -e`, `send-keys`, `command-prompt`, `systemctl --user set-environment`, `dbus-update-activation-environment`, built names, a script on disk and everything in `session_send`. The next launch inherits whatever its environment carries, and the banner shows it (REQ-WS-015).
@@ -268,6 +268,16 @@ It MUST NOT block `rm --force` without recursion nor `.service` units in `system
 - **WHEN** the vectors with `req: "REQ-BRK-012"` in `toolbox/vectors/guard-decisions.json` run, and long repeated `ip6tables` and `rm` inputs.
 - **THEN** each vector returns the expected `block` and the linear scan answers in under 500 ms.
 - Limit: `tee` limits the device search to 200 characters after the verb; `sudo -u root reboot`, `systemctl isolate poweroff.target`, `nohup reboot`, `bash -c reboot`, `rm -rf //`, `rm -rf /{etc,usr}`, `shred /dev/sda`, `find / -delete` and the false positives `grep -r mkfs kb/`, `man wipefs`, `iptables -f -L` stay uncovered.
+
+### REQ-BRK-014 — In toolbox only three file subagents run, with the protections inside their tools
+With `/gekko-agents on` in `toolbox`, the guard MUST allow only `Agent` from the local TUI, with `subagent_type` `knowledge-curator`, `content-strategist` or `code-auditor`, one at a time, in the foreground and with no fields other than `prompt`, `description`, `subagent_type` and `run_in_background: false`; anything else MUST be denied with the reason.
+Their `.pi/agents/` definitions MUST declare only tools from `toolbox/agents/` and `output_transcript: false`: without the extension, pi-subagents MUST reject them. If their model is an alias they MUST also load `pi-modealias`, which adds no tools. `.pi/subagents.json` MUST set `fallbackSubagent: false`: a type without a definition is rejected.
+The provider MUST serve another session only when that type's extension claimed it while the parent waits for it, with no foreign tools and with the same per-provider confirmation as REQ-BRK-013.
+Their reads MUST use the parent's bounds and fencing on the already pinned file. Writes MUST stay in `kb/` (except `README.md` and `_graph/`) or `content/`, without following links or `..`, with atomic replacement, and MUST be rejected before touching the disk if a new line or the path looks like target data to `library_guard` in KB mode (REQ-RPT-094) or if that cannot be checked, also when `engagements/` or a `scope.txt` cannot be read. `code-auditor` does not write.
+`/gekko-agents off` MUST deny the tools and the child's next request at once. The TUI MUST say which agent runs and which files it changed, with the name sanitised; nothing is added to git.
+- **WHEN** the `Agent` calls and their variants in the real handler; the extensions loaded with jiti and a double singleton (no singleton, no claim, another type, outside paths, links, a change after the check, target data, unreadable `engagements/`, `off`); and, with `pi-subagents` installed, real Pi against a simulated model with the extension present, absent and broken, and with no definition.
+- **THEN** only the allowed case starts and acts; the rest is denied without touching the file, and without the extension the child never gets to ask the model for anything.
+- Limit: the check is by pattern (data with no recognisable shape passes, as do a credential given as a command-line option, `-p 'x'`, or a defanged IP, `10[.]0[.]0[.]1`, because the KB uses those example forms; it does not read ledger targets) and looks only at new lines. The «zero tools» rejection depends on pi-subagents; the real case is skipped, with a notice, if it is not installed. The guard's call, loop and token caps do not count inside the child. Linux only (`/proc`). In `os` these agents read unconfined, as before, and write only in their folder.
 
 ### REQ-BRK-013 — A client workspace confirms provider and destination before the first request
 If the active `AUTHORIZATION.md` has the "Orden firmada (ref)" line filled in, or is unreadable, a symlink or over 64 KiB, the guard MUST treat the workspace as a client one; with no workspace, no file or the empty template it MUST treat it as not a client.
@@ -342,6 +352,15 @@ The decision MUST NOT depend on the mode (`os`/`toolbox`).
   `ledgerLike` for the reason is a loose pattern (`…/findings.py add|set`), not `ledgerCliOnly`.
   It does not change `toolboxBashBlock` (REQ-TBX-005), which already exempted the ledger from its own check.
   A narrative field has no `-file` form: this exemption is what lets an IP be documented there.
+
+### REQ-SCP-007 — When the target changes, the model is told to re-validate what came from the previous one
+The guard MUST remember per workspace the targets seen in `scope.txt`, in `.gekko-state/targets/<ws>` (`0600`, outside the mounted folder).
+If one leaves the current scope, it MUST tell the model on every turn that flags, tickets, notes and artifacts from that target are historical and must be re-validated before use, and MUST warn the operator only once.
+An empty scope MUST NOT retire targets. None of this MUST change which hosts the guard allows.
+- **WHEN** Pi starts with one target, then with another, then again with the second, and finally with an empty `scope.txt`.
+- **THEN** only from the second start does the prompt name the previous target; the operator sees it once; the empty scope leaves the record unchanged.
+- Limit: it is an instruction to the model, not a block, and names the last five. If the machine is reset with the same IP there is no change to detect.
+  A change in the middle of a turn reaches the model on the next one. If the record cannot be read there is no notice, and stderr says so.
 
 ### 3.3 Guard health (HLT)
 

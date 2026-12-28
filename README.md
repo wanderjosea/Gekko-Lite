@@ -48,7 +48,7 @@ gitignored and never published.
   network of its own: it leaves through a sidecar whose nftables filter allows only
   `scope.txt` by default, with an optional per-workspace VPN or public-internet egress.
   `tools/gekko-op.sh` (`socks`, `forward`, disposable `browser`) attaches your own tools
-  (Burp, a browser, an isolated CLI) to that same filtered network.
+  (Burp, ZAP, a browser, an isolated CLI) to that same filtered network.
 - **Multi-model coordination**: Pi sessions on the same workspace share a task board and a
   mailbox (`/gekko-coord`); their content reaches the model fenced as untrusted data and
   has no authority over scope, mode or egress.
@@ -195,7 +195,8 @@ confirming. The original file stays private.
 [Activation and recovery](docs/install-update.md#activate-a-workspace) cover interrupted
 imports and session recovery.
 
-Inside Pi: `/gekko-endpoint` selects the model or provider, `/gekko-vpn` swaps the
+Inside Pi: `/gekko-browser`, `/gekko-burpsuite`, `/gekko-zap` and `/gekko-proxy` open your tools on the
+workspace network, `/gekko-agents on` enables three file-only subagents, `/gekko-endpoint` selects the model or provider, `/gekko-vpn` swaps the
 per-workspace VPN profile and `/gekko-report` starts the Reports module on 127.0.0.1. `tools/gekko-op.sh`
 opens `socks`, `forward` and disposable `browser` access to the toolbox network. See
 [Pi HITL](docs/pi-hitl.md) for configuration and recovery. The [Docker
