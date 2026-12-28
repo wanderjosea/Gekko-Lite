@@ -595,7 +595,10 @@ if [ "$tmux_ok" = 1 ]; then
     # (responsivo + hook de re-ajuste + mouse, todo adentro; idempotente).
     "$repo_root/tools/gekko-sidebar.sh" >/dev/null || echo "[pi-hitl] aviso: el panel lateral no abrió (motivo arriba); el estado queda en la barra." >&2
   fi
+  # Ctrl+Z (^Z) would suspend Pi and leave the tty raw with Pi stopped (fg does not answer): turn VSUSP off, restore it after.
+  susp_prev=""; [ -t 0 ] && { susp_prev="$(stty -g 2>/dev/null || true)"; stty susp undef 2>/dev/null || true; }
   set +e; "${pi_cmd[@]}"; rc=$?; set -e
+  [ -n "$susp_prev" ] && stty "$susp_prev" 2>/dev/null || true
   exit "$rc"
 fi
 # Sin `exec`: tras Pi tiene que poder correr el aviso de salida (y close_coord_session), y el código de Pi se conserva.

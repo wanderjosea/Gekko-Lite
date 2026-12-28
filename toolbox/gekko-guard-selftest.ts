@@ -3332,6 +3332,13 @@ async function fase3GuardCases(req: (id: string) => void, ok: (c: boolean, m: st
     const wHeadless = { hasUI: false, cwd: wireTmp };
     const wTui = { hasUI: true, mode: "tui", cwd: wireTmp, getContextUsage: () => undefined, ui: { notify() {}, confirm: async () => false, setStatus() {}, setWidget() {}, setFooter() {}, onTerminalInput: () => () => {} } };
 
+    // REQ-TUI-035: la TUI consume Ctrl+Z antes de que Pi se suspenda, y ninguna otra tecla
+    req("REQ-TUI-035");
+    let onKey: ((data: string) => { consume?: boolean } | undefined) | undefined;
+    await W.session_start({}, { ...wTui, ui: { ...wTui.ui, onTerminalInput: (h: typeof onKey) => { onKey = h; return () => {}; } } });
+    ok(["\x1a", "\x1b[122;5u", "\x1b[122;69u", "\x1b[122;133:1u", "\x1b[27;5;122~"].every(k => onKey?.(k)?.consume === true), "Ctrl+Z no llega a Pi en ningún formato de terminal");
+    ok(["z", "\x03", "\x1bz", "\x1b[122;3u", "\x1b[122;6u", "\x1b[122u", "\x1b[121;5u"].every(k => onKey?.(k) === undefined), "z, Ctrl+C, Alt+Z, Ctrl+Mayús+Z y Ctrl+Y siguen llegando a Pi");
+
     // GAP-14: session_start reinicia auth, mode, kb, activity, counts
     req("REQ-KB-005");
     runtime.auth = [{ target: "*", action: "bruteforce", until: Date.now() + 60_000 }];

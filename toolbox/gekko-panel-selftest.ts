@@ -791,6 +791,18 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
   ok(loadsGuard(hitl), "AC16: host y toolbox cargan el guard (sin anunciar protección que no cargan)");
   ok(noDupGuard(hitl), "AC16: sin controles duplicados (una sola carga del guard)");
 
+  // REQ-TUI-035: ^Z must not suspend Pi in its tmux session (it would leave the tty raw and Pi stopped). pi-hitl
+  // turns VSUSP off right before the tmux-path launch and restores the previous tty state right after it.
+  req("REQ-TUI-035");
+  {
+    const lines = hitl.split("\n");
+    const close = lines.findIndex((l, n) => l === '  exit "$rc"' && lines[n + 1] === "fi");  // the tmux path's end, closed by its `fi`
+    const [guard, launch, restore] = close > 2 ? lines.slice(close - 3, close) : ["", "", ""];
+    ok(/\[ -t 0 \]/.test(guard) && guard.includes('susp_prev="$(stty -g') && guard.includes("stty susp undef")
+       && launch.includes('"${pi_cmd[@]}"') && restore.includes('stty "$susp_prev"'),
+      "REQ-TUI-035: the tmux path turns ^Z off (stty susp undef, under a tty guard) just before launching Pi and restores the tty just after");
+  }
+
   // ── nextShellState (pure transition reused by the guard async refresher) ──
   req("REQ-TMUX-003");
   ok(nextShellState({ state: "open", lastValidCheck: 0 }, true, 1000).state === "open", "shell: alive → open");

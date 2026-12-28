@@ -510,3 +510,11 @@ When Pi opens, every extension MUST register its commands in the saved language,
 - Limit: with Pi open, command descriptions change with `/reload`.
   That the language rules at startup was checked in a real Pi, not in the selftest.
   Messages shared between operator and model stay in Spanish.
+
+### REQ-TUI-035 — Ctrl+Z does not suspend Pi
+In the TUI, the guard MUST consume Ctrl+Z before Pi receives it, in the classic, kitty and `modifyOtherKeys` formats, and MUST let every other key through: Pi binds that key to stopping its whole process group and, under the launcher, `fg` does not bring it back.
+`tools/pi-hitl.sh` MUST cover the startup, before Pi reads the keyboard in raw mode: on the tmux path with a tty it saves the state (`stty -g`), applies `stty susp undef` right before running Pi and restores it after.
+- **WHEN** the real `session_start` handler receives a TUI and its input listener gets Ctrl+Z in each format and other keys; and the text contract reads `tools/pi-hitl.sh`.
+- **THEN** only Ctrl+Z is consumed, and the launcher wraps Pi's launch between saving and restoring the tty.
+- Code: `toolbox/guard/tui-host.ts` `isCtrlZ`; `tools/pi-hitl.sh`; cases in `toolbox/gekko-guard-selftest.ts` and `toolbox/gekko-panel-selftest.ts`
+- Limit: that Pi stays alive was checked in a real Pi, not in the selftest. A `SIGTSTP` sent from outside still stops it.

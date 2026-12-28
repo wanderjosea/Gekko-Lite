@@ -153,6 +153,13 @@ export function pendingKbRead(kb: string, path: unknown, cwd: unknown): boolean 
   } catch { return false; }
 }
 
+/** Ctrl+Z en los tres formatos que manda una terminal: clásico, kitty (con mayúsculas o bloqueo numérico) y modifyOtherKeys. */
+export function isCtrlZ(data: string): boolean {
+  if (data === "\x1a" || data === "\x1b[27;5;122~") return true;
+  const modifiers = Number(/^\x1b\[122(?::\d*)*;(\d+)(?::\d+)?u$/.exec(data)?.[1] ?? 0) - 1;
+  return modifiers > 0 && (modifiers & 0b111111) === 0b100;
+}
+
 export type GuardHostState = {
   registeredApis: WeakSet<ExtensionAPI>;
   scopePath: string | null;
@@ -1227,6 +1234,8 @@ export function mountGuardTuiHost(
     await startApprovalServerForTui(ctx);
     applyConsoleAppearance(ctx, activeAppearance);
     lastCtx = ctx;                                // capture a TUI ctx for the live shell refresher
+    // Pi suspende su grupo entero con Ctrl+Z; bajo el lanzador `fg` no lo recupera (REQ-TUI-035). Pi quita el oyente al cambiar de sesión.
+    if (ctx.mode === "tui") ctx.ui.onTerminalInput?.(data => isCtrlZ(data) ? { consume: true } : undefined);
     footerMounted = false;                        // a fresh session/ctx: mount the bar again (setFooter is idempotent)
     shortcutsMounted = false;
     if (!pending && appearanceLoadFailed && ctx.hasUI) {
