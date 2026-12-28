@@ -38,8 +38,7 @@ gitignored and never published.
   downloads, a print view and an optional one-click PDF with a table of contents
   (local, isolated renderer). The report page is an editor with a live preview (A4 or
   Letter, reorderable sections, safe Markdown in prose), an issuer-brand library, the
-  client's logo on the cover, per-finding screenshots, local report templates
-  (`/plantillas`) and a local library of reusable finding texts.
+  client's logo on the cover, per-finding screenshots, local report templates and a local library of reusable finding texts.
 - **Workspaces and shells**: each engagement is a workspace
   (`engagements/NAME/`) holding its scope, ledger and Pi sessions. The agent's shells
   are persistent tmux windows that you can watch and type into, and a workspace can run
@@ -93,14 +92,14 @@ flowchart LR
     Core -->|active workspace| DB[("Local PostgreSQL")]
     Core -->|checks quotes| Files["Local evidence"]
     TUI["Alt+W"] --> Review["Review one workspace"]
-    Web -->|Migrar ahora| Review
+    Web -->|Migrate now| Review
     Legacy["Existing JSONL"] -.-> Review
     Review -->|confirm and verify| DB
     Web --> Output["Reports and optional PDF"]
 ```
 
 - **Agent harness:** the contract (`CLAUDE.md` / `AGENTS.md`), rules, 10 subagents and skills.
-  Setup configures the provider `provider` with `GEKKO_LLM_URL`, `GEKKO_MODEL` and
+  With an own server, setup configures the provider `provider` with `GEKKO_LLM_URL`, `GEKKO_MODEL` and
   `GEKKO_PROVIDER_KEY` (defaults to `GEKKO_LLM_KEY` on first install); `/gekko-endpoint`
   switches to any provider Pi supports.
 - **gekko-guard** (Pi only, best-effort): before a call it checks scope, DoS, destructive
@@ -111,7 +110,7 @@ flowchart LR
   (optional per-workspace VPN or `internet` egress that still blocks private ranges).
 - **Workspace** `engagements/NAME/`: `scope.txt`, evidence and logs. Active ledger writes go to PostgreSQL.
 - **Report module:** `findings.py` → `findings_web.py`, en / es; status changes (including
-  *Remediated*), evidence, comments with screenshots, the «Adjuntos» gallery, brands,
+  *Remediated*), evidence, comments with screenshots, the «Attachments» gallery, brands,
   the report editor and an optional chat with the provider.
 - **Spec and gates:** every requirement has an executed test case; the [guard gate](#tests) checks the [area index](specs/SECURITY-GUARDRAILS-SPEC.md#3-requirements).
 - **Subagents:** recon-mapper, finding-analyzer, finding-verifier, coverage-critic,
@@ -149,8 +148,9 @@ container.
 
 ### Pi
 
-Read `CLAUDE.md` and `.claude/rules/`. Have a trusted OpenAI-compatible URL
-ending in `/v1`, an API key and the exact model ID ready for the prompts.
+Read `CLAUDE.md` and `.claude/rules/`. Setup asks for an own OpenAI-compatible server (URL ending
+in `/v1`, API key and model ID); press Enter to skip it and connect any provider Pi supports with
+`/login` or `/gekko-endpoint`.
 
 ```bash
 git clone https://github.com/wanderjosea/Gekko-Lite.git
@@ -173,11 +173,11 @@ Use **1** for a generic Pi session, **2** to add the pinned extensions, **3** fo
 PostgreSQL, or **4** for both. Review each optional install before approving it. Run
 `./setup.sh` again to finish a skipped step. Check the database with
 `./setup.sh --postgres-status` and the installation with `./setup.sh --compat-check`.
-[The diagram](docs/ARCHITECTURE.md#first-launch) shows how these checks relate to
+[The diagram](docs/ARCHITECTURE.md#first-launch--live-configuration) shows how these checks relate to
 workspace activation.
 
 For daily use run `./tools/pi-hitl.sh`. Choose **n**, enter a name and select **CTF** or
-**CLIENT**. Choose **Más tarde** to chat and read the KB, then use **Alt+W** to review
+**CLIENT**. Choose **Later** to chat and read the KB, then use **Alt+W** to review
 scope, execution mode and network before activating. New workspaces run their shells in the
 toolbox container; the `os` mode (host shells, no egress filter) needs
 `--dangerously-skip-containment` on the launcher command line. Client authorization remains
@@ -187,9 +187,9 @@ The interface is in English by default; switch to Spanish with `F3` -> `Idioma /
 or the gear menu in Reports. `.gekko-state/pi-hitl.env` is parsed as data (`KEY="value"` lines, see
 `tools/pi-hitl.env.example`), never run as a shell script.
 
-With PostgreSQL ready, **Confirmar y preparar PostgreSQL** can also create the first empty
+With PostgreSQL ready, **Confirm and prepare PostgreSQL** can also create the first empty
 ledger. You can defer it and finish in **Alt+W**. For an existing file, including an empty
-one, review the import separately in **Alt+W** or choose **Migrar ahora** in
+one, review the import separately in **Alt+W** or choose **Migrate now** in
 [Reports](http://127.0.0.1:4355/). Check the workspace name and record count before
 confirming. The original file stays private.
 [Activation and recovery](docs/install-update.md#activate-a-workspace) cover interrupted

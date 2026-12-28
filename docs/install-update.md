@@ -35,9 +35,9 @@ export NPM_CONFIG_PREFIX="$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Run `./setup.sh` as a normal user. Have at hand a trusted OpenAI-compatible endpoint URL
-ending in `/v1` (`GEKKO_LLM_URL`), its API key (`GEKKO_LLM_KEY`) and the model ID the
-endpoint serves (`GEKKO_MODEL`). If Pi 1.12.0 is missing, setup installs it with npm.
+Run `./setup.sh` as a normal user. If you have your own OpenAI-compatible server, have at hand
+its URL ending in `/v1` (`GEKKO_LLM_URL`), its API key (`GEKKO_LLM_KEY`) and the model ID it
+serves (`GEKKO_MODEL`); without one, press Enter at the endpoint prompt. If Pi 1.12.0 is missing, setup installs it with npm.
 Credentials stay in the private `.gekko-state/env` (0600, ignored by Git); variables set in
 your shell take precedence when Pi is launched. Pi and the report assistant use the
 provider id `provider` with `GEKKO_PROVIDER_KEY`, which defaults to `GEKKO_LLM_KEY` on a
@@ -191,7 +191,7 @@ evaluates another copy. Without the matrix, the check requires
 `--evidence /path/to/result.json` with a synthetic test result that matches the candidate,
 the installation and the generation exactly (format `gekko-compat-evidence-v1`).
 
-In the report module, **Buscar actualizaciones** reloads the code of the local copy. The
+In the report module, **Check for updates** reloads the code of the local copy. The
 confirmation appears once the fingerprint of the answering process is verified. If
 another tree holds the port, start-up does not attach to that process.
 
@@ -331,9 +331,9 @@ workspace.
 
 | Situation | Action |
 |---|---|
-| First **Alt+W** summary, installation ready, no ledger yet | **Confirmar y preparar PostgreSQL** saves the workspace and prepares the empty ledger. **Confirmar y dejar PostgreSQL para después** saves only the workspace. **Cancelar** keeps the pending state. |
-| Existing workspace, interrupted creation or a JSONL file, even an empty one | In **Alt+W**, PostgreSQL section, review the source and record count, then choose **Activar PostgreSQL** or **Más tarde**. |
-| From [Reports](http://127.0.0.1:4355/) | On the workspace row choose **Migrar ahora**. Review name, source and count. **Cancelar** returns without writing; **Confirmar migración** verifies the ledger and returns to the index. |
+| First **Alt+W** summary, installation ready, no ledger yet | **Confirm and prepare PostgreSQL** saves the workspace and prepares the empty ledger. **Confirm and leave PostgreSQL for later** saves only the workspace. **Cancel** keeps the pending state. |
+| Existing workspace, interrupted creation or a JSONL file, even an empty one | In **Alt+W**, PostgreSQL section, review the source and record count, then choose **Activate PostgreSQL** or **Later**. |
+| From [Reports](http://127.0.0.1:4355/) | On the workspace row choose **Migrate now**. Review name, source and count. **Cancel** returns without writing; **Confirm migration** verifies the ledger and returns to the index. |
 
 The original file stays as a private copy with the same permissions. If the source
 changed, review it again. If a response was lost, check the status and reload the index. A
