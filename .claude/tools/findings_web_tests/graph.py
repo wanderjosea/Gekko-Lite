@@ -112,7 +112,7 @@ def selftest_exploration_graph(ok, tmp: Path) -> None:
     ok("REQ-RPT-082", headings == ["Vistas fuera del alcance", "Alcance", "Nivel 1", "Nivel 2", "Nivel 3", "Nivel 4"], f"the drawing has its columns: addresses, scope, and one per level ({headings})")
     finding_labels = [label for label in labels if label.startswith("F-")]
     ok("REQ-RPT-082", len(labels) == 1 + 5 + 12 and len(finding_labels) == 12 and "F-1 · Confirmado" in labels and "F-4 · Hipótesis" in labels and "F-5 · Refutado" in labels and "F-7 · Remediado" in labels and "F-12 · Por validar" in labels
-       and "8.8.8.8 — Unclassified (out of scope)" in labels and "Fuera del alcance declarado" in labels and "10.0.0.0/24" in labels and not any("172.16.0.9" in label for label in labels),
+       and "8.8.8.8 — Unclassified (out of scope)" in labels and "Sin coincidencia en scope.txt" in labels and "10.0.0.0/24" in labels and not any("172.16.0.9" in label for label in labels),
        f"a finding node says «id · Estado»; the address seen from a drawn asset is a node and the one seen from no named asset is not ({labels})")
     ok("REQ-RPT-082", len(paths) == 1 + 8 + 4, f"edges: one address to its asset, eight roots to their asset or the outside node, four derived ones to their parent ({len(paths)})")
     classes = {c for group in re.findall(r'class="([^"]*)"', figure) for c in group.split()}
@@ -131,18 +131,18 @@ def selftest_exploration_graph(ok, tmp: Path) -> None:
     by_line = {int(re.search(r'href="/w/G/f/(\d+)', r)[1]): r for r in cadena_rows if re.search(r'href="/w/G/f/(\d+)', r)}
     ok("REQ-RPT-082", cadenas is not None and list(by_line) == [1, 2, 3, 4, 8, 9, 11, 10, 12, 6, 5, 7] and len(cadena_rows) == 12 + 1,
        f"«Cadenas de hallazgos» has each finding once in chain order: a root, then what derives from it; roots by the scope line they hang from ({list(by_line)})")
-    ok("REQ-RPT-082", "10.0.0.0/24" in cell_text(by_line[1]) and "F-1" in cell_text(by_line[2]) and f'href="/w/G/f/1"' in by_line[2] and "fuera del alcance declarado" in cell_text(by_line[7])
+    ok("REQ-RPT-082", "10.0.0.0/24" in cell_text(by_line[1]) and "F-1" in cell_text(by_line[2]) and f'href="/w/G/f/1"' in by_line[2] and "sin coincidencia en scope.txt" in cell_text(by_line[7])
        and "F-404" in cell_text(by_line[8]) and "no está en el ledger" in cell_text(by_line[8]) and "ciclo" in cell_text(by_line[9]) and "ciclo" in cell_text(by_line[10]) and "F-9" in cell_text(by_line[11]) and "ciclo" not in cell_text(by_line[11])
        and "valor no válido" in cell_text(by_line[12]) and 'href="/w/G/f/5#evidencia"' in by_line[5] and "sin nota de refutación" in cell_text(by_line[6]) and 'href="/w/G/f/6#evidencia"' not in by_line[6],
-       "each row says its asset or «fuera del alcance declarado», what it derives from, the mark of a parent that does not resolve, and for a refuted one a link to its note or the missing-note mark")
+       "each row says its asset or «sin coincidencia en scope.txt», what it derives from, the mark of a parent that does not resolve, and for a refuted one a link to its note or the missing-note mark")
     ok("REQ-RPT-082", [re.findall(r"<td>(\d+)</td>", by_line[n]) for n in (1, 2, 3, 4, 11)] == [["1"], ["2"], ["3"], ["4"], ["2"]], "each row has its level")
     activos = re.search(r'<table class="cov-table"><caption class="sr">Activos de G</caption>.*?</table>', page_text, re.S)
-    asset_rows = {m[1]: m[2] for m in re.finditer(r'<tr><th scope="row">((?:10\.0\.0\.0/24|192\.0\.2\.10|shop\.acme\.test|203\.0\.113\.5|Fuera del alcance declarado))</th>(.*?)</tr>', activos[0], re.S)} if activos else {}
-    ok("REQ-RPT-082", set(asset_rows) == {*scope, "Fuera del alcance declarado"} and "<td>5</td>" in asset_rows["10.0.0.0/24"] and "<code>8.8.8.8</code>" in asset_rows["10.0.0.0/24"] and "Con hallazgos" in asset_rows["10.0.0.0/24"]
-       and "<td>0</td>" in asset_rows["203.0.113.5"] and "Sin tocar" in asset_rows["203.0.113.5"] and "<td>1</td>" in asset_rows["Fuera del alcance declarado"],
+    asset_rows = {m[1]: m[2] for m in re.finditer(r'<tr><th scope="row">((?:10\.0\.0\.0/24|192\.0\.2\.10|shop\.acme\.test|203\.0\.113\.5|Sin coincidencia en scope.txt))</th>(.*?)</tr>', activos[0], re.S)} if activos else {}
+    ok("REQ-RPT-082", set(asset_rows) == {*scope, "Sin coincidencia en scope.txt"} and "<td>5</td>" in asset_rows["10.0.0.0/24"] and "<code>8.8.8.8</code>" in asset_rows["10.0.0.0/24"] and "Con hallazgos" in asset_rows["10.0.0.0/24"]
+       and "<td>0</td>" in asset_rows["203.0.113.5"] and "Sin tocar" in asset_rows["203.0.113.5"] and "<td>1</td>" in asset_rows["Sin coincidencia en scope.txt"],
        "«Activos» has each scope line with its state, its root findings and the addresses seen from it, and one more row for what is outside the declared scope")
     table_ids = set(re.findall(r'<span class="mono">(F-\d+)</span>', cadenas[0]))
-    ok("REQ-RPT-082", {label.split(" · ")[0] for label in finding_labels} == table_ids and {label for label in labels if label not in finding_labels and not label.startswith("8.8")} <= set(asset_rows) | {"Fuera del alcance declarado"}
+    ok("REQ-RPT-082", {label.split(" · ")[0] for label in finding_labels} == table_ids and {label for label in labels if label not in finding_labels and not label.startswith("8.8")} <= set(asset_rows) | {"Sin coincidencia en scope.txt"}
        and page_text.count("<caption") == 2 and page_text.count('<th scope="col">') >= 10 and re.search(r'<section[^>]*aria-label="Grafo"', page_text) is not None,
        "every node of the drawing is in a table, the tables have a caption and column headers, and the drawing sits in a labelled section")
     ok("REQ-RPT-082", 'href="/w/G/mapa">Ver el mapa</a>' in page_text, "the page links to «Mapa», where the addresses seen from no named asset stay")
@@ -169,10 +169,10 @@ def selftest_exploration_graph(ok, tmp: Path) -> None:
     finally:
         _adata.session_blobs = real_blobs
     ok("REQ-RPT-082", len(reads) == 1, f"one visit reads the sessions of the workspace once ({len(reads)})")
-    bars = {path: request(ctx, path, extra=SAME_ORIGIN)[2] for path in ("/w/G/", "/w/G/reporte", "/w/G/galeria", "/w/G/cobertura", "/w/G/mapa", "/w/G/grafo")}
-    ok("REQ-RPT-076", all(b.find('href="/w/G/mapa"') > b.find('href="/w/G/grafo"') > b.find('href="/w/G/cobertura"') > 0 for b in bars.values()) and 'href="/w/G/grafo" aria-current="page"' in bars["/w/G/grafo"]
+    bars = {path: request(ctx, path, extra=SAME_ORIGIN)[2] for path in ("/w/G/", "/w/G/reporte", "/w/G/galeria", "/w/G/mapa", "/w/G/grafo")}
+    ok("REQ-RPT-076", all(b.find('href="/w/G/mapa"') > b.find('href="/w/G/grafo"') > 0 for b in bars.values()) and 'href="/w/G/grafo" aria-current="page"' in bars["/w/G/grafo"]
        and 'href="/w/G/" aria-current="page"' not in bars["/w/G/grafo"] and all('href="/w/G/grafo" aria-current' not in b for p, b in bars.items() if p != "/w/G/grafo"),
-       "every page of the workspace links «Grafo» after «Cobertura» and before «Mapa»; on /grafo it is the current section and «Hallazgos» is not")
+       "every page of the workspace links «Grafo» before «Mapa»; on /grafo it is the current section and «Hallazgos» is not")
 
     # ---- REQ-RPT-006: «Deriva de» in the detail
     counted = []
@@ -288,7 +288,7 @@ def selftest_exploration_graph(ok, tmp: Path) -> None:
        f"every finding the drawing shows is a row of the table, the rest fill it up to 500, and the notice does not say the table has them all ({sorted(late_drawn - late_table)})")
     workspace("GS", [row(1, target="10.0.0.5")], [f"10.1.{n // 250}.{n % 250}" for n in range(1_100)] + ["10.0.0.5"])
     scope_page = request(ctx, "/w/GS/grafo", extra=SAME_ORIGIN)[2]
-    ok("REQ-RPT-082", "el grafo usa las primeras" not in scope_page and "fuera del alcance declarado" not in re.sub(r'<p class="panel-hint cov-legend">.*?</p>', "", scope_page, flags=re.S)
+    ok("REQ-RPT-082", "el grafo usa las primeras" not in scope_page and "sin coincidencia en scope.txt" not in re.sub(r'<p class="panel-hint cov-legend">.*?</p>', "", scope_page, flags=re.S)
        and "<th scope=\"row\">10.0.0.5</th>" in scope_page, "a scope of 1 101 lines is read whole: the finding aimed at the last one is inside it")
     # G6: what the drawing shows from an asset is in the table or counted there
     many_seen = ran(7, "nmap 10.0.0.5", "\n".join(f"found 7.7.7.{n}" for n in range(1, 26)))

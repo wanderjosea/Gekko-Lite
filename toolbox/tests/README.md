@@ -3,7 +3,7 @@
 Deterministic tests of the real `session_*` handlers and the panel refresher against **real tmux**,
 with a mock `pi` object — no model, no network. They close findings the model-driven E2E could not
 (the open-weight model self-censors before the guard, so a payload never reaches it). Each test's
-assertions are the evidence for the functional findings of the control-panel work.
+assertions are the evidence cited by the F-rows in `specs/001-pi-control-panel/tasks.md`.
 
 | File | Covers | tasks.md |
 |---|---|---|

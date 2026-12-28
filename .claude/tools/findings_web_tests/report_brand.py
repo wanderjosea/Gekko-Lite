@@ -276,7 +276,7 @@ def check_branded_documents(ok, tmp, ctx, request, post) -> None:
     mark_e = re.search(r'<tfoot class="print-foot"><tr><td>(.*?)</td></tr></tfoot>', brand_e, re.S)
     no_pie = re.search(r'<tfoot class="print-foot"><tr><td>(.*?)</td></tr></tfoot>', no_footer, re.S)
     ok("REQ-RPT-058", not marca_errors and mark_a is not None
-       and f'aria-label="{esc(mark_a.nombre)}"' in brand_body_css and "Logo por defecto" not in brand_body_css
+       and f'aria-label="{esc(mark_a.nombre)}"' in brand_body_css and "GEKKO · Offensive Security" not in brand_body_css
        and f'alt="{esc(mark_a.nombre)}"' in brand_body_img and clean_a in brand_body_img
        and mark_d and mark_d.group(1) == "INTERNO"
        and mark_e and mark_e.group(1) == "INTERNAL"

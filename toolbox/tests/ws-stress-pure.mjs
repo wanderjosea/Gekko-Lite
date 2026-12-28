@@ -88,7 +88,7 @@ const hostile = ["", "none", "x".repeat(31), "x".repeat(500), "a\x1b[31mrojo\x1b
 const rt = panel.newRuntime(Date.now());
 for (const name of hostile) for (const w of [1, 2, 4, 8, 20, 36, 48, 80, 120, 200, 300]) for (const h of [1, 3, 10, 40, 80]) {
   try {
-    const st = panel.buildPanelState(rt, { workspace: name, branch: "spec/010-workspace", model: "m-test", ctxPct: 64, ctxWindow: 128000 }, Date.now());
+    const st = panel.buildPanelState(rt, { workspace: name, branch: "spec/010-workspace", model: "model-a", ctxPct: 64, ctxWindow: 128000 }, Date.now());
     const round = panel.parsePanelState(JSON.stringify(st));
     ok(round.ok === true, `panel.json no vuelve a parsear con workspace=${JSON.stringify(name)}`);
     for (const open of [true, false]) {

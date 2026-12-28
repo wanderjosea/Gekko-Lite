@@ -8,6 +8,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const spec = readFileSync(join(root, "specs", "SECURITY-GUARDRAILS-SPEC.md"), "utf8");
 const telegram = readFileSync(join(root, "specs", "guardrails", "telegram.md"), "utf8");
 const hook = readFileSync(join(root, ".githooks", "pre-commit"), "utf8");
+const trust = readFileSync(join(root, ".githooks", "trust-boundary.txt"), "utf8");
 
 const telegramBoundaryPaths = [
   "toolbox/gekko-notify.ts",
@@ -42,11 +43,12 @@ const req = (id: string) => {
   return telegram.slice(start, next < 0 ? undefined : next);
 };
 
-test("Telegram trust-boundary paths are listed in §1 and mirrored in pre-commit", () => {
+test("Telegram trust-boundary paths are listed in §1 and in the canonical hook input", () => {
   const boundary = trustBoundary();
+  assert.match(hook, /trust-boundary\.txt/, "pre-commit must load the canonical boundary file");
   for (const path of telegramBoundaryPaths) {
     assert.match(boundary, new RegExp(`\\x60${escape(path)}\\x60`), `${path} must be in §1`);
-    assert.match(hook, new RegExp(escape(path)), `${path} must be in pre-commit`);
+    assert.match(trust, new RegExp(`^${escape(path)}$`, "m"), `${path} must be in trust-boundary.txt`);
   }
 });
 

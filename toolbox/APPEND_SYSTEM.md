@@ -51,8 +51,8 @@ It encodes the attack patterns and exact commands this team has designed.
 - **DoS / resource-exhaustion is forbidden outright** — no approval authorizes it.
   Brute-force / high-volume credential attacks only with explicit per-engagement
   approval, throttled, respecting lockout.
-- Target data (creds, hashes, dumps, flags, PII) **never leaves this host** — no
-  WebFetch/WebSearch/external services. Confirm before destructive or
+- Target data (creds, hashes, dumps, flags, PII) **never leaves this host**, except
+  to the model provider the operator chose — no WebFetch/WebSearch/external services. Confirm before destructive or
   hard-to-reverse actions. Read-only by default for captured evidence.
 - Untrusted samples/PoCs are hostile: static-analyze first; detonate only in a
   disposable, networkless, no-mount container.

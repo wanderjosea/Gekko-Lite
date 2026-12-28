@@ -27,8 +27,9 @@ gitignored and never published.
 - **A findings ledger** (`.claude/tools/findings.py`): one ledger per workspace,
   stored in a local PostgreSQL database with a sealed change history (the JSONL file
   stays readable for import). A finding is a *hypothesis* until a second, independent
-  signal confirms it; only confirmed findings reach a report. See
-  [`docs/install-update.md`](docs/install-update.md) to set it up.
+  signal confirms it; only confirmed findings reach a report. Visual evidence
+  (browser captures or proof cards from `.claude/tools/evidence_shot.py`) attaches to
+  findings. See [`docs/install-update.md`](docs/install-update.md) to set it up.
 - **A report module** (`.claude/tools/findings_web.py`): a local web view
   (`127.0.0.1` only) of every workspace's ledger. Findings list and detail, status
   changes (including *Remediated*), evidence, comments with attached screenshots,
@@ -47,8 +48,8 @@ gitignored and never published.
   passed at run time and never baked in. In toolbox mode the model's container has no
   network of its own: it leaves through a sidecar whose nftables filter allows only
   `scope.txt` by default, with an optional per-workspace VPN or public-internet egress.
-  `tools/gekko-op.sh` attaches your own tools (Burp, a browser, an isolated CLI) to that
-  same filtered network.
+  `tools/gekko-op.sh` (`socks`, `forward`, disposable `browser`) attaches your own tools
+  (Burp, a browser, an isolated CLI) to that same filtered network.
 - **Multi-model coordination**: Pi sessions on the same workspace share a task board and a
   mailbox (`/gekko-coord`); their content reaches the model fenced as untrusted data and
   has no authority over scope, mode or egress.
@@ -69,7 +70,12 @@ gitignored and never published.
 
 ```mermaid
 flowchart TB
-    Start["tools/pi-hitl.sh"] --> Pi["Pi on host"]
+    Setup["setup.sh"] --> Profile["Pi profile and verified options"]
+    Profile --> Start["tools/pi-hitl.sh"]
+    Start --> Pi["Pi on host"]
+    Start -->|name and type| Restricted["Restricted profile"]
+    Restricted -->|Alt+W and confirmation| Active["Active workspace"]
+    Active -->|reopen| Pi
     Pi --> Model["Configured provider"]
     Pi --> Guard["gekko-guard"]
     Guard --> Host["Host Bash and OS mode sessions"]
@@ -86,13 +92,17 @@ flowchart LR
     Web["Reports on loopback"] --> Core
     Core -->|active workspace| DB[("Local PostgreSQL")]
     Core -->|checks quotes| Files["Local evidence"]
-    Legacy["Legacy JSONL"] -.->|explicit import| DB
+    TUI["Alt+W"] --> Review["Review one workspace"]
+    Web -->|Migrar ahora| Review
+    Legacy["Existing JSONL"] -.-> Review
+    Review -->|confirm and verify| DB
     Web --> Output["Reports and optional PDF"]
 ```
 
-- **Agent harness:** the contract (`CLAUDE.md` / `AGENTS.md`), rules, subagents and skills.
-  Setup configures `provider` with `GEKKO_LLM_URL`, `GEKKO_MODEL` and
-  `GEKKO_PROVIDER_KEY` (defaults to `GEKKO_LLM_KEY` on first install).
+- **Agent harness:** the contract (`CLAUDE.md` / `AGENTS.md`), rules, 10 subagents and skills.
+  Setup configures the provider `provider` with `GEKKO_LLM_URL`, `GEKKO_MODEL` and
+  `GEKKO_PROVIDER_KEY` (defaults to `GEKKO_LLM_KEY` on first install); `/gekko-endpoint`
+  switches to any provider Pi supports.
 - **gekko-guard** (Pi only, best-effort): before a call it checks scope, DoS, destructive
   actions, brute-force, loops and call caps; after a result it sanitizes and fences the
   output as untrusted. It also drives the TUI panel.
@@ -102,7 +112,7 @@ flowchart LR
 - **Workspace** `engagements/NAME/`: `scope.txt`, evidence and logs. Active ledger writes go to PostgreSQL.
 - **Report module:** `findings.py` → `findings_web.py`, en / es; status changes (including
   *Remediated*), evidence, comments with screenshots, the «Adjuntos» gallery, brands,
-  the report editor and an optional chat with the Provider.
+  the report editor and an optional chat with the provider.
 - **Spec and gates:** every requirement has an executed test case; the [guard gate](#tests) checks the [area index](specs/SECURITY-GUARDRAILS-SPEC.md#3-requirements).
 - **Subagents:** recon-mapper, finding-analyzer, finding-verifier, coverage-critic,
   exploit-developer, report-writer, code-auditor, code-reviewer, knowledge-curator,
@@ -150,23 +160,51 @@ git config core.hooksPath .githooks
 ./setup.sh --check-only
 ./setup.sh
 pi --version
-GEKKO_WORKSPACE=none ./tools/pi-hitl.sh
+GEKKO_WORKSPACE=none ./tools/pi-hitl.sh --dangerously-skip-containment
 ```
 
-Expect Pi 1.12.0. Send a synthetic message to verify the model. Setup stores
-credentials in `.gekko-state/env` (0600, ignored by Git). See the
+Expect Pi 1.12.0. Send a synthetic message in the generic session to verify the
+model. Setup stores credentials in `.gekko-state/env` (0600, ignored by Git). See the
 [installation guide](docs/install-update.md) for prerequisites and recovery.
 For an existing installation, [keep the previous Pi prefix](docs/install-update.md#upgrade-from-pi-1100-to-1120)
-and run `./setup.sh --update`. Review the executable path and start a new session.
+and run `./setup.sh --update`: workspaces, ledgers, keys and settings are kept. Review the
+executable path and start a new session.
+Use **1** for a generic Pi session, **2** to add the pinned extensions, **3** for local
+PostgreSQL, or **4** for both. Review each optional install before approving it. Run
+`./setup.sh` again to finish a skipped step. Check the database with
+`./setup.sh --postgres-status` and the installation with `./setup.sh --compat-check`.
+[The diagram](docs/ARCHITECTURE.md#first-launch) shows how these checks relate to
+workspace activation.
 
-Run `./tools/pi-hitl.sh` interactively for the workspace menu.
-[Prepare PostgreSQL](docs/install-update.md#local-postgresql) and
-[activate the workspace](docs/install-update.md#activate-a-workspace) before
-recording findings. The [toolbox](toolbox/README.md) is optional.
+For daily use run `./tools/pi-hitl.sh`. Choose **n**, enter a name and select **CTF** or
+**CLIENT**. Choose **Más tarde** to chat and read the KB, then use **Alt+W** to review
+scope, execution mode and network before activating. New workspaces run their shells in the
+toolbox container; the `os` mode (host shells, no egress filter) needs
+`--dangerously-skip-containment` on the launcher command line. Client authorization remains
+a separate requirement.
 
-The side panel supports boxed and flat sections. [Telegram notifications
-and PIN approvals](docs/telegram.md) are optional and off by default.
-Review what leaves the machine before enabling them.
+The interface is in English by default; switch to Spanish with `F3` -> `Idioma / Language` in the TUI
+or the gear menu in Reports. `.gekko-state/pi-hitl.env` is parsed as data (`KEY="value"` lines, see
+`tools/pi-hitl.env.example`), never run as a shell script.
+
+With PostgreSQL ready, **Confirmar y preparar PostgreSQL** can also create the first empty
+ledger. You can defer it and finish in **Alt+W**. For an existing file, including an empty
+one, review the import separately in **Alt+W** or choose **Migrar ahora** in
+[Reports](http://127.0.0.1:4355/). Check the workspace name and record count before
+confirming. The original file stays private.
+[Activation and recovery](docs/install-update.md#activate-a-workspace) cover interrupted
+imports and session recovery.
+
+Inside Pi: `/gekko-endpoint` selects the model or provider, `/gekko-vpn` swaps the
+per-workspace VPN profile and `/gekko-report` starts the Reports module on 127.0.0.1. `tools/gekko-op.sh`
+opens `socks`, `forward` and disposable `browser` access to the toolbox network. See
+[Pi HITL](docs/pi-hitl.md) for configuration and recovery. The [Docker
+toolbox](toolbox/README.md), PDF export and [Telegram](docs/telegram.md) have separate
+setup steps.
+
+The side panel supports boxed and flat sections. [Telegram notifications and PIN
+approvals](docs/telegram.md) are optional and off by default. Review what leaves the
+machine before enabling them.
 
 ### Other clients
 
@@ -180,8 +218,8 @@ needs adaptation.
 `kb/` ships a **sample** knowledge base: a few example entries showing the format
 (one topic per file, terse, command-first). Bring your own; `@agent-knowledge-curator`
 normalizes and indexes new material. Every KB read reaches the model fenced as untrusted
-content: this edition has no hash-verified KB playbook. The autonomous benchmark runner
-used in the private edition is not included in Lite.
+content, except an unchanged committed entry opened with `read`, which the launcher's manifest
+seals as a verified playbook. The autonomous benchmark runner of the private edition is not included in Lite.
 
 ## Features included
 
@@ -189,11 +227,10 @@ Control panel and hardened guard, TUI panel (card rail and status bar), mandator
 workspaces (CTF or client type), shell mirror, single launcher with shells on the host or
 in the toolbox, the toolbox egress filter with per-workspace VPN or internet egress,
 operator access to the toolbox network, multi-model coordination, and the report module
-(status from the web, per-finding chat, templates and the template editor, downloads,
+(status from the web, per-finding chat, templates, downloads,
 print view and optional PDF, screenshots and gallery, *Remediated* with comments, brands,
 the report editor, the findings library and read-only KB pages). Not included: the full
-KB, the hash-verified KB playbook, the network record behind the full edition's map
-tags, and the autonomous runner. The per-feature specs (spec, plan, tasks, evidence) stay in the private
+KB and the autonomous runner. The per-feature specs (spec, plan, tasks, evidence) stay in the private
 workspace; the living guardrails spec ships in `specs/`.
 
 ## Tests
@@ -207,6 +244,7 @@ workspace; the living guardrails spec ships in `specs/`.
 | Launcher and workspace menu (real launcher, fake `pi`) | `bash tools/ws-test.sh` |
 | Toolbox and egress filter with real Docker | `bash tools/toolbox-test.sh` |
 | Commit and push hooks | `bash .githooks/test.sh` |
+| Integral gate (shellcheck, hooks, guard selftest, workspace menu; Pi 1.12.0 on `PATH`) | `bash tools/check.sh` (`--changed` while iterating, `--full` before a push) |
 
 ## Safety
 

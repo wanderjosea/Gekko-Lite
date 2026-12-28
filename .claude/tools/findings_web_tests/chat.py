@@ -180,9 +180,9 @@ def selftest_chat_cases(ok, tmp: Path, servers: list) -> None:
        and provider.requests[-1]["path"] == "/v1/chat/completions"
        and provider.requests[-1]["headers"]["Authorization"] == f"Bearer {key}" and sha("ws") == ledger_before,
        "the request is built on the server from the row: messages, system, findingId, summary, model and other browser fields are ignored")
-    # Operator, 2026-12-12 (a second model on the Provider gave «respondió 404»): the question asks for the model the Provider has loaded.
+    # The question asks for the model the Provider has loaded.
     hostile_id = 'x"}\n' + "a" * 200
-    cases = [([{"id": "model-loaded", "status": {"value": "loaded"}}, {"id": CHAT_MODEL, "status": {"value": "unloaded"}}], "model-loaded", "the loaded one, not CHAT_MODEL"),
+    cases = [([{"id": "loaded-model", "status": {"value": "loaded"}}, {"id": CHAT_MODEL, "status": {"value": "unloaded"}}], "loaded-model", "the loaded one, not CHAT_MODEL"),
              ([{"id": "otro", "status": {"value": "loaded"}}, {"id": CHAT_MODEL, "status": {"value": "loaded"}}], CHAT_MODEL, "CHAT_MODEL when it is among the loaded"),
              ([{"id": "solo-uno"}], "solo-uno", "the only one listed when none says loaded"),
              ([{"id": "a"}, {"id": "b"}], CHAT_MODEL, "CHAT_MODEL when several are listed and none loaded"),
@@ -195,10 +195,10 @@ def selftest_chat_cases(ok, tmp: Path, servers: list) -> None:
         query = provider.model_queries[-1] if len(provider.model_queries) == queries + 1 else {}
         picked.append((label, answered[0] == 303 and last_body()["model"] == expected and provider.connections == connections + 1
                        and query.get("path") == "/v1/models" and query.get("headers", {}).get("Authorization") == f"Bearer {key}" and hostile_id not in json.dumps(last_body())))
-    provider.models, provider.models_close, connections = [{"id": "model-loaded", "status": {"value": "loaded"}}], True, provider.connections
+    provider.models, provider.models_close, connections = [{"id": "loaded-model", "status": {"value": "loaded"}}], True, provider.connections
     reopened = post("ws2", 1, "preguntar", pregunta="¿Y si cierra?")
     picked.append(("a Provider that closes after GET /models: the question goes on a second pinned connection",
-                   reopened[0] == 303 and last_body()["model"] == "model-loaded" and provider.connections == connections + 2))
+                   reopened[0] == 303 and last_body()["model"] == "loaded-model" and provider.connections == connections + 2))
     provider.models, provider.models_close = [], False
     ok("REQ-RPT-026", all(good for _, good in picked),
        f"before each question GET /models on the same pinned connection, with the key only in Authorization, picks the model: {[label for label, good in picked if not good] or 'all cases'}")
@@ -294,7 +294,7 @@ def selftest_chat_cases(ok, tmp: Path, servers: list) -> None:
         finally:
             socket.socket.connect, socket.create_connection = real_connect, real_create
 
-    allowed = [provider_address(h, 80) for h in ("127.0.0.2", "10.1.2.3", "172.16.0.1", "192.168.1.27", "100.64.0.1")]
+    allowed = [provider_address(h, 80) for h in ("127.0.0.2", "10.1.2.3", "172.16.0.1", "192.168.0.10", "100.64.0.1")]
     resolve_hits = []
     with patched(resolve_host=lambda host, port: (resolve_hits.append(host), {"inside.example": "127.0.0.1", "outside.example": "203.0.113.5"}[host])[1]):
         named = [provider_address("inside.example", 80), provider_address("outside.example", 80)]
@@ -432,7 +432,7 @@ def selftest_chat_cases(ok, tmp: Path, servers: list) -> None:
         stopped = wait_until(lambda: history_file("live", "F-1").exists(), 3)
         saved_turns = [json.loads(line) for line in history_file("live", "F-1").read_text().splitlines()] if stopped else []
         ok("REQ-RPT-029", closed and live_provider.closed_at[0] - left_at <= load_scaled(2) and len(saved_turns) == 1 and saved_turns[0]["estado"] == "detenido"
-           and saved_turns[0]["propuestas"] == [] and all(r["body"] and json.loads(r["body"])["model"] in (CHAT_MODEL, "model-loaded", "solo-uno")
+           and saved_turns[0]["propuestas"] == [] and all(r["body"] and json.loads(r["body"])["model"] in (CHAT_MODEL, "loaded-model", "solo-uno")
                                                        for r in (*provider.requests, *live_provider.requests)),
            "when the browser leaves the module closes the Provider connection within 2 s and keeps what it had as «detenido», with no proposal; every request names CHAT_MODEL or a model GET /models offered")
         live_provider.closed_at.clear()
@@ -859,6 +859,8 @@ def _check_web_owners(ok) -> None:
        and users_of("def a():\n    comment_add(x)\n    m.comment_edit(y)\n    sys.modules['findings'].comment_delete(z)\n", {"comment_add", "comment_edit", "comment_delete"}) == {"comment_add": {"a"}, "comment_edit": {"a"}, "comment_delete": {"a"}}
        and comment_writers == {name: {"post_comment"} for name in ("comment_add", "comment_edit", "comment_delete")},
        "the module calls set_row only from post_state, set_fields only from the chat's apply and undo and the edit form's save, and the comment writers only from post_comment (static check, tested on synthetic fragments)")
+    ok("REQ-RPT-008", users_of_all({"activate"}) == {"activate": {"post_migration"}},
+       "only the migration POST may call the PostgreSQL cut")
     image_writers = {name: production(owners) for name, owners in users_of_all({"set_evidence", "gallery_upload", "gallery_delete"}).items()}
     ok("REQ-RPT-008", image_writers == {"set_evidence": {"post_state"}, "gallery_upload": {"post_gallery", "post_capture"}, "gallery_delete": {"post_gallery_delete"}},
        "the module attaches images only from post_state and uploads and deletes them only from the gallery and capture POST routes (static check)")

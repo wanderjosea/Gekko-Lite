@@ -1,0 +1,143 @@
+/* Served CSS of the reports module, read at import by assets.read_css_sections. */
+/* `@section NAME` is served verbatim; `@section NAME joined` concatenates its lines with nothing between them, */
+/* so break a line only between rules. A line that is only a comment is a note: it is never served. */
+/* @section DOC_CSS */
+
+.doc{color:#16201c;background:#fff;font:14px/1.6 Inter,system-ui,sans-serif;overflow-wrap:anywhere}
+.doc-head{display:flex;justify-content:space-between;align-items:center;gap:16px;padding-bottom:16px;margin-bottom:26px;border-bottom:2px solid #16201c}
+.dlogo{display:block;width:170px;height:36px;background:url(data:image/png;base64,@@LOGO@@) left center/contain no-repeat;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.doc-class{color:#4a554f;font-size:11px;letter-spacing:.1em;text-transform:uppercase}
+.doc-eyebrow{margin:0 0 10px;color:#4a554f;font-size:11px;font-weight:700;letter-spacing:.1em;text-transform:uppercase}
+.doc h1{font-size:34px;line-height:1.15;letter-spacing:-.02em;margin:0 0 10px;color:#16201c}.doc-sub{margin:0 0 22px;color:#4a554f;font-size:15px}
+.cover{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 28px;margin:0 0 20px;padding:18px 0;border-top:1px solid #cfd6d2;border-bottom:1px solid #cfd6d2}
+.cover div{min-width:0}.cover dt{color:#4a554f;font-size:10px;font-weight:700;letter-spacing:.1em;text-transform:uppercase}.cover dd{margin:2px 0 0;font-weight:700}
+.doc h2{display:flex;align-items:baseline;gap:10px;font-size:19px;margin:28px 0 12px;padding-bottom:6px;border-bottom:1px solid #cfd6d2;color:#16201c}.num{color:#6a756f;font-size:11px;font-weight:700}
+.doc h3{font-size:16px;margin:0 0 8px;color:#16201c}.doc p{margin:0 0 10px}.prose,.doc pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.doc pre{margin:6px 0 10px;padding:10px 12px;background:#f1f4f2;border:1px solid #cfd6d2;border-radius:4px;font-size:12px}
+.tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:0 0 16px;padding:0;list-style:none;border:1px solid #cfd6d2}
+.tiles li{padding:10px 12px;border-left:1px solid #cfd6d2}.tiles li:first-child{border:0}.tiles b{display:block;font-size:24px;line-height:1.2}.tiles span{color:#4a554f;font-size:11px}
+.t-critical b{color:#a3242d}.t-high b{color:#b4531a}.t-medium b{color:#8a6410}.t-low b{color:#1f6aa0}
+.doc article{padding:14px 0;border-bottom:1px solid #cfd6d2}.doc table{width:100%;border-collapse:collapse;margin:0 0 16px;font-size:13px}
+.doc th,.doc td{padding:6px 10px;border:1px solid #cfd6d2;text-align:left;overflow-wrap:break-word}.doc th,.doc td:first-child,.doc td:nth-child(3){white-space:nowrap}.doc th{background:#eef1ef}
+@media(max-width:700px){.cover{grid-template-columns:minmax(0,1fr)}.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+/* @section FIGURE_CSS joined */
+.fig{margin:12px auto;break-inside:avoid}
+.fig img{display:block;margin:0 auto;max-width:100%;height:auto;object-fit:contain}
+.fig figcaption{margin-top:4px;color:#4a554f;font-size:12px;text-align:center}
+.fig.f-m{width:66%}
+.fig.f-p{width:40%}
+@media print{.f-p img{max-height:70mm}
+.f-m img{max-height:110mm}
+.f-g img{max-height:220mm}}
+
+/* @section LIVE_SIZE_CSS joined */
+.fig:has(+.tam [value^=peque]:checked){width:40%}
+.fig:has(+.tam [value=mediana]:checked){width:66%}
+.fig:has(+.tam [value=grande]:checked){width:auto}
+
+/* @section FICHA_TBL_CSS joined */
+.doc .ficha-tbl{table-layout:fixed;margin:6px 0 12px}
+.doc .ficha-tbl th{width:28%;background:#334155;color:#FFFFFF;font-weight:700;white-space:normal;vertical-align:top;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.doc .ficha-tbl.sev-card-critical th{background:#B71C1C}
+.doc .ficha-tbl.sev-card-high th{background:#C62828}
+.doc .ficha-tbl.sev-card-medium th{background:#B85000}
+.doc .ficha-tbl.sev-card-low th{background:#1D4ED8}
+.doc .ficha-tbl.sev-card-info th{background:#475569}
+.doc .ficha-tbl td{white-space:pre-wrap;overflow-wrap:break-word;vertical-align:top}
+.doc .ficha-grid h4{font-size:14px;margin:12px 0 6px;color:#16201c}
+.doc .ficha-grid code{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12px;background:#f1f4f2;color:#16201c;border:1px solid #cfd6d2;border-radius:4px;padding:1px 6px;overflow-wrap:anywhere}
+.doc .ficha-grid ol{margin:6px 0 10px;padding-left:22px}
+.doc .rem-list{margin:6px 0 14px;padding-left:20px}
+.doc .rem-list li{margin:4px 0}
+@media print{.doc article.ficha-grid{break-inside:auto}
+.doc .ficha-grid h4{break-after:avoid}}
+
+/* @section DARK_DOC_BASE joined */
+.doc-oscuro{background:#141D2B;color:#E8EEF7}
+.doc-oscuro h1,.doc-oscuro .cover dd{color:#FFFFFF}
+.doc-oscuro h2,.doc-oscuro h3,.doc-oscuro .num{color:#9FEF00}
+.doc-oscuro .ficha-grid h4{color:#7FBF00}
+.doc-oscuro .doc-class,.doc-oscuro .doc-eyebrow,.doc-oscuro .doc-sub,.doc-oscuro .cover dt,.doc-oscuro .tiles span,.doc-oscuro .fig figcaption,.doc-oscuro .tam{color:#A4B1CD}
+.doc-oscuro .doc-head,.doc-oscuro .cover,.doc-oscuro h2,.doc-oscuro .tiles,.doc-oscuro .tiles li,.doc-oscuro article,.doc-oscuro th,.doc-oscuro td{border-color:#2D3D56}
+.doc-oscuro pre,.doc-oscuro .ficha-grid code{background:#0D1420;color:#E8EEF7;border-color:#2D3D56}
+.doc-oscuro .t-critical b{color:#FF6B6B}
+.doc-oscuro .t-high b{color:#FF8A65}
+.doc-oscuro .t-medium b{color:#FACC15}
+.doc-oscuro .t-low b{color:#60A5FA}
+.doc-oscuro table th{background:#9FEF00;color:#141D2B}
+/* Hotfix 057 (plantilla con otro orden de columnas): DOC_CSS fija `white-space:nowrap` en la columna 3 asumiendo el orden de */
+/* `tecnico` (severity). Con tablas oscuras tipo [id, severity, title, target] ese nowrap sobre el título desborda la hoja. */
+/* Se anula sólo en `td` de columnas 3+ bajo `.doc-oscuro`: especificidad (0,2,1), empata con `.doc td:nth-child(3)` y gana por */
+/* orden al venir después de DOC_CSS (en `CSS` y en `download_css()`). QA Chromium: `overflow-wrap:anywhere` en los `th` partía */
+/* los encabezados cortos («Severid/ad», «Crític/a» en PDF), así que los `th` conservan su nowrap y la col 2 su ancho mínimo */
+/* natural (table.ed y table.ficha-tbl ya tienen su propio white-space:normal). ID (col 1) conserva su nowrap. */
+/* Viaja sola en el CSS de las plantillas oscuras (download_css suma _DARK_DOC_BASE); DOC_CSS y los DOWNLOAD_CSS_HASHES */
+/* de tecnico/ejecutivo no se tocan. */
+.doc-oscuro td:nth-child(n+3){white-space:normal;overflow-wrap:anywhere}
+.doc-oscuro table tr:nth-child(odd) td{background:#A4B1CD;color:#141D2B}
+.doc-oscuro table tr:nth-child(even) td{background:#BFC9DE;color:#141D2B}
+.doc-oscuro table.ficha-tbl th{background:#334155;color:#FFFFFF}
+.doc-oscuro table.ficha-tbl.sev-card-critical th{background:#B71C1C}
+.doc-oscuro table.ficha-tbl.sev-card-high th{background:#C62828}
+.doc-oscuro table.ficha-tbl.sev-card-medium th{background:#B85000}
+.doc-oscuro table.ficha-tbl.sev-card-low th{background:#1D4ED8}
+.doc-oscuro table.ficha-tbl.sev-card-info th{background:#475569}
+.doc-oscuro .dmarca,.doc-oscuro .dcliente{background:#fff;padding:4px;border-radius:4px}
+
+/* @section DARK_PRINT_CSS joined */
+html,body{background:#141D2B;color:#E8EEF7}
+.print-hint{background:#1E2A3D;color:#E8EEF7;border-color:#2D3D56}
+.print-foot td{color:#A4B1CD;border-top-color:#2D3D56}
+@page{background:#141D2B;@bottom-right{color:#A4B1CD}}
+@media print{html,body{background:#141D2B}
+.print-foot td{color:#A4B1CD}}
+
+/* @section MD_CSS joined */
+.doc .md ul,.doc .md ol{margin:2px 0 10px;padding-left:22px}
+.doc .md blockquote{margin:2px 0 10px;padding:0 10px;border-left:3px solid #cfd6d2;color:#3c4a44}
+.doc .md code{font-size:12px;background:#f1f4f2;border:1px solid #cfd6d2;border-radius:4px;padding:1px 5px;overflow-wrap:anywhere}
+.doc-oscuro .md code{background:#0d1420;color:#e8eef7;border-color:#2d3d56}
+.doc-oscuro .md blockquote{border-left-color:#2d3d56;color:#c6d2e4}
+
+/* @section RUNNING_CSS joined */
+.pp{display:flex;justify-content:space-between;gap:12px;font:9px Inter,system-ui,sans-serif;letter-spacing:.1em;text-transform:uppercase;color:#4a554f}
+.pp-a{margin-bottom:16px}
+.pp-b{margin-top:24px}
+.doc-oscuro .pp{color:#A4B1CD}
+
+/* @section PRINT_CSS */
+
+.print-hint{max-width:60rem;margin:0 auto 1rem;padding:10px 14px;background:#fbf4e6;border-left:3px solid #d9b45f;color:#6b5311;font:13px/1.5 Inter,system-ui,sans-serif}
+.print-wrap{width:100%;border-collapse:collapse;table-layout:fixed}.doc td,.doc th{overflow-wrap:anywhere}.print-wrap>tbody>tr>td,.print-wrap>.print-foot>tr>td{padding:0}.print-foot{display:none}
+@page{size:A4;margin:14mm 14mm 18mm;@bottom-right{content:counter(page) " / " counter(pages);font:9px Inter,system-ui,sans-serif;color:#4a554f}}
+@media print{
+*{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+html,body{background:#fff}body{padding:0}.print-hint{display:none}.doc{max-width:none;margin:0}
+.print-foot{display:table-footer-group}.print-foot td{padding-top:5mm;color:#4a554f;font:9px Inter,system-ui,sans-serif;letter-spacing:.1em;text-transform:uppercase}
+.cover{grid-template-columns:repeat(2,minmax(0,1fr))}.tiles{grid-template-columns:repeat(4,minmax(0,1fr))}
+.doc h2,.doc h3{break-after:avoid}.doc-head,.cover,.tiles,.doc article,.doc tr{break-inside:avoid}.doc pre{break-inside:auto}
+}
+
+/* @section RUNNING_PRINT_CSS joined */
+.print-head{display:none}
+.print-wrap>.print-head>tr>td{padding:0}
+@media print{.print-head{display:table-header-group}
+.print-head td{padding-bottom:5mm;color:#4a554f;font:9px Inter,system-ui,sans-serif;letter-spacing:.1em;text-transform:uppercase}}
+
+/* @section PDF_STYLE */
+.print-wrap,.print-wrap>tbody,.print-wrap>tbody>tr,.print-wrap>tbody>tr>td{display:block}
+.print-wrap>.print-head{position:running(pdf-head)}.print-wrap>.print-foot{position:running(pdf-foot)}
+.print-head,.print-foot,.print-head>tr,.print-foot>tr,.print-head td,.print-foot td{display:block;width:100%}
+.doc .num{flex:none;white-space:nowrap}
+@page{@top-center{content:element(pdf-head);width:82%}@bottom-center{content:element(pdf-foot);width:82%}
+@top-left{white-space:nowrap}@top-right{white-space:nowrap}
+@bottom-left{white-space:nowrap}@bottom-right{white-space:nowrap}}
+@page :first{@top-left{content:none}@top-center{content:none}@top-right{content:none}
+@bottom-left{content:none}@bottom-center{content:none}@bottom-right{content:none}}
+.doc nav{break-before:page;break-after:page}
+.doc nav strong{display:block;font-size:1.5em;break-after:avoid}
+.doc nav a{display:block;position:relative;padding:0.3em 4em 0.3em 0;color:inherit;text-decoration:none;break-inside:avoid}
+.doc nav a[href^="#h-"]{margin-left:2em}
+.doc nav a::after{content:target-counter(attr(href), page);position:absolute;right:0;width:4em;text-align:right}
+.doc h2,.doc h3{break-after:avoid}

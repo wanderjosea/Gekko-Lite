@@ -10,7 +10,9 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from unittest import mock
 from urllib.parse import urlencode
 
 from findings import (
@@ -25,6 +27,7 @@ from findings_web_pkg.chrome import (
     LIGHT_TOKENS, SEV_CARD_CLASS, TEMA_CLASS, THEMES, response_headers,
 )
 from findings_web_pkg.core import Ctx, HERE, Response, read_ledger
+from findings_web_pkg.i18n import APPEARANCE_CHOICES, APPEARANCE_REQUIRED, CATALOG, CATALOG_NAMES, LANGUAGE, T, load_catalog
 from findings_web_pkg.findings_views import CONTRAST_PAIRS
 from findings_web_pkg.report_views import (
     DOWNLOAD_CSS_BY_ACCENT, DOWNLOAD_CSS_HASH, DOWNLOAD_CSS_HASHES, download_css, finding_grid_html,
@@ -35,7 +38,75 @@ from .markup import foreign_svg, form_with, markup_problems, strip_page_js
 from .support import make_workspace, urlencode_seq, view
 
 
+def selftest_language(ok, ctx3: Ctx) -> None:
+    prefs = Path(os.environ["GEKKO_APPEARANCE_FILE"])
+    prefs.parent.mkdir(parents=True, exist_ok=True)
+    page = lambda path="/", cookie="": view(ctx3, path, extra={"Cookie": cookie} if cookie else {})
+    is_en = lambda r: '<html lang="en"' in r[2] and '<div class="label">Language</div>' in r[2]
+    is_es = lambda r: '<html lang="es"' in r[2] and '<div class="label">Idioma</div>' in r[2]
+    try:
+        previous = prefs.read_bytes() if prefs.exists() else None
+        prefs.unlink(missing_ok=True)
+        absent = page()
+        valid = {"language": "English", "theme": "Oscuro", "position": "Derecha", "width": "Normal", "greeting": "Visible", "separator": "Línea", "footer": "Completo"}
+        spanish = {**valid, "language": "Español"}
+        dump = lambda value: json.dumps(value, ensure_ascii=False).encode()
+        def saved(data: bytes) -> Response:
+            prefs.write_bytes(data)
+            return page()
+        ok("REQ-RPT-115", is_en(absent) and is_en(saved(dump(valid))) and is_es(saved(dump(spanish))) and is_es(page(cookie="a=b; gekko_idioma=es")) and is_es(page(cookie="gekko_idioma=fr")),
+           "without a cookie the page follows the TUI, an exact cookie wins, and any other value is no choice")
+        rejected = {"an unknown theme": dump({**valid, "theme": "Azul"}), "a missing key": dump({k: v for k, v in valid.items() if k != "footer"}),
+                    "an unknown key": dump({**valid, "otra": "x"}), "a list": dump([valid]), "damaged JSON": b"{", "1025 bytes": dump(valid).ljust(1025)}
+        not_english = [why for why, data in rejected.items() if not is_en(saved(data))]
+        old = {k: v for k, v in valid.items() if k != "language"}
+        ok("REQ-RPT-115", not not_english and is_en(saved(dump(old))) and is_en(saved(dump(valid).ljust(1024))) and is_en(page(cookie="gekko_idioma=en")),
+           f"a missing, old or rejected preference uses Lite's English default ({len(rejected)} rejected forms; not English: {not_english or 'none'}), 1024 bytes are still read and the cookie still works")
+    finally:
+        if previous is None:
+            prefs.unlink(missing_ok=True)
+        else:
+            prefs.write_bytes(previous)
+    panel_ts = (f.read_text(encoding="utf-8") for f in sorted((HERE.parent.parent / "toolbox" / "panel").glob("*.ts")))
+    state_ts = next(text for text in panel_ts if "export const APPEARANCE_CHOICES" in text)  # whichever module holds the table
+    ts_choices = {key: json.loads(f"[{values}]") for key, values in re.findall(r"^  (\w+): \[(.*?)\],$", re.search(r"APPEARANCE_CHOICES.*?= \{\n(.*?)\n\};", state_ts, re.S)[1], re.M)}
+    ok("REQ-RPT-115", {k: list(v) for k, v in APPEARANCE_CHOICES.items()} == ts_choices and list(APPEARANCE_REQUIRED) == json.loads(re.search(r"REQUIRED_APPEARANCE_KEYS = (\[.*?\])", state_ts)[1]),
+       "the preferences accepted here are the ones the TUI accepts (APPEARANCE_CHOICES and the required keys under toolbox/panel/)")
+    with tempfile.TemporaryDirectory() as catalogs:
+        def catalog_with(name: str = "", data: bytes | None = None) -> dict:
+            for n in CATALOG_NAMES:
+                (Path(catalogs) / f"{n}.json").write_bytes(dump({n: n.upper()}))
+            if name and data is None:
+                (Path(catalogs) / f"{name}.json").unlink()
+            elif name:
+                (Path(catalogs) / f"{name}.json").write_bytes(data)
+            return load_catalog(Path(catalogs))
+        broken = [catalog_with("en-report", data) for data in (b"null", b"5", b"true", b"[1]", b"{", b'{"a": 5}', None)]
+        ok("REQ-RPT-115", catalog_with() == {n: n.upper() for n in CATALOG_NAMES} and broken == [{}] * len(broken)
+           and CATALOG_NAMES == ("en-chrome", "en-findings", "en-report", "en-analysis"),
+           f"the four catalogs load together; one that is missing, damaged or not an object of texts ({len(broken)} forms) leaves every text in Spanish")
+    detail = page("/w/ws/f/1", "gekko_idioma=en")
+    script = re.search(r"<script>(.*?)</script>", detail[2], re.S)[1]
+    digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
+    ok("REQ-RPT-115", re.findall(r"script-src ([^;]*)", detail[1]["content-security-policy"]) == [f"'sha256-{digest}'"],
+       "the English page's CSP allows exactly the script it serves")
+    post = lambda body, site="same-origin": view(ctx3, "/idioma", method="POST", extra={"Sec-Fetch-Site": site}, body=body)
+    good, junk, foreign = post(b"idioma=en&volver=/w/ws/"), post(b"idioma=fr&volver=//evil"), post(b"idioma=en", "cross-site")
+    ok("REQ-RPT-115", good[0] == 303 and good[1]["location"] == "/w/ws/" and good[1]["set-cookie"].startswith("gekko_idioma=en; Path=/; SameSite=Strict; HttpOnly")
+       and junk[0] == 303 and junk[1]["location"] == "/" and "set-cookie" not in junk[1] and foreign[0] == 403 and "set-cookie" not in foreign[1]
+       and view(ctx3, "/idioma")[0] == 404,
+       "POST /idioma stores only es or en, returns only to a page of the module and refuses another origin")
+    token = LANGUAGE.set("en")
+    try:
+        with mock.patch.dict(CATALOG, {"Hay {n} de {total}": "{n} of {total}"}):
+            ok("REQ-RPT-115", T("Hay {n} de {total}", n="{total}", total="Hay {n} de {total}") == "{total} of Hay {n} de {total}" and T("texto ajeno") == "texto ajeno",
+               "inserted values are never translated nor expanded again; an unknown text stays as it is")
+    finally:
+        LANGUAGE.reset(token)
+
+
 def selftest_theme(ok, ctx3: Ctx) -> None:
+    selftest_language(ok, ctx3)
     # ---- REQ-RPT-014
     def settings_of(body: str) -> str:
         m = re.search(r"<details.*?</details>", body, re.S)
@@ -57,7 +128,7 @@ def selftest_theme(ok, ctx3: Ctx) -> None:
     themed = {c: {k: view(ctx3, p, q, extra={"Cookie": f"a=b; gekko_tema={c}; c=d"}) for k, (p, q) in pages14.items()} for c in ("claro", "oscuro")}
     ok("REQ-RPT-014", all(f'class="tema-{c}"' in html_tag(r[2]) for c in themed for r in themed[c].values())
        and 'aria-pressed="true">Claro' in themed["claro"]["list"][2] and 'aria-pressed="true">Oscuro' in themed["oscuro"]["list"][2]
-       and settings_of(themed["claro"]["list"][2]).count('aria-pressed="true"') == 1,
+       and settings_of(themed["claro"]["list"][2]).split('action="/idioma"')[0].count('aria-pressed="true"') == 1,
        "gekko_tema=claro and gekko_tema=oscuro (among other cookies) put the matching class on every page and press the matching choice")
     hostile_cookies = ['gekko_tema="><script>alert(1)</script>', "gekko_tema=CLARO", "gekko_tema=claro x", "gekko_tema=", "gekko_tema=claroo",
                        "gekko_tema=claro,oscuro", "xgekko_tema=claro", "gekko_tema=%63laro"]
@@ -88,18 +159,18 @@ def selftest_theme(ok, ctx3: Ctx) -> None:
     valid_backs = ["/", "/w/ws/", "/w/ws/f/3", "/w/ws/?q=a%20b&sev=high", "/w/a.b-c_d/f/12",
                    "/w/ws/f/1/biblioteca", "/w/ws/biblioteca/0123456789abcdef/hipotesis",
                    "/w/ws/reporte?tipo=tecnico&idioma=en", "/w/ws/galeria", "/w/ws/grafo?f=3",
-                   "/w/ws/cobertura", "/w/ws/mapa", "/w/ws/matriz"]
+                   "/w/ws/mapa", "/w/ws/matriz"]
     valid_backs += [prefix + page for prefix in ("", "/w/ws") for page in (
-        "/kb?q=texto", "/kb/agregar", "/kb/tools/demo-1", "/plantillas", "/plantillas/editar/local?idioma=en",
+        "/kb?q=texto", "/kb/agregar", "/kb/tools/demo-1",
         "/biblioteca?q=texto", "/biblioteca/0123456789abcdef", "/biblioteca/0123456789abcdef/editar",
         "/biblioteca/0123456789abcdef/borrar")]
     ok("REQ-RPT-014", all(location_of(tema_post("claro", v)) == [v] for v in valid_backs),
        "theme preserves the full location of each global or workspace page, including filters")
     hostile_backs = ["//otro.example/", "http://otro.example/", "/w/x/\r\nSet-Cookie: a=b", "/../etc", "/\\otro.example", "\\\\otro.example/",
                      "/w/../", "/w/x/f/", "/w/x/f/1a", "/actualizar", "/w/none/", "", "w/ws/", "/?q=\r\nX: y", "/?q=" + "a" * 401, "/?q=a\\b",
-                     "/w/ws/\x00", "javascript:alert(1)", "/w/-x/", "/tema", "/w/ws/reporte.pdf",
+                     "/w/ws/\x00", "javascript:alert(1)", "/w/-x/", "/tema", "/w/ws/cobertura", "/w/ws/reporte.pdf",
                      "/w/ws/kb/tools/..", "/kb/unknown/demo", "/kb/tools/%2f", "/w/none/galeria", "/galeria",
-                     "/plantillas/editar/..", "/w/ws/plantillas/exportar/local", "/w/ws/plantillas/crear",
+                     "/plantillas", "/w/ws/plantillas",
                      "/biblioteca/importar", "/biblioteca/0123456789abcdef/hipotesis", "/w/ws/biblioteca/mala"]
     hostile_answers = [tema_post("claro", v) for v in hostile_backs]
     ok("REQ-RPT-014", all(r[0] == 303 and location_of(r) == ["/"] and len(set_cookie_of(r)) == 1
@@ -201,7 +272,7 @@ def selftest_spec057_web(ok, tmp: Path) -> None:
        and all(sel.startswith(".doc-oscuro") for sel in dark_selectors),
        f"Spec 057 CSS ({spec057_css_bytes} B <= 2750 B) reuses BRAND_PNG['horizontal-oscuro'] once via --logo-oscuro, scopes h4/ol/code to .ficha-grid and DARK_DOC_CSS to .doc-oscuro before KB_CSS, excludes DARK_PRINT_CSS from page CSS, fits its own 2750 B budget")
 
-    # Hotfix 057 (bug en producción con una plantilla oscura del operador; QA Chromium: `overflow-wrap:anywhere` en `th` partía los
+    # Hotfix 057 (plantilla con otro orden de columnas; QA Chromium: `overflow-wrap:anywhere` en `th` partía los
     # encabezados cortos): la regla de wrap sólo para `td` de columnas 3+ anula el `white-space:nowrap` que DOC_CSS fija en la
     # columna 3 asumiendo `tecnico` con especificidad (0,2,1) — empata y gana por orden (viene después de DOC_CSS en CSS y en
     # download_css()); DOC_CSS, los `th` y los hashes de descarga claros no se tocan.
@@ -215,7 +286,6 @@ def selftest_spec057_web(ok, tmp: Path) -> None:
        and dark_dl_css.index(".doc td:nth-child(3){white-space:nowrap}") < dark_dl_css.index(dark_wrap_rule)
        and dark_wrap_rule in dark_dl_css
        and dark_wrap_rule not in download_css(builtins["tecnico"])[0] and dark_wrap_rule not in download_css(builtins["ejecutivo"])[0]
-       # Gekko-Lite: the light download CSS hash is re-pinned for the placeholder logo embedded in it
        and DOWNLOAD_CSS_HASHES[builtins["tecnico"].datos["acento"]] == "4mwzKQm8gsFTuDU9cmhZjFcjR8Qo67fV+mjIKTAVai4=" == DOWNLOAD_CSS_HASHES[builtins["ejecutivo"].datos["acento"]] == DOWNLOAD_CSS_HASH,
        f"hotfix 057: la regla de wrap sólo en td (0,2,1), acotada bajo .doc-oscuro y despues de DOC_CSS en CSS y en el CSS impreso de las oscuras, deja los th con su nowrap (QA Chromium partía «Severidad»/«Crítica»), vive en _DARK_DOC_BASE, DOC_CSS sigue intacto y las descargas de tecnico/ejecutivo (acento grafito) conservan su hash fijado; DARK_DOC_CSS queda en {len(DARK_DOC_CSS.encode())} B dentro del tope de 2750")
 
@@ -272,10 +342,10 @@ def selftest_spec057_web(ok, tmp: Path) -> None:
         "cwe": "CWE-94", "cve": "CVE-2026-0001", "cvss": 9.8,
         "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
         "cvss_justification": "Unauthenticated RCE", "summary": "Line 1\nLine 2",
-        "impact": "Root shell", "target": "10.10.10.99", "remediation": "Patch parser",
+        "impact": "Root shell", "target": "10.40.10.99", "remediation": "Patch parser",
         "remediation_term": "short", "references": ["https://owasp.org/a", "https://nvd.nist.gov/b"],
         "corroboration": "Second exploit run", "retest": "Verified 403 after patch",
-        "evidence": {"command": "python3 exp.py --host 10.10.10.99", "artifact": "ev/rce.txt", "output": "uid=0(root)\ngid=0(root)"},
+        "evidence": {"command": "python3 exp.py --host 10.40.10.99", "artifact": "ev/rce.txt", "output": "uid=0(root)\ngid=0(root)"},
         "repro": ["Send payload", "Catch reverse shell"],
     }
     png_bytes = selftest_png(4, 4)
@@ -297,7 +367,7 @@ def selftest_spec057_web(ok, tmp: Path) -> None:
        and "Comando" not in tbl_part and "Artefacto" not in tbl_part and "Evidencia" not in tbl_part and "<ol>" not in tbl_part and "<figure" not in tbl_part
        and '<h4>Recorrido detallado</h4>' in after_tbl
        and "<ol><li>Send payload</li><li>Catch reverse shell</li></ol>" in after_tbl
-       and "<pre>python3 exp.py --host 10.10.10.99</pre>" in after_tbl
+       and "<pre>python3 exp.py --host 10.40.10.99</pre>" in after_tbl
        and "<code>ev/rce.txt</code>" in after_tbl
        and "<pre>uid=0(root)\ngid=0(root)</pre>" in after_tbl
        and '<figure class="fig f-m">' in after_tbl and "Root &lt;img onerror=1&gt;" in after_tbl
@@ -306,7 +376,7 @@ def selftest_spec057_web(ok, tmp: Path) -> None:
 
     blocked_unknown = {
         "id": "F-0100", "title": "Unknown sev", "severity": 'critical" onclick="alert(1)', "status": "needs_validation",
-        "target": "10.10.10.100", "summary": "Only summary", "blocker": "Need VPN window",
+        "target": "10.40.10.100", "summary": "Only summary", "blocker": "Need VPN window",
     }
     grid_unknown = finding_grid_html(blocked_unknown, "en", ("summary", "blocker"))
     ok("REQ-RPT-052", '<table class="ficha-tbl">' in grid_unknown
@@ -342,17 +412,17 @@ def selftest_spec057_web(ok, tmp: Path) -> None:
 
     ws_rows = [
         {"id": "F-0002", "title": "SQLi <img src=x onerror=1>", "severity": "critical", "status": "confirmed",
-         "corroboration": "second run", "target": "10.10.10.57", "cwe": "CWE-89", "cvss": 9.8,
+         "corroboration": "second run", "target": "10.40.10.57", "cwe": "CWE-89", "cvss": 9.8,
          "summary": "Auth SQLi", "impact": "DB dump", "remediation": "Prepared statements", "remediation_term": "short",
          "references": ["https://owasp.org/sqli"],
-         "evidence": {"command": "sqlmap -u http://10.10.10.57", "artifact": "ev.txt", "quote": "DBA", "output": "current-user: DBA",
+         "evidence": {"command": "sqlmap -u http://10.40.10.57", "artifact": "ev.txt", "quote": "DBA", "output": "current-user: DBA",
                       "screenshots": [{"sha256": png_sha, "pie": "Dump <script>x</script>"}]},
          "repro": ["Inject ' OR 1=1--", "Read users"]},
         {"id": "F-0001", "title": "Unscheduled XSS </script><svg onload=1>", "severity": "critical" if False else 'weird<script>',
-         "status": "confirmed", "corroboration": "manual check", "target": "10.10.10.57/search",
+         "status": "confirmed", "corroboration": "manual check", "target": "10.40.10.57/search",
          "summary": "Reflected", "remediation": "Encode output"},
         {"id": "F-0003", "title": "Patched SSH", "severity": "medium", "status": "remediated",
-         "corroboration": "nmap", "retest": "Key-only auth verified", "target": "10.10.10.57:22",
+         "corroboration": "nmap", "retest": "Key-only auth verified", "target": "10.40.10.57:22",
          "summary": "Password auth", "remediation_term": "short"},
     ]
     ws = make_workspace(root, "w057", [])
@@ -381,7 +451,7 @@ def selftest_spec057_web(ok, tmp: Path) -> None:
            "dark HTB preview applies doc-oscuro, renders severity grid cards, groups open findings in remediacion_plazo (excluding remediated) and escapes all hostile markup")
 
         saved_57 = post("/w/w057/reporte/borrador", {
-            **form_es["fields"], "x_flags": "Flag | Host\nuser.txt | 10.10.10.57", "accion": "guardar",
+            **form_es["fields"], "x_flags": "Flag | Host\nuser.txt | 10.40.10.57", "accion": "guardar",
         })
         ok("UI", saved_57[0] == 303, "draft save succeeds on dark HTB template with x_flags and remediacion_plazo")
 

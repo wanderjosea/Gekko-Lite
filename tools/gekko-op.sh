@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Acceso del operador a la red filtrada de la toolbox (spec 051):
-#   tools/gekko-op.sh socks  <ws> [--port 1080]   # puente SOCKS5 en 127.0.0.1:<puerto> (mismo UID)
+# Acceso del operador a la red filtrada de la toolbox (spec 051/098):
+#   tools/gekko-op.sh socks  <ws> [--dns IPv4] [--allow-public-dns] [--port 1080] [--http-port N]
+#   tools/gekko-op.sh forward <ws> [--dns IPv4] [--allow-public-dns] <[bind:]target:port>...
+#   tools/gekko-op.sh browser <ws> [--dns IPv4] [--allow-public-dns] [--port N] [url]
 #   tools/gekko-op.sh shell  <ws> [cmd...]        # shell CLI aislada en gekko-op-<ws> (cwd /root; workspace en $GEKKO_WORKSPACE_DIR)
 #   tools/gekko-op.sh status <ws>                 # estado de gekko-net/gekko-op/gekko-tb y VPN
 #   tools/gekko-op.sh stop   <ws> [--all]         # detiene gekko-op-<ws> (--all: también gekko-net-<ws> si gekko-tb está ausente o detenido)
@@ -8,6 +10,7 @@ set -euo pipefail
 
 drop_inherited() {
   unset GEKKO_EGRESS_SCOPE GEKKO_EGRESS_HOSTS NODE_OPTIONS BASH_ENV ENV PYTHONPATH PYTHONHOME PYTHONSTARTUP \
+    GOFLAGS GOENV GOWORK GOTOOLCHAIN GODEBUG \
     DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG \
     GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_EXEC_PATH
   local inherited
@@ -20,7 +23,9 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 usage() {
   cat >&2 <<'EOF'
 uso:
-  tools/gekko-op.sh socks  <workspace> [--port 1080]
+  tools/gekko-op.sh socks  <workspace> [--dns <ipv4>] [--allow-public-dns] [--port 1080] [--http-port <puerto>]
+  tools/gekko-op.sh forward <workspace> [--dns <ipv4>] [--allow-public-dns] <[bind_port:]target:target_port>...
+  tools/gekko-op.sh browser <workspace> [--dns <ipv4>] [--allow-public-dns] [--port N] [url]
   tools/gekko-op.sh shell  <workspace> [comando...]
   tools/gekko-op.sh status <workspace>
   tools/gekko-op.sh stop   <workspace> [--all]
@@ -42,7 +47,13 @@ cmd="${1:-}"
 shift
 
 ws=""
-if [ $# -gt 0 ] && [[ "$1" != -* ]]; then
+payload_first=0
+if [[ "$cmd" == forward || "$cmd" == browser ]] && [ $# -gt 0 ] && [[ "$1" == -* || "$1" == *:* ]]; then
+  payload_first=1
+elif [ "$cmd" = browser ] && [ $# -eq 0 ]; then
+  payload_first=1
+fi
+if [ "$payload_first" -eq 0 ] && [ $# -gt 0 ] && [[ "$1" != -* ]]; then
   ws="$1"
   shift
 elif [ -n "${GEKKO_WORKSPACE:-}" ] && [ "$GEKKO_WORKSPACE" != "none" ]; then
@@ -67,8 +78,8 @@ ensure_op() {
   chmod 700 -- "$ws_dir/.pi-sessions"
   local line
   line="$(ws_cli op "$ws")" || exit 1
-  IFS=$'\t' read -r op_id net_id sock_dir vpn_state <<< "$line"
-  if [[ ! "$op_id" =~ ^[0-9a-f]{64}$ ]] || [[ ! "$net_id" =~ ^[0-9a-f]{64}$ ]] || [ -z "$sock_dir" ]; then
+  IFS=$'\t' read -r op_id net_id sock_dir vpn_state policy_token <<< "$line"
+  if [[ ! "$op_id" =~ ^[0-9a-f]{64}$ ]] || [[ ! "$net_id" =~ ^[0-9a-f]{64}$ ]] || [ -z "$sock_dir" ] || [[ ! "$policy_token" =~ ^[A-Za-z0-9_-]+$ ]]; then
     echo "error: respuesta inesperada de gekko-workspace op." >&2
     exit 1
   fi
@@ -76,6 +87,26 @@ ensure_op() {
     local ovpn_conflict_warn
     ovpn_conflict_warn="$(ws_cli ovpn-conflicts "$ws" 2>/dev/null || true)"
     [ -z "$ovpn_conflict_warn" ] || echo "[gekko-op] AVISO: $ovpn_conflict_warn" >&2
+  fi
+}
+
+ensure_op_bin() {
+  op_bin_dir="$(ws_cli op-bin-dir)" || exit 1
+  bash "$repo_root/tools/gekko-op-bin.sh" "$op_bin_dir" --build-id >/dev/null || exit 1
+}
+
+confirm_dns() {
+  local dns_ip="$1" allow_public="$2" verdict
+  [ -n "$dns_ip" ] || return 0
+  verdict="$(bash "$repo_root/tools/gekko-op-bin.sh" "$op_bin_dir" --check-dns --policy-fd 3 "$dns_ip" 3< <(printf "%s" "$policy_token"))" || exit 1
+  if [ "$verdict" = public ] && [ "$allow_public" -ne 1 ]; then
+    if [ ! -t 0 ]; then
+      echo "error: DNS público fuera de scope puede filtrar nombres; usa TTY para confirmar o --allow-public-dns." >&2
+      exit 1
+    fi
+    printf "[gekko-op] DNS público %s puede filtrar nombres. ¿Continuar? [s/N] " "$dns_ip" >&2
+    read -r answer
+    case "$answer" in s|S|si|sí|SI|SÍ) ;; *) echo "[gekko-op] cancelado." >&2; exit 1 ;; esac
   fi
 }
 
@@ -106,19 +137,80 @@ inspect_state() {
 case "$cmd" in
   socks)
     port="${GEKKO_OP_SOCKS_PORT:-1080}"
+    http_port=""
+    dns_ip=""; allow_public=0
     while [ $# -gt 0 ]; do
       case "$1" in
         --port|-p)
           [ $# -ge 2 ] || usage
           port="$2"; shift 2 ;;
+        --http-port)
+          [ $# -ge 2 ] || usage
+          http_port="$2"; shift 2 ;;
+        --dns)
+          [ $# -ge 2 ] || usage
+          dns_ip="$2"; shift 2 ;;
+        --allow-public-dns)
+          allow_public=1; shift ;;
         *) usage ;;
       esac
     done
+    if [ -n "$http_port" ]; then
+      if [[ ! "$http_port" =~ ^[1-9][0-9]*$ ]] || [ "$http_port" -gt 65535 ]; then
+        echo "error: --http-port debe ser un entero decimal entre 1 y 65535." >&2
+        exit 2
+      fi
+      if [[ "$port" =~ ^[1-9][0-9]*$ ]] && [ "$http_port" -eq "$port" ]; then
+        echo "error: --http-port no puede ser igual a --port ($port)." >&2
+        exit 2
+      fi
+    fi
+    ensure_op_bin
     ensure_op
+    confirm_dns "$dns_ip" "$allow_public"
     echo "[gekko-op] workspace=$ws · contenedor=gekko-op-$ws (${op_id:0:12}) · red=gekko-net-$ws · VPN=$vpn_state" >&2
     echo "[gekko-op] Burp: Settings -> Network -> Connections -> SOCKS proxy 127.0.0.1:$port (+ Do DNS lookups over SOCKS)" >&2
+    [ -z "$http_port" ] || echo "[gekko-op] HTTP CONNECT: 127.0.0.1:$http_port (solo método CONNECT, misma política que SOCKS5)" >&2
     echo "[gekko-op] Ctrl-C cierra sólo el puente; gekko-net-$ws y gekko-tb-$ws siguen activos." >&2
-    exec python3 -I "$repo_root/tools/gekko-op-socks.py" --op-id "$op_id" --sock-dir "$sock_dir" --host 127.0.0.1 --port "$port"
+    bridge_args=(serve --policy-fd 3 --op-id "$op_id" --sock-dir "$sock_dir" --host 127.0.0.1 --port "$port")
+    [ -z "$http_port" ] || bridge_args+=(--http-port "$http_port")
+    [ -z "$dns_ip" ] || bridge_args+=(--dns "$dns_ip")
+    exec bash "$repo_root/tools/gekko-op-bin.sh" "$op_bin_dir" "${bridge_args[@]}" 3< <(printf "%s" "$policy_token")
+    ;;
+
+  forward)
+    dns_ip=""; allow_public=0; specs=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --dns) [ $# -ge 2 ] || usage; dns_ip="$2"; shift 2 ;;
+        --allow-public-dns) allow_public=1; shift ;;
+        --*) usage ;;
+        *) specs+=("$1"); shift ;;
+      esac
+    done
+    [ ${#specs[@]} -gt 0 ] || usage
+    ensure_op_bin; ensure_op; confirm_dns "$dns_ip" "$allow_public"
+    args=(forward --policy-fd 3 --op-id "$op_id" --sock-dir "$sock_dir")
+    [ -z "$dns_ip" ] || args+=(--dns "$dns_ip")
+    exec bash "$repo_root/tools/gekko-op-bin.sh" "$op_bin_dir" "${args[@]}" -- "${specs[@]}" 3< <(printf "%s" "$policy_token")
+    ;;
+
+  browser)
+    dns_ip=""; allow_public=0; port=0; url=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --dns) [ $# -ge 2 ] || usage; dns_ip="$2"; shift 2 ;;
+        --allow-public-dns) allow_public=1; shift ;;
+        --port) [ $# -ge 2 ] || usage; port="$2"; shift 2 ;;
+        --*) usage ;;
+        *) [ -z "$url" ] || usage; url="$1"; shift ;;
+      esac
+    done
+    ensure_op_bin; ensure_op; confirm_dns "$dns_ip" "$allow_public"
+    args=(browser --policy-fd 3 --op-id "$op_id" --sock-dir "$sock_dir" --workspace "$ws_dir" --port "$port")
+    [ -z "$dns_ip" ] || args+=(--dns "$dns_ip")
+    if [ -n "$url" ]; then exec bash "$repo_root/tools/gekko-op-bin.sh" "$op_bin_dir" "${args[@]}" -- "$url" 3< <(printf "%s" "$policy_token"); fi
+    exec bash "$repo_root/tools/gekko-op-bin.sh" "$op_bin_dir" "${args[@]}" -- 3< <(printf "%s" "$policy_token")
     ;;
 
   shell)

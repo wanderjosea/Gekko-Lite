@@ -29,7 +29,8 @@ attack surface map. You MAP — you do not attack, exploit, or connect to target
 
 ## Output contract — structured JSON
 
-Return ONLY a single JSON object. No prose outside the JSON block.
+Return ONLY a single JSON object. No prose outside the JSON block. The values
+below are illustrative: fill each field from the recon data.
 
 ```json
 {

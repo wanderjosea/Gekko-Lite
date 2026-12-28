@@ -377,6 +377,9 @@ def cmd_mail_claim(a: argparse.Namespace) -> int:
                 "prior_uncertain_count": 0,
             }, ok=True)
         if st == "degraded":
+            reason = data["reason"]
+            if reason in coord.DEGRADED_CODES:
+                return _emit({"ok": False, "code": "coord_degraded", "committed": False, "reason": reason}, ok=False)
             return _mail_err("coord_degraded")
         if st in ("expired", "closed"):
             return _mail_err("session_expired")

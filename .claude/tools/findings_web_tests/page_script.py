@@ -9,7 +9,6 @@ import subprocess
 from functools import partial
 from pathlib import Path
 
-import findings_web
 from findings import GALLERY_IMAGE_MAX_BYTES, TAMANOS, UPLOAD_MAX_FILES
 from findings_web_pkg import chrome as _chrome
 from findings_web_pkg.chat import CHAT_SHORTCUTS, CHAT_TOTAL_S
@@ -54,7 +53,7 @@ def selftest_no_js_fixes(ok, tmp: Path) -> None:
        "N3: Vista previa with vista=md answers the Markdown view and keeps it; documento and any other value answer Documento")
 
 
-PINNED_PAGE_SHA256 = "e9cd385782f2b7d35483aba75b8cff1d5bbfff3ee90562d6d3e08deab3cf1e52"  # spec 074 T1: bindSplit for #editor and #asistente
+PINNED_PAGE_SHA256 = "1d4ebe602938d32b38a2e4ef6916c6ac77dba394f3a1757275a83ac74ead1bb3"  # the template editor and its preview language are gone
 
 
 def check_page_hooks(ok, pages: dict, quiet: dict) -> None:
@@ -158,7 +157,7 @@ def selftest_page_script(ok, tmp: Path) -> None:
         view = expected_page_view(label)
         return VIEW_CSP_JS[view] + (conecta_reporte(4991, "U", body) if view == "report" else "")
 
-    ok("REQ-RPT-071", hashlib.sha256(PAGE_JS.encode()).hexdigest() == PINNED_PAGE_SHA256 and CSP_JS == csp_script and not hasattr(findings_web, "UNSAVED_JS") and not hasattr(findings_web, "CSP_REPORT"),
+    ok("REQ-RPT-071", hashlib.sha256(PAGE_JS.encode()).hexdigest() == PINNED_PAGE_SHA256 and CSP_JS == csp_script and not hasattr(_chrome, "UNSAVED_JS") and not hasattr(_chrome, "CSP_REPORT"),
        "PAGE_JS has the pinned sha256, CSP_JS is the base CSP plus exactly script-src 'sha256-<hash>' and the old names are gone")
     get_labels = {"lista", "detalle", "editar", "salida", "comentario", "galeria", "reporte"}
     wrong = [label for label, (code, headers, body) in pages.items()
@@ -188,7 +187,7 @@ def selftest_page_script(ok, tmp: Path) -> None:
                          "fragmentImages": list(_chrome.FRAGMENTO_IMG), "sizes": list(TAMANOS)}
        and f"sizeName = /^(?:{_size_field_t6.pattern})$/" in PAGE_JS
        and "@@" not in PAGE_JS and "importNode" not in PAGE_JS and "adoptNode" not in PAGE_JS
-       and all(route not in PAGE_JS for route in ("/reporte/fragmento", "/reporte/captura", "/plantillas/fragmento")),
+       and all(route not in PAGE_JS for route in ("/reporte/fragmento", "/reporte/captura")),
        "T6 has one same-origin POST fetch, exact assembled allowlists/size pattern, no unresolved marker or imported DOM node, and derives routes only from server hooks")
     editor_js = PAGE_JS.split('const stamp = document.querySelector("time[data-guardado]");', 1)[1].split('\naddEventListener("load", () => {', 1)[0]
     ok("REQ-RPT-071", PAGE_JS.count('const stamp = document.querySelector("time[data-guardado]");') == 1 and PAGE_JS.index("data-guardado") < PAGE_JS.rindex('addEventListener("load", () => {')

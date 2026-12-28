@@ -328,7 +328,7 @@ def _fold_gallery(data: bytes) -> tuple[dict, list]:
                 raise ValueError("sha256 inválido")
             if event.get("evento") == "alta" and set(event) == _ALTA_KEYS:
                 size = event["bytes"]
-                if (sha in live or event["type"] not in IMAGE_EXT or event["via"] != "web" or type(size) is not int
+                if (sha in live or event["type"] not in IMAGE_EXT or event["via"] not in COMMENT_CHANNELS or type(size) is not int
                         or not 1 <= size <= GALLERY_IMAGE_MAX_BYTES or type(event["metadatos"]) is not bool
                         or not (isinstance(event["added"], str) and _GALLERY_TIME.fullmatch(event["added"]))):
                     raise ValueError("alta inválida")
@@ -395,13 +395,13 @@ def read_image(workspace: Path, entry: Entry, *, validate: bool = False) -> byte
     return data
 
 
-def _image_plan(images, gallery: Gallery):
+def _image_plan(images, gallery: Gallery, *, via: str = "web"):
     if gallery.error or gallery.bad:
         raise Refusal("gallery_state", "el índice de Adjuntos está roto o lleno; no se escribió nada")
     new = [i for i in images if i.sha256 not in gallery.live]
     if len(gallery.live) + len(new) > GALLERY_MAX_LIVE:
         raise Refusal("limit", f"Adjuntos admite {GALLERY_MAX_LIVE} imágenes; no se guardó nada")
-    events = [{"evento": "alta", "sha256": i.sha256, "type": i.mime, "bytes": len(i.data), "metadatos": i.metadata, "added": _now(), "via": "web"}
+    events = [{"evento": "alta", "sha256": i.sha256, "type": i.mime, "bytes": len(i.data), "metadatos": i.metadata, "added": _now(), "via": via}
               for i in new]
     line = "".join(json.dumps(e, separators=(",", ":")) + "\n" for e in events).encode()
     if gallery.size + len(line) > GALLERY_INDEX_MAX_BYTES:
@@ -410,9 +410,9 @@ def _image_plan(images, gallery: Gallery):
     return new, line, [gallery.live.get(i.sha256) or entries[i.sha256] for i in images]
 
 
-def _store_images(workspace: Path, images, gallery: Gallery) -> list[Entry]:
+def _store_images(workspace: Path, images, gallery: Gallery, *, via: str = "web") -> list[Entry]:
     """Under the lock: write each new image once (O_EXCL), then append every alta in one write."""
-    new, line, entries = _image_plan(images, gallery)
+    new, line, entries = _image_plan(images, gallery, via=via)
     for image in new:
         parts = ("evidencia", image_name(image.sha256, image.mime))
         try:
@@ -436,9 +436,9 @@ def _store_images(workspace: Path, images, gallery: Gallery) -> list[Entry]:
     return entries
 
 
-def _stage_images(ledger: Path, images, gallery: Gallery) -> list[Entry]:
+def _stage_images(ledger: Path, images, gallery: Gallery, *, via: str = "web") -> list[Entry]:
     """Stage normalized images and their index without changing a live file."""
-    new, line, entries = _image_plan(images, gallery)
+    new, line, entries = _image_plan(images, gallery, via=via)
     if not line:
         return entries
     workspace = ledger.parent
@@ -597,13 +597,15 @@ def gallery_delete(ledger: Path, sha: str, ext: str, *, expect: str, confirm: bo
     return {"sha256": sha, "hallazgos": ids, "archivo": "ausente" if missing else "borrado"}
 
 
-def set_evidence(ledger: Path, fid: str, *, status=None, corroboration=None, blocker=None, expect=None, max_bytes=None,
-                 images=(), choose=(), remove=(), retest=None, refutation=None, present=None) -> tuple[str | None, dict]:
-    """set_row plus the row's screenshots: attach images (from the gallery by sha256, or new from prepare_images), remove some
-    and set the caption (`present`: {sha256: {"pie": value}}) of those that stay, all under set_row's lock and
-    after its rules, so a refusal writes nothing, not even an image."""
+def attach_row_images(ledger: Path, r: dict, *, images=(), captions=(), choose=(), remove=(), present=None, status=None, via: str = "web") -> None:
+    """The transactional core of a row's screenshots, shared by set_evidence (web) and `findings.py add|set --screenshot` (cli).
+
+    Runs under the caller's row lock (set_row's `check=` or add_row's `_locked`) and after its rules, so a refusal writes
+    nothing, not even an image. `captions` pair with `images` by position; each new record carries `via` (and `pie` if any)."""
     workspace = ledger.parent
+    fid = r.get("id", "?")
     choose, remove, present = list(dict.fromkeys(choose)), set(remove), present or {}
+    caption_of = {i.sha256: c for i, c in zip(images, captions) if c}
 
     def with_look(shots: list) -> list:
         """The records with the captions of `present` applied: only a changed caption is written; an empty one drops its key."""
@@ -617,41 +619,50 @@ def set_evidence(ledger: Path, fid: str, *, status=None, corroboration=None, blo
             out.append(x)
         return out
 
+    evidence, shots = r.get("evidence", {}), row_shots(r)
+    if shots is None:
+        raise Refusal("evidence_not_object", f"{fid}: evidence o evidence.screenshots no tiene la forma esperada; no se escribió nada")
+    attached = [x["sha256"] for x in shots]
+    if not remove <= set(attached):
+        raise Refusal("not_attached", "esa imagen no está adjunta a este hallazgo")
+    if remove & set(choose):
+        raise Refusal("conflict", "una imagen no puede elegirse y quitarse a la vez")
+    if not set(present) <= set(attached):
+        raise Refusal("not_attached", "esa imagen no está adjunta a este hallazgo")
+    if any(not isinstance(look, dict) or any(k != "pie" or not isinstance(v, str) or len(v) > PIE_MAX or not v.isprintable() for k, v in look.items())
+           for look in present.values()):
+        raise Refusal("invalid_presentation", "un pie no es válido (una línea de hasta 200 caracteres); no se escribió nada")
+    looked = with_look(shots)
+    if not (choose or images):
+        r["evidence"] = {**evidence, "screenshots": [x for x in looked if x["sha256"] not in remove]} if remove or looked != shots else evidence
+        return
+    gallery = read_gallery(workspace)
+    if gallery.error or gallery.bad:
+        raise Refusal("gallery_state", "el índice de Adjuntos está roto o lleno; no se escribió nada")
+    if not all(isinstance(h, str) and h in gallery.live for h in choose):
+        raise Refusal("not_in_gallery", "una imagen elegida no está en Adjuntos")
+    wanted = list(dict.fromkeys([*choose, *(i.sha256 for i in images)]))
+    if set(wanted) & set(attached) - remove:
+        raise Refusal("already_attached", "esa imagen ya está adjunta a este hallazgo")
+    if len(attached) - len(remove) + len(wanted) > ROW_MAX_IMAGES:
+        raise Refusal("limit", f"un hallazgo admite {ROW_MAX_IMAGES} imágenes; no se escribió nada")
+    stored = (_stage_images(ledger, list(images), gallery, via=via) if _ledger.active_database(ledger)
+              else _store_images(workspace, list(images), gallery, via=via))
+    entries = {e.sha256: e for e in stored}
+    entries.update({h: gallery.live[h] for h in choose})
+    now, estado = _now(), status or r.get("status")
+    new = [{"sha256": h, "type": entries[h].mime, "estado": estado, "added": now, "via": via, **({"pie": caption_of[h]} if h in caption_of else {})}
+           for h in wanted]
+    r["evidence"] = {**evidence, "screenshots": [x for x in looked if x["sha256"] not in remove] + new}
+
+
+def set_evidence(ledger: Path, fid: str, *, status=None, corroboration=None, blocker=None, expect=None, max_bytes=None,
+                 images=(), choose=(), remove=(), retest=None, refutation=None, present=None) -> tuple[str | None, dict]:
+    """set_row plus the row's screenshots: attach images (from the gallery by sha256, or new from prepare_images), remove some
+    and set the caption (`present`: {sha256: {"pie": value}}) of those that stay, all under set_row's lock and
+    after its rules, so a refusal writes nothing, not even an image."""
     def commit(r: dict) -> None:
-        evidence, shots = r.get("evidence", {}), row_shots(r)
-        if shots is None:
-            raise Refusal("evidence_not_object", f"{fid}: evidence o evidence.screenshots no tiene la forma esperada; no se escribió nada")
-        attached = [x["sha256"] for x in shots]
-        if not remove <= set(attached):
-            raise Refusal("not_attached", "esa imagen no está adjunta a este hallazgo")
-        if remove & set(choose):
-            raise Refusal("conflict", "una imagen no puede elegirse y quitarse a la vez")
-        if not set(present) <= set(attached):
-            raise Refusal("not_attached", "esa imagen no está adjunta a este hallazgo")
-        if any(not isinstance(look, dict) or any(k != "pie" or not isinstance(v, str) or len(v) > PIE_MAX or not v.isprintable() for k, v in look.items())
-               for look in present.values()):
-            raise Refusal("invalid_presentation", "un pie no es válido (una línea de hasta 200 caracteres); no se escribió nada")
-        looked = with_look(shots)
-        if not (choose or images):
-            r["evidence"] = {**evidence, "screenshots": [x for x in looked if x["sha256"] not in remove]} if remove or looked != shots else evidence
-            return
-        gallery = read_gallery(workspace)
-        if gallery.error or gallery.bad:
-            raise Refusal("gallery_state", "el índice de Adjuntos está roto o lleno; no se escribió nada")
-        if not all(isinstance(h, str) and h in gallery.live for h in choose):
-            raise Refusal("not_in_gallery", "una imagen elegida no está en Adjuntos")
-        wanted = list(dict.fromkeys([*choose, *(i.sha256 for i in images)]))
-        if set(wanted) & set(attached) - remove:
-            raise Refusal("already_attached", "esa imagen ya está adjunta a este hallazgo")
-        if len(attached) - len(remove) + len(wanted) > ROW_MAX_IMAGES:
-            raise Refusal("limit", f"un hallazgo admite {ROW_MAX_IMAGES} imágenes; no se escribió nada")
-        stored = (_stage_images(ledger, list(images), gallery) if _ledger.active_database(ledger)
-                  else _store_images(workspace, list(images), gallery))
-        entries = {e.sha256: e for e in stored}
-        entries.update({h: gallery.live[h] for h in choose})
-        now, estado = _now(), status or r.get("status")
-        new = [{"sha256": h, "type": entries[h].mime, "estado": estado, "added": now, "via": "web"} for h in wanted]
-        r["evidence"] = {**evidence, "screenshots": [x for x in looked if x["sha256"] not in remove] + new}
+        attach_row_images(ledger, r, images=images, choose=choose, remove=remove, present=present, status=status, via="web")
 
     return set_row(ledger, fid, status=status, corroboration=corroboration, blocker=blocker, expect=expect, max_bytes=max_bytes, check=commit,
                    retest=retest, refutation=refutation, channel="web")

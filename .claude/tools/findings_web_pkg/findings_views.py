@@ -1,7 +1,7 @@
 """Finding list/detail views, state/edit/comment/chat POST handlers and evidence viewers."""
 from __future__ import annotations
-import codecs, dataclasses, errno, hashlib, hmac, html, os, re, secrets, stat
-from dataclasses import dataclass, field
+import codecs, dataclasses, hashlib, hmac, os, re, secrets
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode
@@ -9,13 +9,15 @@ from urllib.parse import parse_qs, urlencode
 from findings_pkg import cvss4, io_safe
 from findings_pkg import ledger as _local_ledger
 from findings_pkg.ledger import FORMAT_FIELDS, cvss_base, cvss_rating
-from findings import (
-    COMMENTS_PARTS, COMMENT_MAX_BYTES, CVSS_METRICS, EDIT_FIELDS, IMAGE_EXT, PIE_MAX, REMEDIATION_TERMS, Refusal, SEVERITIES, SHA_RE, STATUSES, TECHNIQUE_MAX, TECHNIQUE_RE, _blank, _control_files, _control_identity, comment_add, comment_delete, comment_edit, fingerprint, prepare_images, read_comments_state, read_gallery, read_image, refuse_control_artifact, row_shots, set_evidence, set_fields, set_row, shot_pie,
-)
-from findings_web_pkg import core as _core, chrome as _chrome, chat as _chat
+from findings_pkg.io_safe import COMMENTS_PARTS, IMAGE_EXT, Refusal, SHA_RE, _blank, _control_files, _control_identity, refuse_control_artifact
+from findings_pkg.ledger import CVSS_METRICS, EDIT_FIELDS, REMEDIATION_TERMS, SEVERITIES, STATUSES, TECHNIQUE_MAX, TECHNIQUE_RE, fingerprint, set_fields, set_row
+from findings_pkg.media import COMMENT_MAX_BYTES, PIE_MAX, comment_add, comment_delete, comment_edit, read_comments_state, read_gallery, read_image, row_shots, set_evidence, shot_pie
+from findings_pkg.images import prepare_images
+from findings_web_pkg import core as _core
 from findings_web_pkg.core import (
     Ctx, FILE_LIMITS, Ledger, MAX_BODY, MultipartError, Response, SEVERITY_TOKENS, SEV_LABEL, STATUS_LABEL, _CONTROL, clip, dash, editable_reason, esc, evidence_parts, field_text, ico, items, parse_multipart, present, sev_pill, short_date, short_stamp, status_pill, text, ticket, ticket_ok, too_large, unsupported_confirmed,
 )
+from findings_web_pkg.i18n import T
 from findings_web_pkg.chrome import (
     STATUS_TOKENS, bad_line_notice, derived_cell, filter_rows, fixed, locate_row, page, response_headers, safe_list_row, shot_img, sort_rows, too_big,
 )
@@ -48,64 +50,64 @@ def list_page(ctx: Ctx, name: str, query: dict[str, list[str]]) -> Response:
     labels = {"hypothesis": "Hipótesis", "triaged": "Triado", "needs_validation": "Por validar",
               "confirmed": "Confirmado", "refuted": "Refutado", "remediated": "Remediado"}
     status_options = "".join('<option value="' + esc(s) + '"' + (" selected" if s == status else "") + ">"
-                              + labels[s] + "</option>" for s in STATUSES)
-    severity_options = '<option value="">Severidad: todas</option>' + "".join(
-        f'<option value="{s}"{" selected" if s == sev else ""}>{SEV_LABEL[s]} ({led.count_severity(s)})</option>'
+                              + T(labels[s]) + "</option>" for s in STATUSES)
+    severity_options = f'<option value="">{T("Severidad: todas")}</option>' + "".join(
+        f'<option value="{s}"{" selected" if s == sev else ""}>{T(SEV_LABEL[s])} ({led.count_severity(s)})</option>'
         for s in reversed(SEVERITIES))
     notices = "".join(bad_line_notice(n, t) for n, t in led.bad)
     shown = sort_rows(filter_rows(led.rows, q, sev, status))
     form = (f'<form class="filters" method="get" action="/w/{esc(name)}/"><div class="search-field">'
-            f'<label class="sr" for="q">Buscar hallazgos</label><div class="searchbox">{ico("search")}'
-            f'<input id="q" name="q" type="search" maxlength="200" placeholder="Título, objetivo, CWE o CVE" value="{esc(q)}"></div></div>'
-            f'<div><label class="sr" for="status">Estado</label><select id="status" name="status">'
-            f'<option value="">Estado: todos</option>{status_options}'
-            f'</select></div><div><label class="sr" for="sev">Severidad</label><select id="sev" name="sev">'
-            f'{severity_options}</select></div><button class="secondary" type="submit">Filtrar</button>'
-            f'{f"<a class=\"filter-clear\" href=\"/w/{esc(name)}/\">Limpiar filtros</a>" if q or sev or status else ""}'
-            f'<span class="chip">{len(shown)} resultado{"" if len(shown) == 1 else "s"}</span></form>')
+            f'<label class="sr" for="q">{T("Buscar hallazgos")}</label><div class="searchbox">{ico("search")}'
+            f'<input id="q" name="q" type="search" maxlength="200" placeholder="{T("Título, objetivo, CWE o CVE")}" value="{esc(q)}"></div></div>'
+            f'<div><label class="sr" for="status">{T("Estado")}</label><select id="status" name="status">'
+            f'<option value="">{T("Estado: todos")}</option>{status_options}'
+            f'</select></div><div><label class="sr" for="sev">{T("Severidad")}</label><select id="sev" name="sev">'
+            f'{severity_options}</select></div><button class="secondary" type="submit">{T("Filtrar")}</button>'
+            f'{f"<a class=\"filter-clear\" href=\"/w/{esc(name)}/\">{T('Limpiar filtros')}</a>" if q or sev or status else ""}'
+            f'<span class="chip">{T("{n} resultado", n=1) if len(shown) == 1 else T("{n} resultados", n=len(shown))}</span></form>')
     if led.error:
         table = f'<p class="notice" role="alert">{led.error}.</p>'
     elif not led.rows and not led.bad:
-        table = '<p class="empty-state">Sin hallazgos.</p>'
+        table = f'<p class="empty-state">{T("Sin hallazgos.")}</p>'
     elif not led.rows:
-        table = '<p class="empty-state">No hay hallazgos válidos en el ledger.</p>'
+        table = f'<p class="empty-state">{T("No hay hallazgos válidos en el ledger.")}</p>'
     elif not shown:
-        table = '<p class="empty-state">Sin coincidencias para ese filtro.</p>'
+        table = f'<p class="empty-state">{T("Sin coincidencias para ese filtro.")}</p>'
     else:
-        table = (f'<table class="finding-table"><caption class="sr">Hallazgos de {esc(name)}</caption>'
-                 '<thead><tr><th scope="col">Hallazgo</th><th scope="col">Severidad</th><th scope="col">Estado</th>'
-                 '<th scope="col">Objetivo</th><th scope="col">Cambio</th><th scope="col"><span class="sr">Abrir</span></th></tr></thead><tbody>'
+        table = (f'<table class="finding-table"><caption class="sr">{T("Hallazgos de {name}", name=esc(name))}</caption>'
+                 f'<thead><tr><th scope="col">{T("Hallazgo")}</th><th scope="col">{T("Severidad")}</th><th scope="col">{T("Estado")}</th>'
+                 f'<th scope="col">{T("Objetivo")}</th><th scope="col">{T("Cambio")}</th><th scope="col"><span class="sr">{T("Abrir")}</span></th></tr></thead><tbody>'
                  + "".join(safe_list_row(name, n, r) for n, r in shown) + '</tbody></table>')
     active = bool(q or sev or status)
     actions = list_actions(ctx, name)
-    head_left = (f'<h1>Hallazgos <span class="result-count">{led.total}</span></h1>'
+    head_left = (f'<h1>{T("Hallazgos")} <span class="result-count">{led.total}</span></h1>'
                  f'<p class="top-meta">Workspace · {esc(name)}</p>')
-    body = (f'{list_metrics(led, name)}{notices}<section class="panel" aria-label="Inventario de hallazgos">'
-            f'{form}{"<p class=\"active-filters\">Filtros activos</p>" if active else ""}{table}</section>')
+    body = (f'{list_metrics(led, name)}{notices}<section class="panel" aria-label="{T("Inventario de hallazgos")}">'
+            f'{form}{f"<p class=\"active-filters\">{T('Filtros activos')}</p>" if active else ""}{table}</section>')
     return page(ctx, name, [("Workspaces", "/"), (name, None)], body, workspace=name, script=True, head=(head_left, actions))
 
 
 def list_actions(ctx: Ctx, name: str) -> str:
     """Workspace-level buttons shown at the right of the list heading."""
-    return f'<a class="button" href="/w/{esc(name)}/reporte">{ico("download")}Crear reporte</a>'
+    return f'<a class="button" href="/w/{esc(name)}/reporte">{ico("download")}{T("Crear reporte")}</a>'
 
 
 def list_metrics(led: Ledger, name: str = "") -> str:
     pending = sum(1 for _, r in led.rows if r.get("status") == "needs_validation")
     high = led.count_severity("critical") + led.count_severity("high")
     pct = round(100 * led.confirmed / led.total) if led.total else 0
-    pending_link = (f' <a class="kpi-link" href="/w/{esc(name)}/?status=needs_validation">Ver →</a>' if pending and name else "")
-    sevs = "".join(f'<span>{SEV_LABEL[s]} <b>{led.count_severity(s)}</b></span>' for s in reversed(SEVERITIES))
-    return (f'<div class="kpi-strip" aria-label="Resumen del ledger">'
-            f'<div class="kpi-item">{ico("shield")}<span class="kpi-label">Totales</span><div class="metric-value">{led.total}</div></div>'
-            f'<div class="kpi-item">{ico("circle-check")}<span class="kpi-label">Confirmados</span>'
+    pending_link = (f' <a class="kpi-link" href="/w/{esc(name)}/?status=needs_validation">{T("Ver →")}</a>' if pending and name else "")
+    sevs = "".join(f'<span>{T(SEV_LABEL[s])} <b>{led.count_severity(s)}</b></span>' for s in reversed(SEVERITIES))
+    return (f'<div class="kpi-strip" aria-label="{T("Resumen del ledger")}">'
+            f'<div class="kpi-item">{ico("shield")}<span class="kpi-label">{T("Totales")}</span><div class="metric-value">{led.total}</div></div>'
+            f'<div class="kpi-item">{ico("circle-check")}<span class="kpi-label">{T("Confirmados")}</span>'
             f'<div class="metric-value st-confirmed">{led.confirmed}</div>'
             f'<span class="kpi-prog"><progress max="{max(led.total, 1)}" value="{led.confirmed}">{pct}%</progress>{pct}%</span></div>'
-            f'<div class="kpi-item">{ico("clock")}<span class="kpi-label">Por validar</span>'
+            f'<div class="kpi-item">{ico("clock")}<span class="kpi-label">{T("Por validar")}</span>'
             f'<div class="metric-value st-needs-validation">{pending}</div>{pending_link}</div>'
-            f'<div class="kpi-item">{ico("alert")}<span class="kpi-label">Altos y críticos</span>'
+            f'<div class="kpi-item">{ico("alert")}<span class="kpi-label">{T("Altos y críticos")}</span>'
             f'<div class="metric-value sev-high">{high}</div></div>'
-            f'<div class="kpi-sevs" aria-label="Por severidad">{sevs}</div></div>')
+            f'<div class="kpi-sevs" aria-label="{T("Por severidad")}">{sevs}</div></div>')
 
 
 def card(heading: str, inner: str) -> str:
@@ -118,7 +120,7 @@ def state_ticket(ctx: Ctx, name: str, line: int, seen: str) -> str:
 
 
 def state_current(current) -> str:
-    return f'<span class="current">Actual: {esc(current)}</span>' if present(current) else ""
+    return f'<span class="current">{T("Actual: {value}", value=esc(current))}</span>' if present(current) else ""
 
 
 def shot_records(row: dict) -> tuple[list[dict], bool]:
@@ -130,36 +132,37 @@ def shot_records(row: dict) -> tuple[list[dict], bool]:
 def adjuntar_block(name: str, gallery, chosen: set, opened: bool, have: set, none_left: str) -> str:
     """«Adjuntar imagen»: a box per live image of Adjuntos (but `have`) and a file input; shared by the state form and the comment form."""
     if gallery.error or gallery.bad:
-        return '<p class="notice" role="note">Adjuntos no está disponible (índice roto o lleno): no se puede adjuntar.</p>'
+        return f'<p class="notice" role="note">{T("Adjuntos no está disponible (índice roto o lleno): no se puede adjuntar.")}</p>'
     options = "".join(f'<label class="adj-op"><input type="checkbox" name="elegir" value="{e.sha256}"{" checked" if e.sha256 in chosen else ""}>{shot_img(name, n, e)}'
                       f'<span>{e.sha256[:12]} · {esc(e.added)}</span></label>' for n, e in enumerate([e for e in gallery.live.values() if e.sha256 not in have], 1))
-    none = "Adjuntos está vacío." if not gallery.live else none_left
-    return (f'<details class="adjuntar"{" open" if opened else ""}><summary>Adjuntar imagen</summary><p>Usar una imagen de Adjuntos</p>{options or f"<p>{none}</p>"}'
-            f'<p>Subir desde el equipo</p><input type="file" name="archivo" accept="image/png,image/jpeg" multiple {FILE_LIMITS}></details>')
+    none = T("Adjuntos está vacío.") if not gallery.live else none_left
+    return (f'<details class="adjuntar"{" open" if opened else ""}><summary>{T("Adjuntar imagen")}</summary><p>{T("Usar una imagen de Adjuntos")}</p>{options or f"<p>{none}</p>"}'
+            f'<p>{T("Subir desde el equipo")}</p><input type="file" name="archivo" accept="image/png,image/jpeg" multiple {FILE_LIMITS}></details>')
 
 
 def presentation_fieldset(values: dict, record: dict) -> str:
     """The caption of one attachment: the record's, or the one just sent."""
     sha = record["sha256"]
-    return (f'<fieldset class="evi-p"><legend>Captura {sha[:12]}</legend>'
-            f'<label>Pie <input type="text" name="pie-{sha}" maxlength="{PIE_MAX}" value="{esc(values.get(f"pie-{sha}", shot_pie(record)))}"></label></fieldset>')
+    return (f'<fieldset class="evi-p"><legend>{T("Captura {n}", n=sha[:12])}</legend>'
+            f'<label>{T("Pie")} <input type="text" name="pie-{sha}" maxlength="{PIE_MAX}" value="{esc(values.get(f"pie-{sha}", shot_pie(record)))}"></label></fieldset>')
 
 
 def evidence_block(ctx: Ctx, name: str, row: dict, gallery) -> str:
     """The «Evidencia» fieldset of the state form: remove attached captures, choose from Adjuntos or upload. No script, no style."""
     records, problem = shot_records(row)
     if problem:
-        return '<fieldset class="evi"><legend>Evidencia</legend><p class="notice" role="note">La evidencia de esta fila no tiene la forma esperada: no se puede adjuntar imágenes desde aquí.</p></fieldset>'
+        return (f'<fieldset class="evi"><legend>{T("Evidencia")}</legend><p class="notice" role="note">'
+                f'{T("La evidencia de esta fila no tiene la forma esperada: no se puede adjuntar imágenes desde aquí.")}</p></fieldset>')
     removing, chosen = set(ctx.state_values.get("quitar", "").split()), set(ctx.state_values.get("elegir", "").split())
     attached = ""
     for record in records:
         sha = record["sha256"]
         label = f'{esc(sha[:12])} · {esc(record.get("estado"))} · {esc(record.get("added"))}'
-        attached += (f'<label class="evi-q"><input type="checkbox" name="quitar-{sha}" value="1"{" checked" if sha in removing else ""}> Quitar de este hallazgo <span>{label}</span></label>'
+        attached += (f'<label class="evi-q"><input type="checkbox" name="quitar-{sha}" value="1"{" checked" if sha in removing else ""}> {T("Quitar de este hallazgo")} <span>{label}</span></label>'
                      f'{presentation_fieldset(ctx.state_values, record)}' if SHA_RE.fullmatch(sha) else f'<p>{label}</p>')
     attach = adjuntar_block(name, gallery, chosen, bool(ctx.state_message), {record["sha256"] for record in records},
-                            "No quedan imágenes de Adjuntos sin adjuntar a este hallazgo.")
-    return f'<fieldset class="evi"><legend>Evidencia</legend>{attached}{attach}</fieldset>'
+                            T("No quedan imágenes de Adjuntos sin adjuntar a este hallazgo."))
+    return f'<fieldset class="evi"><legend>{T("Evidencia")}</legend>{attached}{attach}</fieldset>'
 
 
 def capture_item(name: str, number: int, sha: str, gallery, workspace: Path) -> str:
@@ -170,9 +173,9 @@ def capture_item(name: str, number: int, sha: str, gallery, workspace: Path) -> 
             raise Refusal("gallery_state", "")
         read_image(workspace, entry)
         return (f'<details class="ampliar"><summary>{shot_img(name, number, entry)}</summary>'
-                f'<a href="/w/{esc(name)}/galeria/{sha}.{IMAGE_EXT[entry.mime]}">Abrir original</a></details>')
+                f'<a href="/w/{esc(name)}/galeria/{sha}.{IMAGE_EXT[entry.mime]}">{T("Abrir original")}</a></details>')
     except Refusal:
-        return f'<p class="notice" role="note">imagen ausente o alterada · sha256 registrado <code>{esc(sha)}</code></p>'
+        return f'<p class="notice" role="note">{T("imagen ausente o alterada · sha256 registrado")} <code>{esc(sha)}</code></p>'
 
 
 def captures_section(name: str, row: dict, gallery, workspace: Path) -> str:
@@ -181,14 +184,16 @@ def captures_section(name: str, row: dict, gallery, workspace: Path) -> str:
     if not records and not (problem and isinstance(row.get("evidence"), dict)):
         return ""
     if problem:
-        return '<h2>Capturas</h2><p class="notice" role="note">evidence.screenshots no tiene la forma esperada.</p>'
+        return f'<h2>{T("Capturas")}</h2><p class="notice" role="note">{T("evidence.screenshots no tiene la forma esperada.")}</p>'
     out = []
     for number, record in enumerate(records, 1):
         sha = record["sha256"]
         pie = shot_pie(record)
-        meta = f'<p>sha256 <code>{esc(sha)}</code> · estado al adjuntar {esc(record.get("estado"))} · {esc(record.get("added"))}{" · pie: " + esc(pie) if pie else ""}</p>'
+        attached = T("estado al adjuntar {state}", state=esc(record.get("estado")))
+        caption = " · " + T("pie: {text}", text=esc(pie)) if pie else ""
+        meta = f'<p>sha256 <code>{esc(sha)}</code> · {attached} · {esc(record.get("added"))}{caption}</p>'
         out.append(f'<div class="captura">{capture_item(name, number, sha, gallery, workspace)}{meta}</div>')
-    return '<h2>Capturas</h2><div class="caps-grid">' + "".join(out) + "</div>"
+    return f'<h2>{T("Capturas")}</h2><div class="caps-grid">' + "".join(out) + "</div>"
 
 
 def state_form(ctx: Ctx, name: str, line: int, row: dict, ledger: Path,
@@ -199,28 +204,28 @@ def state_form(ctx: Ctx, name: str, line: int, row: dict, ledger: Path,
     seen = fingerprint(row)
     values = ctx.state_values
     status = values.get("estado", row.get("status", ""))
-    fields = "".join(f'<label><input type="radio" name="estado" value="{s}"{" checked" if status == s else ""}> {STATUS_LABEL[s]}</label>'
+    fields = "".join(f'<label><input type="radio" name="estado" value="{s}"{" checked" if status == s else ""}> {T(STATUS_LABEL[s])}</label>'
                      for s in STATUSES)
     corroboration = values.get("corroboracion", "")
     blocker = values.get("bloqueo", "")
     message = f'<p class="notice" role="alert">{esc(ctx.state_message)}</p>' if ctx.state_message else ""
-    return (f'<details id="estado"{" open" if opened else ""}><summary>Cambiar estado</summary>{message}'
+    return (f'<details id="estado"{" open" if opened else ""}><summary>{T("Cambiar estado")}</summary>{message}'
             f'<form method="post" action="/w/{esc(name)}/f/{line}/estado" enctype="multipart/form-data" data-guard{" data-sin-guardar" if values else ""}>'
-            f'<fieldset><legend>Estado</legend>{fields}</fieldset>'
-            '<p>Vacío conserva el valor actual.</p>'
-            f'<label class="need-confirmed">¿Qué lo confirma?<small>Segunda señal independiente (otra herramienta, prueba manual, respuesta capturada). Obligatoria para Confirmado.</small>{state_current(row.get("corroboration"))}'
-            f'<textarea name="corroboracion" rows="3"{" data-requerido" if _blank(row.get("corroboration")) else ""} placeholder="Ej.: la misma respuesta capturada con curl">{esc(corroboration)}</textarea></label>'
-            f'<label class="need-blocked">¿Qué falta para validarlo?<small>Obligatorio para Por validar.</small>{state_current(row.get("blocker"))}'
-            f'<textarea name="bloqueo" rows="3"{" data-requerido" if _blank(row.get("blocker")) else ""} placeholder="Ej.: falta una cuenta para reproducirlo">{esc(blocker)}</textarea></label>'
-            f'<label class="need-retest">¿Qué se volvió a probar y con qué resultado?<small>Obligatorio para Remediado.</small>{state_current(row.get("retest"))}'
-            f'<textarea name="retest" rows="3"{" data-requerido" if row.get("status") != "remediated" else ""} placeholder="Ej.: se repitió el payload tras el parche y devuelve 403">{esc(values.get("retest", ""))}</textarea></label>'
-            f'<label class="need-refuted">¿Qué se probó y qué salió?<small>Obligatorio para Refutado.</small>{state_current(row.get("refutation"))}'
-            f'<textarea name="refutacion" rows="3" placeholder="Ej.: se repitió la petición con otra cuenta y devuelve 403">{esc(values.get("refutacion", ""))}</textarea></label>'
+            f'<fieldset><legend>{T("Estado")}</legend>{fields}</fieldset>'
+            f'<p>{T("Vacío conserva el valor actual.")}</p>'
+            f'<label class="need-confirmed">{T("¿Qué lo confirma?")}<small>{T("Segunda señal independiente (otra herramienta, prueba manual, respuesta capturada). Obligatoria para Confirmado.")}</small>{state_current(row.get("corroboration"))}'
+            f'<textarea name="corroboracion" rows="3"{" data-requerido" if _blank(row.get("corroboration")) else ""} placeholder="{T("Ej.: la misma respuesta capturada con curl")}">{esc(corroboration)}</textarea></label>'
+            f'<label class="need-blocked">{T("¿Qué falta para validarlo?")}<small>{T("Obligatorio para Por validar.")}</small>{state_current(row.get("blocker"))}'
+            f'<textarea name="bloqueo" rows="3"{" data-requerido" if _blank(row.get("blocker")) else ""} placeholder="{T("Ej.: falta una cuenta para reproducirlo")}">{esc(blocker)}</textarea></label>'
+            f'<label class="need-retest">{T("¿Qué se volvió a probar y con qué resultado?")}<small>{T("Obligatorio para Remediado.")}</small>{state_current(row.get("retest"))}'
+            f'<textarea name="retest" rows="3"{" data-requerido" if row.get("status") != "remediated" else ""} placeholder="{T("Ej.: se repitió el payload tras el parche y devuelve 403")}">{esc(values.get("retest", ""))}</textarea></label>'
+            f'<label class="need-refuted">{T("¿Qué se probó y qué salió?")}<small>{T("Obligatorio para Refutado.")}</small>{state_current(row.get("refutation"))}'
+            f'<textarea name="refutacion" rows="3" placeholder="{T("Ej.: se repitió la petición con otra cuenta y devuelve 403")}">{esc(values.get("refutacion", ""))}</textarea></label>'
             f'{evidence_block(ctx, name, row, gallery or read_gallery(ledger.parent))}'
             f'<input type="hidden" name="visto" value="{seen}">'
             f'{request_key_field(values, row)}'
             f'<input type="hidden" name="ficha" value="{state_ticket(ctx, name, line, seen)}">'
-            f'<div class="state-actions"><button type="submit">Guardar estado</button><a class="button button-secondary" href="/w/{esc(name)}/f/{line}">Cancelar</a></div></form></details>')
+            f'<div class="state-actions"><button type="submit">{T("Guardar estado")}</button><a class="button button-secondary" href="/w/{esc(name)}/f/{line}">{T("Cancelar")}</a></div></form></details>')
 
 
 def saved_notice(ctx: Ctx, row: dict) -> str:
@@ -230,8 +235,9 @@ def saved_notice(ctx: Ctx, row: dict) -> str:
     if previous not in STATUSES or seen != fingerprint(row):
         return ""
     now = row.get("status")
-    return (f'<p class="notice" role="status">Estado guardado: {STATUS_LABEL[previous]} → '
-            f'{STATUS_LABEL.get(now, esc(now)) if isinstance(now, str) else esc(now)} · {esc(row.get("updated"))}</p>')
+    after = T(STATUS_LABEL[now]) if isinstance(now, str) and now in STATUS_LABEL else esc(now)
+    saved = T("Estado guardado: {before} → {after}", before=T(STATUS_LABEL[previous]), after=after)
+    return f'<p class="notice" role="status">{saved} · {esc(row.get("updated"))}</p>'
 
 
 PRESENT_FIELD = re.compile(r"(pie)-([0-9a-f]{64})")
@@ -324,38 +330,38 @@ def post_state(ctx: Ctx, name: str, line: str, body: bytes, content_type: str = 
     except Refusal as error:
         current = _core.read_ledger(ctx.root, name)
         current_row = dict(current.rows).get(int(line)) or row
-        messages = {"no_corroboration": "Falta corroboración independiente; no se guardó nada.",
-                    "no_blocker": "Falta indicar el bloqueo concreto; no se guardó nada.",
-                    "no_retest": "Falta la nota de nueva prueba: qué se volvió a probar y con qué resultado; no se guardó nada.",
-                    "no_refutation": "Falta la nota de refutación: qué se probó y qué salió; no se guardó nada.",
-                    "not_confirmed": "Sólo un hallazgo Confirmado puede pasar a Remediado; no se guardó nada.",
-                    "no_quote": "Falta la cita textual del artefacto (--quote); no se guardó nada.",
-                    "quote_not_found": "La cita no aparece en el artefacto; no se guardó nada.",
-                    "artifact_unreadable": "No se pudo leer el artefacto dentro del workspace; no se guardó nada.",
-                    "artifact_control": "El artefacto es un archivo de control del workspace (ledger, scope.txt…), no evidencia; no se guardó nada.",
-                    "not_unique": "El id no aparece exactamente una vez; no se guardó nada.",
-                    "corrupt": "El ledger contiene una línea inválida; no se guardó nada.",
-                    "stale": "La fila cambió desde que se abrió; no se guardó nada.",
-                    "not_regular": "El archivo findings.jsonl no es un archivo regular; no se guardó nada.",
-                    "too_large": f"No se guardó nada: {too_large()}.",
+        messages = {"no_corroboration": T("Falta corroboración independiente; no se guardó nada."),
+                    "no_blocker": T("Falta indicar el bloqueo concreto; no se guardó nada."),
+                    "no_retest": T("Falta la nota de nueva prueba: qué se volvió a probar y con qué resultado; no se guardó nada."),
+                    "no_refutation": T("Falta la nota de refutación: qué se probó y qué salió; no se guardó nada."),
+                    "not_confirmed": T("Sólo un hallazgo Confirmado puede pasar a Remediado; no se guardó nada."),
+                    "no_quote": T("Falta la cita textual del artefacto (--quote); no se guardó nada."),
+                    "quote_not_found": T("La cita no aparece en el artefacto; no se guardó nada."),
+                    "artifact_unreadable": T("No se pudo leer el artefacto dentro del workspace; no se guardó nada."),
+                    "artifact_control": T("El artefacto es un archivo de control del workspace (ledger, scope.txt…), no evidencia; no se guardó nada."),
+                    "not_unique": T("El id no aparece exactamente una vez; no se guardó nada."),
+                    "corrupt": T("El ledger contiene una línea inválida; no se guardó nada."),
+                    "stale": T("La fila cambió desde que se abrió; no se guardó nada."),
+                    "not_regular": T("El archivo findings.jsonl no es un archivo regular; no se guardó nada."),
+                    "too_large": T("No se guardó nada: {cause}.", cause=too_large()),
                     "invalid_image": str(error), "limit": str(error),
-                    "not_in_gallery": "Una imagen elegida o por quitar no es válida o ya no está en Adjuntos. No se guardó nada.",
-                    "already_attached": "Esa imagen ya está adjunta a este hallazgo. No se guardó nada.",
-                    "not_attached": "Una imagen por quitar o por presentar no está adjunta a este hallazgo. No se guardó nada.",
-                    "invalid_presentation": "Un tamaño, una alineación o un pie no es válido (pie: una línea de hasta 200 caracteres). No se guardó nada.",
-                    "conflict": "Una imagen no puede elegirse y quitarse a la vez. No se guardó nada.",
-                    "gallery_state": "El índice de Adjuntos está roto o lleno, o una imagen cambió. No se guardó nada.",
-                    "effects_pending": "El registro tiene efectos de adjuntos pendientes. Consultá el historial y recuperá los efectos antes de reintentar.",
-                    "unavailable": "PostgreSQL no respondió. El resultado del guardado queda sin verificar.",
-                    "write_failed": "El resultado del guardado no se pudo verificar.",
-                    "request_key_conflict": "Esa solicitud ya está asociada a otro guardado. Abrí un formulario para el nuevo cambio.",
-                    "request_key_required": "Volvé a abrir el formulario para obtener una clave de solicitud.",
-                    "evidence_not_object": "La evidencia de esta fila no tiene la forma esperada. No se guardó nada."}
+                    "not_in_gallery": T("Una imagen elegida o por quitar no es válida o ya no está en Adjuntos. No se guardó nada."),
+                    "already_attached": T("Esa imagen ya está adjunta a este hallazgo. No se guardó nada."),
+                    "not_attached": T("Una imagen por quitar o por presentar no está adjunta a este hallazgo. No se guardó nada."),
+                    "invalid_presentation": T("Un tamaño, una alineación o un pie no es válido (pie: una línea de hasta 200 caracteres). No se guardó nada."),
+                    "conflict": T("Una imagen no puede elegirse y quitarse a la vez. No se guardó nada."),
+                    "gallery_state": T("El índice de Adjuntos está roto o lleno, o una imagen cambió. No se guardó nada."),
+                    "effects_pending": T("El registro tiene efectos de adjuntos pendientes. Consultá el historial y recuperá los efectos antes de reintentar."),
+                    "unavailable": T("PostgreSQL no respondió. El resultado del guardado queda sin verificar."),
+                    "write_failed": T("El resultado del guardado no se pudo verificar."),
+                    "request_key_conflict": T("Esa solicitud ya está asociada a otro guardado. Abrí un formulario para el nuevo cambio."),
+                    "request_key_required": T("Volvé a abrir el formulario para obtener una clave de solicitud."),
+                    "evidence_not_object": T("La evidencia de esta fila no tiene la forma esperada. No se guardó nada.")}
         conflicts = ("stale", "not_unique", "corrupt", "not_regular", "too_large", "gallery_state", "evidence_not_object",
                      "effects_pending", "unavailable", "write_failed", "request_key_conflict", "request_key_required")
         status = 409 if error.kind in conflicts else 422
-        message = messages.get(error.kind, "No se guardó nada.") + (
-            " Vuelve a elegir los archivos: el navegador no los conserva." if files and error.kind != "effects_pending" else "")
+        message = messages.get(error.kind, T("No se guardó nada.")) + (
+            " " + T("Vuelve a elegir los archivos: el navegador no los conserva.") if files and error.kind != "effects_pending" else "")
         ctx = dataclasses.replace(ctx, state_message=message, state_values=values)
         return status, *detail_page(ctx, name, current_row, ledger_path, int(line), current.bad)[1:]
     # _save drops blank lines, so the row may now sit on an earlier physical line than the one posted
@@ -376,22 +382,22 @@ def requested_vector(values: dict[str, str]) -> str:
     previous = vector_form(shown)
     version = values.get("cvss_version", previous["cvss_version"])
     if version not in RADIO_GROUPS:
-        raise EditRefused("Selecciona CVSS 3.1 o 4.0. No se guardó nada.")
+        raise EditRefused(T("Selecciona CVSS 3.1 o 4.0. No se guardó nada."))
     radios = RADIO_GROUPS[version]
     changed = {key for key in EDIT_RADIOS if values.get(key, "") != previous.get(key, "")}
     if typed != shown:
         if changed:
-            raise EditRefused("Cambiaste las métricas y el vector a la vez: elige uno de los dos. No se guardó nada.")
+            raise EditRefused(T("Cambiaste las métricas y el vector a la vez: elige uno de los dos. No se guardó nada."))
         if not typed:
-            raise EditRefused("‹Vector CVSS›: el ledger no borra campos desde la edición. No se guardó nada.")
+            raise EditRefused(T("‹Vector CVSS›: el ledger no borra campos desde la edición. No se guardó nada."))
         return typed
     if changed - radios.keys():
-        raise EditRefused("Hay cambios en las métricas de la otra versión. Revísalos antes de guardar.")
+        raise EditRefused(T("Hay cambios en las métricas de la otra versión. Revísalos antes de guardar."))
     chosen = {metric: values[key] for key, metric in radios.items() if values.get(key)}
     if len(chosen) == len(radios):
         return f"CVSS:{version}/" + "/".join(f"{m}:{v}" for m, v in chosen.items())
     if chosen or (shown and version != previous["cvss_version"]):
-        raise EditRefused(f"Faltan métricas: {', '.join(m for m in radios.values() if m not in chosen)}. No se guardó nada.")
+        raise EditRefused(T("Faltan métricas: {metrics}. No se guardó nada.", metrics=", ".join(m for m in radios.values() if m not in chosen)))
     return shown
 
 
@@ -421,7 +427,7 @@ def edit_changes(row: dict, values: dict[str, str]) -> tuple[dict[str, str], str
         if seen_digest(sent, line) in (values.get("orig_" + form_key), seen_digest(row.get(key), line)) or (key not in row and sent == ""):
             continue
         if key in row and _blank(sent):
-            raise EditRefused(f"‹{label}›: el ledger no borra campos desde la edición. No se guardó nada.")
+            raise EditRefused(T("‹{label}›: el ledger no borra campos desde la edición. No se guardó nada.", label=T(label)))
         changes[key] = sent
     if "referencias" in values:
         sent_refs = values.get("referencias", "")
@@ -430,7 +436,7 @@ def edit_changes(row: dict, values: dict[str, str]) -> tuple[dict[str, str], str
             parsed_refs = [ln.strip() for ln in sent_refs.split("\n") if ln.strip()]
             if not parsed_refs:
                 if "references" in row:
-                    raise EditRefused("‹Referencias externas›: el ledger no borra campos desde la edición. No se guardó nada.")
+                    raise EditRefused(T("‹Referencias externas›: el ledger no borra campos desde la edición. No se guardó nada."))
                 changes["references"] = []
             else:
                 changes["references"] = parsed_refs
@@ -439,14 +445,14 @@ def edit_changes(row: dict, values: dict[str, str]) -> tuple[dict[str, str], str
         row_term = text(row.get("remediation_term"))
         if seen_digest(sent_term, True) not in (values.get("orig_plazo"), seen_digest(row_term, True)) and not ("remediation_term" not in row and sent_term == ""):
             if "remediation_term" in row and _blank(sent_term):
-                raise EditRefused("‹Plazo de remediación›: el ledger no borra campos desde la edición. No se guardó nada.")
+                raise EditRefused(T("‹Plazo de remediación›: el ledger no borra campos desde la edición. No se guardó nada."))
             changes["remediation_term"] = sent_term
     vector = requested_vector(values)
     if vector and vector_digest(vector) not in (values.get("orig_vector"), vector_digest(row.get("cvss_vector"))):
         try:
             canonical = cvss_base(vector)[0]
         except Refusal as error:
-            raise EditRefused(f"{error} No se guardó nada.") from error
+            raise EditRefused(f"{error} " + T("No se guardó nada.")) from error
         changes["cvss_vector"] = canonical
         return changes, canonical
     return changes, vector
@@ -486,7 +492,7 @@ def post_edit(ctx: Ctx, name: str, line: str, body: bytes) -> Response:
         except Refusal as refusal:
             return edit_page(ctx, 409, name, ledger_path, row, int(line), ledger.bad, values, refusal_outcome(refusal)[1])
     if values["visto"] != fingerprint(row):  # also when the operator's text would now be a no-op: AC11 is about the row, not the text
-        return edit_page(ctx, 409, name, ledger_path, row, int(line), ledger.bad, values, "La fila cambió desde que se mostró; no se guardó nada.")
+        return edit_page(ctx, 409, name, ledger_path, row, int(line), ledger.bad, values, T("La fila cambió desde que se mostró; no se guardó nada."))
     if action == "restaurar_metricas":
         values = {k: v for k, v in values.items() if k not in EDIT_RADIOS}
         values.update(vector_form(values.get("vector_mostrado", "")))
@@ -511,7 +517,7 @@ def post_edit(ctx: Ctx, name: str, line: str, body: bytes) -> Response:
         current_line = saved_line_of(ctx, name, row) or int(line)
         current_row = dict(current.rows).get(current_line) or row
         status = 422 if refusal.kind in ("invalid", "needs_justification") else 409
-        message = f"{refusal} No se guardó nada." if status == 422 else refusal_outcome(refusal)[1]
+        message = f"{refusal} " + T("No se guardó nada.") if status == 422 else refusal_outcome(refusal)[1]
         return edit_page(ctx, status, name, ledger_path, current_row, current_line, current.bad, values, message)
     saved_line = saved_line_of(ctx, name, row)
     location = f"/w/{name}/" if saved_line is None else f"/w/{name}/f/{saved_line}?{urlencode({'editado': fingerprint(saved)})}"
@@ -546,7 +552,7 @@ def post_comment(ctx: Ctx, name: str, line: str, body: bytes, content_type: str 
     if action != "agregar":
         known = load_comments(ledger_path, fid)
         if known.error or known.bad:
-            return 409, *detail_page(dataclasses.replace(ctx, comment_message=known.error or "El archivo de comentarios tiene líneas inválidas."),
+            return 409, *detail_page(dataclasses.replace(ctx, comment_message=known.error or T("El archivo de comentarios tiene líneas inválidas.")),
                                      name, row, ledger_path, int(line), ledger.bad)[1:]
         if cid not in {c["id"] for c in known.items}:
             return fixed(404, ctx)
@@ -577,8 +583,9 @@ def post_comment(ctx: Ctx, name: str, line: str, body: bytes, content_type: str 
             comment_delete(ledger_path, cid, "web", expect=values["visto"])
     except Refusal as refusal:
         status = {"invalid": 422, "full": 409 if files or choose else 422, "not_found": 404, "invalid_image": 422, "limit": 422, "not_in_gallery": 422}.get(refusal.kind, 409)
-        return refuse(status, f"{refusal} " + ("" if "no se escribió nada" in str(refusal) or "no se guardó nada" in str(refusal) else "No se escribió nada.")
-                      + ("Vuelve a elegir los archivos: el navegador no los conserva." if files else ""))
+        shown = T(str(refusal)) if refusal.kind in ("invalid", "not_found", "stale", "not_in_gallery") else str(refusal)  # fixed literals of findings_pkg
+        return refuse(status, f"{shown} " + ("" if "no se escribió nada" in str(refusal) or "no se guardó nada" in str(refusal) else T("No se escribió nada."))
+                      + (T("Vuelve a elegir los archivos: el navegador no los conserva.") if files else ""))
     return 303, response_headers(ctx) + [("Location", f"/w/{name}/f/{int(line)}#comentarios")], b""
 
 
@@ -604,7 +611,7 @@ def post_chat(ctx: Ctx, name: str, line: str, action: str, body: bytes) -> Respo
     def refuse(status: int, message: str) -> Response:
         current = _core.read_ledger(ctx.root, name)
         current_line = saved_line_of(ctx, name, row) or int(line)
-        suffix = " No se escribió nada en el ledger." if status != 200 else ""
+        suffix = " " + T("No se escribió nada en el ledger.") if status != 200 else ""
         shown = dict(current.rows).get(current_line) or row
         return status, *detail_page(dataclasses.replace(ctx, chat_message=message + suffix), name, shown, ledger_path, current_line,
                                     current.bad)[1:]
@@ -622,12 +629,12 @@ def post_chat(ctx: Ctx, name: str, line: str, action: str, body: bytes) -> Respo
     except Refusal as refusal:
         return refuse(409, refusal_outcome(refusal)[1])
     if values["visto"] != fingerprint(row):
-        return refuse(409, "La fila cambió desde que se mostró.")
+        return refuse(409, T("La fila cambió desde que se mostró."))
     if action == "preguntar":
         return ask_question(ctx, name, int(line), row, workspace, values["pregunta"], refuse)
     if action == "vaciar":
         if not ctx.chat_busy.acquire(blocking=False):
-            return refuse(409, "Hay una pregunta en curso.")
+            return refuse(409, T("Hay una pregunta en curso."))
         try:
             with ctx.chat_lock:
                 outcome = clear_history(workspace, fid)
@@ -705,7 +712,7 @@ def load_comments(ledger: Path, fid) -> Comments:
     try:
         visible, bad, size = read_comments_state(ledger)
     except (Refusal, OSError):
-        return Comments([], [], "No se pudieron leer los comentarios.")
+        return Comments([], [], T("No se pudieron leer los comentarios."))
     return Comments(visible.get(fid, []), bad, "", size)
 
 
@@ -714,25 +721,25 @@ def query_of(ctx: Ctx) -> dict[str, list[str]]:
 
 
 def comment_block(ctx: Ctx, name: str, line: int, fid: str, c: dict, actions: bool, gallery=None, workspace: Path | None = None) -> str:
-    edited = f" · editado · {esc(c['edited'])}" if c["edited"] else ""
+    edited = " · " + T("editado · {when}", when=esc(c["edited"])) if c["edited"] else ""
     meta = f'<p class="comment-meta"><time>{esc(c["created"])}</time>{edited}<span class="chip">{esc(c["via"])}</span></p>'
     action = f"/w/{esc(name)}/f/{line}/comentario"
     if actions and ctx.comment_editing == c["id"]:
         shown = ctx.comment_text if ctx.comment_text or ctx.comment_message else c["text"]
-        form = (f'<form class="comment-form" method="post" action="{action}" data-guard{" data-sin-guardar" if ctx.comment_message else ""}><label>Texto del comentario'
+        form = (f'<form class="comment-form" method="post" action="{action}" data-guard{" data-sin-guardar" if ctx.comment_message else ""}><label>{T("Texto del comentario")}'
                 f'<textarea name="texto" maxlength="{COMMENT_MAX_BYTES}">\n{esc(shown)}</textarea></label>'
                 f'<input type="hidden" name="accion" value="editar"><input type="hidden" name="comentario" value="{c["id"]}">'
                 f'<input type="hidden" name="visto" value="{c["last"]}">'
                 f'<input type="hidden" name="ficha" value="{ticket(ctx, "comentario", name, str(line), fid, c["id"], c["last"], "editar")}">'
-                f'<div class="comment-actions"><button type="submit">Guardar</button><a href="/w/{esc(name)}/f/{line}#comentarios">Cancelar</a></div></form>')
+                f'<div class="comment-actions"><button type="submit">{T("Guardar")}</button><a href="/w/{esc(name)}/f/{line}#comentarios">{T("Cancelar")}</a></div></form>')
         return f'<article class="comment">{meta}{form}</article>'
     buttons = ""
     if actions:
-        buttons = (f'<div class="comment-actions"><a href="?comentario={c["id"]}#comentarios">Editar</a>'
+        buttons = (f'<div class="comment-actions"><a href="?comentario={c["id"]}#comentarios">{T("Editar")}</a>'
                    f'<form method="post" action="{action}"><input type="hidden" name="accion" value="borrar">'
                    f'<input type="hidden" name="comentario" value="{c["id"]}"><input type="hidden" name="visto" value="{c["last"]}">'
                    f'<input type="hidden" name="ficha" value="{ticket(ctx, "comentario", name, str(line), fid, c["id"], c["last"], "borrar")}">'
-                   '<button type="submit" class="secondary">Borrar</button></form></div>')
+                   f'<button type="submit" class="secondary">{T("Borrar")}</button></form></div>')
     shots = "".join(f'<div class="captura">{capture_item(name, n, sha, gallery, workspace)}</div>' for n, sha in enumerate(c.get("images", []), 1)) if c.get("images") else ""
     return f'<article class="comment">{meta}<p class="comment-text">{esc(c["text"])}</p>{shots}{buttons}</article>'
 
@@ -740,28 +747,29 @@ def comment_block(ctx: Ctx, name: str, line: int, fid: str, c: dict, actions: bo
 def comments_section(ctx: Ctx, name: str, line: int, row: dict, reason: str, editing: bool) -> str:
     fid = row.get("id")
     comments = Comments([], [], "") if not isinstance(fid, str) else load_comments(ctx.root / "engagements" / name / "findings.jsonl", fid)
-    blocked = reason or comments.error or (f"Hay {len(comments.bad)} líneas inválidas en el archivo de comentarios (" + ", ".join(f"línea {n}" for n, _ in comments.bad[:5])
-                                          + (", …" if len(comments.bad) > 5 else "") + "); no se puede comentar."
-                                          if comments.bad else "") or ("Sal de la edición para comentar." if editing else "")
+    bad_list = ", ".join(T("línea {n}", n=n) for n, _ in comments.bad[:5]) + (", …" if len(comments.bad) > 5 else "")
+    blocked = reason or comments.error or (T("Hay {count} líneas inválidas en el archivo de comentarios ({lines}); no se puede comentar.",
+                                             count=len(comments.bad), lines=bad_list)
+                                           if comments.bad else "") or (T("Sal de la edición para comentar.") if editing else "")
     note = (f'<p class="notice" role="note">{esc(blocked)}</p>' if blocked else "")
     workspace = ctx.root / "engagements" / name
     gallery = read_gallery(workspace)
     listing = "".join(comment_block(ctx, name, line, fid if isinstance(fid, str) else "", c, not blocked, gallery, workspace) for c in comments.items) \
-        or '<p class="empty">Aún no hay comentarios.</p>'
+        or f'<p class="empty">{T("Aún no hay comentarios.")}</p>'
     form = ""
     if not blocked:
         nuevo = ticket(ctx, "nuevo", name, str(line), fid, str(comments.size))[:16]  # the file only grows, so a state has one id and a page one form
         shown = ctx.comment_text if not ctx.comment_editing else ""
         form = (f'<form class="comment-form" method="post" action="/w/{esc(name)}/f/{line}/comentario" enctype="multipart/form-data" data-guard'
-                f'{" data-sin-guardar" if ctx.comment_message and not ctx.comment_editing and (ctx.comment_text or ctx.comment_chosen) else ""}><label>Agregar comentario'
+                f'{" data-sin-guardar" if ctx.comment_message and not ctx.comment_editing and (ctx.comment_text or ctx.comment_chosen) else ""}><label>{T("Agregar comentario")}'
                 f'<textarea name="texto" maxlength="{COMMENT_MAX_BYTES}">\n{esc(shown)}</textarea></label>'
                 f'<input type="hidden" name="accion" value="agregar"><input type="hidden" name="nuevo" value="{nuevo}">'
                 f'<input type="hidden" name="ficha" value="{ticket(ctx, "comentario-nuevo", name, str(line), fid, nuevo)}">'
                 f'{adjuntar_block(name, gallery, set(ctx.comment_chosen.split()), bool(ctx.comment_message), set(), "")}'
-                '<div class="comment-actions"><button type="submit">Agregar</button></div></form>')
-    retention = (f'<p>Borrar oculta el comentario; el texto queda en <code>{esc(COMMENTS_FILE)}</code> hasta la retención del engagement. '
-                 'Los comentarios son notas internas: nunca entran al reporte.</p>')
-    return f'<section id="comentarios"><h2>Comentarios</h2>{note}{listing}{form}{retention}</section>'
+                f'<div class="comment-actions"><button type="submit">{T("Agregar")}</button></div></form>')
+    retention = T("Borrar oculta el comentario; el texto queda en <code>{file}</code> hasta la retención del engagement. "
+                  "Los comentarios son notas internas: nunca entran al reporte.", file=esc(COMMENTS_FILE))
+    return f'<section id="comentarios"><h2>{T("Comentarios")}</h2>{note}{listing}{form}<p>{retention}</p></section>'
 
 
 def vector_metrics(vector: str) -> dict[str, str]:
@@ -785,10 +793,10 @@ def cvss_note(row: dict) -> str:
         try:
             computed = cvss_base(vector)[1]
         except Refusal:
-            return "vector no válido"
+            return T("vector no válido")
         numeric = isinstance(score, (int, float, Decimal)) and not isinstance(score, bool)
-        return "" if numeric and float(score) == computed else "el puntaje no coincide con el vector"
-    return "sin vector" if present(score) else ""
+        return "" if numeric and float(score) == computed else T("el puntaje no coincide con el vector")
+    return T("sin vector") if present(score) else ""
 
 
 def edit_field_value(ctx: Ctx, form_key: str, key: str, row: dict) -> str:
@@ -803,7 +811,7 @@ def edit_origin(ctx: Ctx, form_key: str, digest_of_row: str) -> str:
 def edit_textarea(ctx: Ctx, form_key: str, key: str, label: str, row: dict, rows: int = 6) -> str:
     shown = edit_field_value(ctx, form_key, key, row)
     current = text(row.get(key))
-    now = f'<p class="now">Ahora en el ledger:</p><pre>{esc(current)}</pre>' if ctx.edit_values and shown != current else ""
+    now = f'<p class="now">{T("Ahora en el ledger:")}</p><pre>{esc(current)}</pre>' if ctx.edit_values and shown != current else ""
     return (f'<label>{label}<textarea name="{form_key}" rows="{rows}">\n{esc(shown)}</textarea></label>'
             f'{edit_origin(ctx, form_key, seen_digest(row.get(key)))}{now}')
 
@@ -811,18 +819,18 @@ def edit_textarea(ctx: Ctx, form_key: str, key: str, label: str, row: dict, rows
 def edit_text_input(ctx: Ctx, form_key: str, key: str, label: str, row: dict) -> str:
     shown = edit_field_value(ctx, form_key, key, row)
     current = text(row.get(key))
-    now = f'<p class="now">Ahora en el ledger: <code>{esc(current)}</code></p>' if ctx.edit_values and shown != current else ""
+    now = f'<p class="now">{T("Ahora en el ledger:")} <code>{esc(current)}</code></p>' if ctx.edit_values and shown != current else ""
     return (f'<label>{label}<input type="text" name="{form_key}" value="{esc(shown)}"></label>'
             f'{edit_origin(ctx, form_key, seen_digest(row.get(key), True))}{now}')
 
 
 def cvss_result(score, band: str) -> str:
     if not present(score):
-        return '<span class="cvss-empty">Sin calcular</span>'
+        return f'<span class="cvss-empty">{T("Sin calcular")}</span>'
     if not band:
         return dash(score)
     return (f'<span class="cvss-result sev-{band}"><strong>{esc(score)}</strong>'
-            f' {BAND_LABELS[band]}</span>')
+            f' {T(BAND_LABELS[band])}</span>')
 
 
 def classification_html(row: dict) -> str:
@@ -833,21 +841,21 @@ def classification_html(row: dict) -> str:
     reference = dash(value)
     if isinstance(value, str) and FORMAT_FIELDS["cve"].fullmatch(value):
         reference = (f'<a href="https://www.cve.org/CVERecord?id={value}" target="_blank" rel="noopener noreferrer" '
-                     f'referrerpolicy="no-referrer" title="Abrir en CVE.org en otra pestaña">{value}'
-                     '<span aria-hidden="true"> ↗</span><span class="sr"> en CVE.org, nueva pestaña</span></a>')
+                     f'referrerpolicy="no-referrer" title="{T("Abrir en CVE.org en otra pestaña")}">{value}'
+                     f'<span aria-hidden="true"> ↗</span><span class="sr">{T(" en CVE.org, nueva pestaña")}</span></a>')
     details = ""
     if present(row.get("cvss_vector")):
         details += f'<code>{esc(row["cvss_vector"])}</code>'
     if present(row.get("cvss_justification")):
-        details += f'<p><strong>Justificación CVSS</strong> · {esc(row["cvss_justification"])}</p>'
+        details += f'<p><strong>{T("Justificación CVSS")}</strong> · {esc(row["cvss_justification"])}</p>'
     if details:
-        details = f'<details class="cvss-more"><summary>Vector y justificación</summary>{details}</details>'
+        details = f'<details class="cvss-more"><summary>{T("Vector y justificación")}</summary>{details}</details>'
     label = f"CVSS {version} · Base" if version else "CVSS"
     return (f'<dl class="classification"><div><dt>{label}</dt>'
             f'<dd>{cvss_result(row.get("cvss"), band)}{warning}</dd></div>'
-            f'<div><dt>CVE principal</dt><dd>{reference}</dd></div>'
+            f'<div><dt>{T("CVE principal")}</dt><dd>{reference}</dd></div>'
             f'<div><dt>CWE</dt><dd>{dash(row.get("cwe"))}</dd></div>'
-            f'<div><dt>Plazo de remediación</dt><dd>{remediation_term_cell(row)}</dd></div></dl>{details}')
+            f'<div><dt>{T("Plazo de remediación")}</dt><dd>{remediation_term_cell(row)}</dd></div></dl>{details}')
 
 
 def metric_groups(version: str, values: dict[str, str]) -> str:
@@ -855,9 +863,9 @@ def metric_groups(version: str, values: dict[str, str]) -> str:
     groups = []
     for key, metric in RADIO_GROUPS[version].items():
         title, names = labels[metric]
-        radios = "".join(f'<label><input type="radio" name="{key}" value="{v}"{" checked" if values.get(key) == v else ""}> {names[v]}</label>'
+        radios = "".join(f'<label><input type="radio" name="{key}" value="{v}"{" checked" if values.get(key) == v else ""}> {T(names[v])}</label>'
                          for v in options[metric])
-        groups.append(f'<fieldset class="metric-group"><legend>{title} ({metric})</legend>{radios}</fieldset>')
+        groups.append(f'<fieldset class="metric-group"><legend>{" · ".join(map(T, title.split(" · ")))} ({metric})</legend>{radios}</fieldset>')
     return f'<div class="metrics-{"4" if version == "4.0" else "3"}">{"".join(groups)}</div>'
 
 
@@ -881,29 +889,31 @@ def cvss_editor(ctx: Ctx, name: str, line: int, row: dict) -> str:
     except (Refusal, EditRefused):
         score, band = None, ""
     result = cvss_result(score, band)
-    now = f'<p class="now">Ahora en el ledger: <code>{esc(stored)}</code></p>' if ctx.edit_values and stored and typed != stored else ""
+    now = f'<p class="now">{T("Ahora en el ledger:")} <code>{esc(stored)}</code></p>' if ctx.edit_values and stored and typed != stored else ""
     severity = row.get("severity")
     hint = ""
     if band and band != severity:
-        prompt = "" if present(edit_field_value(ctx, "justificacion", "cvss_justification", row)) else " Justifica la diferencia para guardar el vector."
-        hint = f'<p class="now">La severidad registrada es {esc(SEV_LABEL.get(text(severity), text(severity)))}.{prompt}</p>'
+        prompt = "" if present(edit_field_value(ctx, "justificacion", "cvss_justification", row)) else " " + T("Justifica la diferencia para guardar el vector.")
+        recorded = text(severity)
+        shown_severity = T(SEV_LABEL[recorded]) if recorded in SEV_LABEL else esc(recorded)
+        hint = f'<p class="now">{T("La severidad registrada es {severity}.", severity=shown_severity)}{prompt}</p>'
     expanded = " open" if ctx.edit_message and any(values.get(k) != previous.get(k) for k in (*EDIT_RADIOS, "cvss_version")) else ""
     action = f'/w/{esc(name)}/f/{line}/editar#registro'
     reset = (f'<button class="secondary" type="submit" name="accion" value="restaurar_metricas" formaction="{action}">'
-             'Restablecer métricas</button>') if expanded else ""
-    return (f'<div class="cvss-set"><div class="cvss-head"><fieldset class="cvss-versions"><legend>CVSS base</legend>{choices}</fieldset>'
-            f'<div role="status">{result}<span class="cvss-pending">Por calcular</span></div></div>'
+             f'{T("Restablecer métricas")}</button>') if expanded else ""
+    return (f'<div class="cvss-set"><div class="cvss-head"><fieldset class="cvss-versions"><legend>{T("CVSS base")}</legend>{choices}</fieldset>'
+            f'<div role="status">{result}<span class="cvss-pending">{T("Por calcular")}</span></div></div>'
             f'<div class="cvss-entry"><label>Vector<input type="text" name="vector" value="{esc(typed)}" maxlength="100" spellcheck="false" autocomplete="off"></label>'
-            f'<button type="submit" name="accion" value="calcular" formaction="{action}" class="secondary">Calcular</button></div>'
+            f'<button type="submit" name="accion" value="calcular" formaction="{action}" class="secondary">{T("Calcular")}</button></div>'
             f'<input type="hidden" name="vector_mostrado" value="{esc(shown)}">{edit_origin(ctx, "vector", vector_digest(row.get("cvss_vector")))}{now}'
-            f'<details class="cvss-more"{expanded}><summary>Editar métricas</summary>{reset}{metric_groups("3.1", values)}{metric_groups("4.0", values)}</details>'
-            f'{edit_textarea(ctx, "justificacion", "cvss_justification", "Justificación", row, 3)}{hint}</div>')
+            f'<details class="cvss-more"{expanded}><summary>{T("Editar métricas")}</summary>{reset}{metric_groups("3.1", values)}{metric_groups("4.0", values)}</details>'
+            f'{edit_textarea(ctx, "justificacion", "cvss_justification", T("Justificación"), row, 3)}{hint}</div>')
 
 
 def edited_notice(ctx: Ctx, row: dict) -> str:
     if query_of(ctx).get("editado", [""])[0] != fingerprint(row):
         return ""
-    return f'<p class="notice flash" role="status">Edición guardada · {short_stamp(row.get("updated"))}</p>'
+    return f'<p class="notice flash" role="status">{T("Edición guardada")} · {short_stamp(row.get("updated"))}</p>'
 
 
 def edit_select(ctx: Ctx, form_key: str, key: str, label: str, options: tuple[tuple[str, str], ...], row: dict) -> str:
@@ -911,7 +921,7 @@ def edit_select(ctx: Ctx, form_key: str, key: str, label: str, options: tuple[tu
     current = text(row.get(key))
     opts = '<option value="">—</option>' + "".join(
         f'<option value="{esc(v)}"{" selected" if shown == v else ""}>{esc(lbl)}</option>' for v, lbl in options)
-    now = f'<p class="now">Ahora en el ledger: <code>{esc(current)}</code></p>' if ctx.edit_values and shown != current else ""
+    now = f'<p class="now">{T("Ahora en el ledger:")} <code>{esc(current)}</code></p>' if ctx.edit_values and shown != current else ""
     return (f'<label>{label}<select name="{form_key}">{opts}</select></label>'
             f'{edit_origin(ctx, form_key, seen_digest(row.get(key), True))}{now}')
 
@@ -929,8 +939,8 @@ def remediation_term_cell(row: dict) -> str:
     if value is None or _blank(value):
         return "—"
     if isinstance(value, str) and value in REMEDIATION_TERM_LABELS:
-        return esc(REMEDIATION_TERM_LABELS[value])
-    return f'{dash(clip(value))} <span class="signal-warning">valor no válido</span>'
+        return esc(T(REMEDIATION_TERM_LABELS[value]))
+    return f'{dash(clip(value))} <span class="signal-warning">{T("valor no válido")}</span>'
 
 
 def derives_from_cell(ctx: Ctx, name: str, line: int, row: dict) -> str:
@@ -949,7 +959,7 @@ def technique_cell(row: dict) -> str:
         return "—"
     if isinstance(value, str) and len(value) <= TECHNIQUE_MAX and TECHNIQUE_RE.fullmatch(value):
         return f"<code>{esc(value)}</code>"
-    return f'{dash(clip(value))} <span class="signal-warning">valor no válido</span>'
+    return f'{dash(clip(value))} <span class="signal-warning">{T("valor no válido")}</span>'
 
 
 def detail_page(ctx: Ctx, name: str, row: dict, ledger: Path, line: int,
@@ -963,104 +973,106 @@ def detail_page(ctx: Ctx, name: str, row: dict, ledger: Path, line: int,
     gallery = read_gallery(ledger.parent)  # one read per request: the form's choices and the captures share it
     command, artifact, output = evidence_parts(row)
     evidence = "".join([
-        f'<p>Comando: {"<code>" + esc(command) + "</code>" if present(command) else "—"}</p>',
-        f'<p>Artefacto: {"<code>" + esc(artifact) + "</code>" if present(artifact) else "—"}</p>',
+        f'<p>{T("Comando")}: {"<code>" + esc(command) + "</code>" if present(command) else "—"}</p>',
+        f'<p>{T("Artefacto")}: {"<code>" + esc(artifact) + "</code>" if present(artifact) else "—"}</p>',
         evidence_files_section(name, line, row, ledger),
-        f'<details class="literal"><summary>Ver salida literal</summary><pre>{esc(output)}</pre></details>'
-        if present(output) else "<p>Salida: —</p>"])
+        f'<details class="literal"><summary>{T("Ver salida literal")}</summary><pre>{esc(output)}</pre></details>'
+        if present(output) else f'<p>{T("Salida")}: —</p>'])
     steps = items(row.get("repro"))
     repro = "<ol>" + "".join(f"<li>{esc(s)}</li>" for s in steps) + "</ol>" if steps else "<p>—</p>"
     kb = ", ".join(esc(k) for k in items(row.get("kb"))) or "—"
     warnings = []
     if row.get("status") == "needs_validation":
-        warnings.append(f'<div class="notice" role="status"><strong>Por validar · bloqueo</strong><p>{dash(row.get("blocker"))}</p></div>')
+        warnings.append(f'<div class="notice" role="status"><strong>{T("Por validar · bloqueo")}</strong><p>{dash(row.get("blocker"))}</p></div>')
     elif unsupported_confirmed(row):
-        warnings.append('<div class="notice" role="status"><strong>Confirmado sin corroboración</strong><p>La corroboración está vacía; revisa las señales registradas.</p></div>')
+        warnings.append(f'<div class="notice" role="status"><strong>{T("Confirmado sin corroboración")}</strong>'
+                        f'<p>{T("La corroboración está vacía; revisa las señales registradas.")}</p></div>')
     if present(row.get("blocker")) and row.get("status") != "needs_validation":
-        warnings.append(f'<div class="notice" role="note"><strong>Bloqueo registrado</strong><p>{dash(row.get("blocker"))}</p></div>')
+        warnings.append(f'<div class="notice" role="note"><strong>{T("Bloqueo registrado")}</strong><p>{dash(row.get("blocker"))}</p></div>')
     if bad_lines:
         line_numbers = ", ".join(str(n) for n, _ in bad_lines)
-        warnings.append(f'<div class="notice" role="alert">Ledger con líneas rotas ({len(bad_lines)}): {esc(line_numbers)}. La lista conserva el detalle de cada línea.</div>')
+        broken = T("Ledger con líneas rotas ({count}): {lines}. La lista conserva el detalle de cada línea.", count=len(bad_lines), lines=esc(line_numbers))
+        warnings.append(f'<div class="notice" role="alert">{broken}</div>')
     classification = "" if editing else classification_html(row)
     registry = (f'{classification}<div class="reg-dl-grid">'
-                f'<dl><dt>Referencias externas</dt><dd>{references_cell(row)}</dd>'
-                f'<dt>KB</dt><dd>{kb}</dd><dt>Deriva de</dt><dd>{derives_from_cell(ctx, name, line, row)}</dd>'
-                f'<dt>Técnica</dt><dd>{technique_cell(row)}</dd></dl>'
-                f'<dl><dt>Creado</dt><dd>{dash(row.get("created"))}</dd>'
-                f'<dt>Actualizado</dt><dd>{dash(row.get("updated"))}</dd>'
-                f'<dt>Línea del ledger</dt><dd>{line}</dd>'
+                f'<dl><dt>{T("Referencias externas")}</dt><dd>{references_cell(row)}</dd>'
+                f'<dt>KB</dt><dd>{kb}</dd><dt>{T("Deriva de")}</dt><dd>{derives_from_cell(ctx, name, line, row)}</dd>'
+                f'<dt>{T("Técnica")}</dt><dd>{technique_cell(row)}</dd></dl>'
+                f'<dl><dt>{T("Creado")}</dt><dd>{dash(row.get("created"))}</dd>'
+                f'<dt>{T("Actualizado")}</dt><dd>{dash(row.get("updated"))}</dd>'
+                f'<dt>{T("Línea del ledger")}</dt><dd>{line}</dd>'
                 f'<dt>Ledger</dt><dd><code>engagements/{esc(name)}/findings.jsonl</code></dd></dl></div>')
     if ctx.edit_message:
-        role = "status" if ctx.edit_message.startswith(("Se rellenaron los campos vacíos", "No se rellenó ningún campo")) else "alert"
+        role = "status" if ctx.edit_message.startswith((T("Se rellenaron los campos vacíos"), T("No se rellenó ningún campo"))) else "alert"
         warnings.append(f'<div class="notice" role="{role}">{esc(ctx.edit_message)}</div>')
     if ctx.comment_message:
         warnings.append(f'<div class="notice" role="alert">{esc(ctx.comment_message)}</div>')
     if (ctx.edit_open or query.get("editar") == ["1"]) and reason:
-        warnings.append(f'<div class="notice" role="note">No se puede editar: {esc(reason)}</div>')
+        warnings.append(f'<div class="notice" role="note">{T("No se puede editar: {reason}", reason=esc(reason))}</div>')
     chat, marks = chat_section(ctx, name, line, row, ledger, bad_lines)
     actions = detail_actions(ctx, name, line, bool(chat), not reason and not editing, editing)
     asist_divider = ('<div class="asist-divisor" data-asist-divisor role="separator" aria-orientation="vertical" '
-                     'aria-label="Ancho del asistente" title="Ancho del asistente" aria-valuemin="0" aria-valuemax="100" '
+                     f'aria-label="{T("Ancho del asistente")}" title="{T("Ancho del asistente")}" aria-valuemin="0" aria-valuemax="100" '
                      'aria-valuenow="32" tabindex="0" hidden></div>')
     card_open = ('<div class="detail-layout con-asistente"><div class="detail-main">' if chat else '<div class="detail-layout">')
     card_close = ('</div>' + asist_divider + chat + '</div>') if chat else '</div>'
     sr = lambda label: f'<span class="sr">{label}</span>'
     if editing:
-        summary_block = (f'<section id="resumen"><h2>Resumen técnico</h2>{edit_textarea(ctx, "resumen", "summary", sr("Resumen técnico"), row, 8)}'
-                         f'<div class="fields"><div class="field"><h2>Impacto</h2>{edit_textarea(ctx, "impacto", "impact", sr("Impacto"), row)}</div>'
-                         f'<div class="field"><h2>Remediación</h2>{edit_textarea(ctx, "remediacion", "remediation", sr("Remediación"), row)}</div></div></section>')
-        registry_block = (f'<section id="registro"><h2>Registro</h2><div class="registry-fields">'
-                          f'<div>{edit_text_input(ctx, "cve", "cve", "CVE principal (opcional)", row)}</div>'
+        summary_block = (f'<section id="resumen"><h2>{T("Resumen técnico")}</h2>{edit_textarea(ctx, "resumen", "summary", sr(T("Resumen técnico")), row, 8)}'
+                         f'<div class="fields"><div class="field"><h2>{T("Impacto")}</h2>{edit_textarea(ctx, "impacto", "impact", sr(T("Impacto")), row)}</div>'
+                         f'<div class="field"><h2>{T("Remediación")}</h2>{edit_textarea(ctx, "remediacion", "remediation", sr(T("Remediación")), row)}</div></div></section>')
+        registry_block = (f'<section id="registro"><h2>{T("Registro")}</h2><div class="registry-fields">'
+                          f'<div>{edit_text_input(ctx, "cve", "cve", T("CVE principal (opcional)"), row)}</div>'
                           f'<div>{edit_text_input(ctx, "cwe", "cwe", "CWE", row)}</div>'
-                          f'<div>{edit_select(ctx, "plazo", "remediation_term", "Plazo de remediación", tuple((k, REMEDIATION_TERM_LABELS[k]) for k in REMEDIATION_TERMS), row)}</div></div>'
+                          f'<div>{edit_select(ctx, "plazo", "remediation_term", T("Plazo de remediación"), tuple((k, T(REMEDIATION_TERM_LABELS[k])) for k in REMEDIATION_TERMS), row)}</div></div>'
                           f'{cvss_editor(ctx, name, line, row)}'
-                          f'{edit_textarea(ctx, "referencias", "references", "Referencias externas y CVE relacionados (uno por línea)", row, 3)}'
+                          f'{edit_textarea(ctx, "referencias", "references", T("Referencias externas y CVE relacionados (uno por línea)"), row, 3)}'
                           f'{registry}</section>')
     else:
-        summary_block = (f'<section id="resumen"><h2>Resumen técnico{marks.get("summary", "")}</h2>{field_text(row.get("summary"))}'
-                         f'<div class="fields"><div class="field"><h2>Impacto{marks.get("impact", "")}</h2>{field_text(row.get("impact"))}</div>'
-                         f'<div class="field"><h2>Remediación{marks.get("remediation", "")}</h2>{field_text(row.get("remediation"))}</div></div></section>')
-        registry_block = f'<section id="registro"><h2>Registro</h2>{registry}</section>'
+        summary_block = (f'<section id="resumen"><h2>{T("Resumen técnico")}{marks.get("summary", "")}</h2>{field_text(row.get("summary"))}'
+                         f'<div class="fields"><div class="field"><h2>{T("Impacto")}{marks.get("impact", "")}</h2>{field_text(row.get("impact"))}</div>'
+                         f'<div class="field"><h2>{T("Remediación")}{marks.get("remediation", "")}</h2>{field_text(row.get("remediation"))}</div></div></section>')
+        registry_block = f'<section id="registro"><h2>{T("Registro")}</h2>{registry}</section>'
     panels_class = "detail-panels ver-comentarios" if ctx.comment_message else "detail-panels"
-    state_strip = (f'<div class="state-strip"><span class="panel-title">Estado del hallazgo</span>'
+    state_strip = (f'<div class="state-strip"><span class="panel-title">{T("Estado del hallazgo")}</span>'
                    f'{state_form(ctx, name, line, row, ledger, bad_lines, bool(ctx.state_message), gallery)}</div>')
     evidence_section = (
         f'<section id="evidencia"><div class="evi-split">'
-        f'<div class="evi-col"><h2>Evidencia</h2>{evidence}</div>'
-        f'<div class="evi-col"><h2>Corroboración</h2>{field_text(row.get("corroboration"))}'
-        + (f'<h2>Nueva prueba</h2>{field_text(row.get("retest"))}' if present(row.get("retest")) else "")
-        + (f'<h2>Refutación</h2>{field_text(row.get("refutation"))}' if present(row.get("refutation")) else "")
-        + f'<h2>Pasos para reproducir</h2>{repro}{captures_section(name, row, gallery, ledger.parent)}</div>'
+        f'<div class="evi-col"><h2>{T("Evidencia")}</h2>{evidence}</div>'
+        f'<div class="evi-col"><h2>{T("Corroboración")}</h2>{field_text(row.get("corroboration"))}'
+        + (f'<h2>{T("Nueva prueba")}</h2>{field_text(row.get("retest"))}' if present(row.get("retest")) else "")
+        + (f'<h2>{T("Refutación")}</h2>{field_text(row.get("refutation"))}' if present(row.get("refutation")) else "")
+        + f'<h2>{T("Pasos para reproducir")}</h2>{repro}{captures_section(name, row, gallery, ledger.parent)}</div>'
         f'</div></section>'
     )
-    detail_inner = ('<nav class="detail-nav" aria-label="Secciones del hallazgo">'
-                    '<a href="#resumen">Resumen</a><a href="#evidencia">Evidencia y corroboración</a><a href="#registro">Registro</a>'
-                    f'<a href="#comentarios">Comentarios</a></nav><div class="{panels_class}">{summary_block}'
+    detail_inner = (f'<nav class="detail-nav" aria-label="{T("Secciones del hallazgo")}">'
+                    f'<a href="#resumen">{T("Resumen")}</a><a href="#evidencia">{T("Evidencia y corroboración")}</a><a href="#registro">{T("Registro")}</a>'
+                    f'<a href="#comentarios">{T("Comentarios")}</a></nav><div class="{panels_class}">{summary_block}'
                     f'{evidence_section}{registry_block}'
                     f'{comments_section(ctx, name, line, row, reason, editing)}</div>')
     if editing:
         seen = fingerprint(row)
         detail_inner += ('<div class="edit-bar">'  # the footer stays but static and right-aligned, same order as the top (fix UX equipo Fixes, opción d)
-                         f'<a class="button button-secondary" href="/w/{esc(name)}/f/{line}" data-pestana>Cancelar</a>'
-                         '<button type="submit" name="accion" value="guardar">Guardar</button></div>')
+                         f'<a class="button button-secondary" href="/w/{esc(name)}/f/{line}" data-pestana>{T("Cancelar")}</a>'
+                         f'<button type="submit" name="accion" value="guardar">{T("Guardar")}</button></div>')
         detail_card = (f'<div class="panel detail-card">{state_strip}'
                        f'<form class="edit-form" id="edit-form" method="post" action="/w/{esc(name)}/f/{line}/editar" data-pestana data-guard{" data-sin-guardar" if ctx.edit_values else ""}>{detail_inner}'
-                       f'<p><a href="/w/{esc(name)}/biblioteca?para={line}">Rellenar desde la biblioteca</a></p>'
+                       f'<p><a href="/w/{esc(name)}/biblioteca?para={line}">{T("Rellenar desde la biblioteca")}</a></p>'
                        f'<input type="hidden" name="visto" value="{seen}">'
                        f'{request_key_field(ctx.edit_values, row)}'
                        f'<input type="hidden" name="ficha" value="{ticket(ctx, "editar", name, str(line), seen)}"></form></div>')
     else:
         detail_card = f'<div class="panel detail-card">{state_strip}{detail_inner}</div>'
     head_left = (f'<h1>{dash(row.get("id"))}</h1>'
-                 f'<p class="top-meta"><span class="mono">{dash(row.get("target"))}</span> · Actualizado {short_date(row.get("updated"))}</p>')
-    body = (f'<div class="detail"><a class="back-link" href="/w/{esc(name)}/">{ico("left")}Volver a hallazgos</a>'
+                 f'<p class="top-meta"><span class="mono">{dash(row.get("target"))}</span> · {T("Actualizado")} {short_date(row.get("updated"))}</p>')
+    body = (f'<div class="detail"><a class="back-link" href="/w/{esc(name)}/">{ico("left")}{T("Volver a hallazgos")}</a>'
             f'<div class="detail-heading"><div><div class="detail-labels"><span class="detail-id mono">{dash(row.get("id"))}</span>'
             f'{sev_pill(row)} {status_pill(row)}</div><h1>{dash(row.get("title"))}</h1></div>'
             f'{f"<div class=\"detail-actions\">{actions}</div>" if actions else ""}</div>'
             + "".join(warnings)
             + saved_notice(ctx, row) + edited_notice(ctx, row)
             + card_open + detail_card + card_close + '</div>')
-    return page(ctx, f"Hallazgo · {name}", [("Workspaces", "/"), (name, f"/w/{name}/"), ("Hallazgo", None)], body,
+    return page(ctx, T("Hallazgo · {name}", name=name), [("Workspaces", "/"), (name, f"/w/{name}/"), (T("Hallazgo"), None)], body,
                 workspace=name, nav="detalle", script=True, head=(head_left, ""))
 
 
@@ -1068,12 +1080,12 @@ def detail_actions(ctx: Ctx, name: str, line: int, has_chat: bool, can_edit: boo
     """Per-finding buttons shown at the right of the detail heading (the state form sits in the side panel). In edit mode the exact spot where
     «Editar» sat becomes «Cancelar» + «Guardar» — the primary action keeps the same coordinate (the far right) — and the top «Guardar» is bound
     to the edit form with the HTML5 `form` attribute, without moving the <form> itself."""
-    assistant = '<a class="button button-secondary" href="#asistente">Asistente</a>' if has_chat else ""
-    step = (f'<a class="button button-secondary" href="/w/{esc(name)}/f/{line}" data-pestana>Cancelar</a>'
-            '<button type="submit" name="accion" value="guardar" form="edit-form">Guardar</button>' if editing else
-            '<a class="button" href="?editar=1" data-pestana>Editar</a>' if can_edit else "")
-    library = f'<a class="button button-secondary" href="/w/{esc(name)}/f/{line}/biblioteca">Guardar en la biblioteca</a>' if can_edit and not editing else ""
-    return f'{assistant}<a class="button button-secondary" href="/w/{esc(name)}/reporte">{ico("download")}Reporte</a>{step}{library}'
+    assistant = f'<a class="button button-secondary" href="#asistente">{T("Asistente")}</a>' if has_chat else ""
+    step = (f'<a class="button button-secondary" href="/w/{esc(name)}/f/{line}" data-pestana>{T("Cancelar")}</a>'
+            f'<button type="submit" name="accion" value="guardar" form="edit-form">{T("Guardar")}</button>' if editing else
+            f'<a class="button" href="?editar=1" data-pestana>{T("Editar")}</a>' if can_edit else "")
+    library = f'<a class="button button-secondary" href="/w/{esc(name)}/f/{line}/biblioteca">{T("Guardar en la biblioteca")}</a>' if can_edit and not editing else ""
+    return f'{assistant}<a class="button button-secondary" href="/w/{esc(name)}/reporte">{ico("download")}{T("Reporte")}</a>{step}{library}'
 
 
 EVIDENCE_FILES_MAX = 5  # the artifact and up to four scripts of the command
@@ -1222,33 +1234,34 @@ def evidence_text(head: bytes, whole: bool) -> str:
 
 def evidence_sha(k: int, ev: Evidence, row: dict) -> str:
     if ev.sha256 is None:
-        return f"<p>sha256: más de {_core.LEDGER_MAX_BYTES >> 20} MiB, sin sha256</p>"
+        return f'<p>{T("sha256: más de {n} MiB, sin sha256", n=_core.LEDGER_MAX_BYTES >> 20)}</p>'
     note = ""
     recorded = row.get("evidence", {}).get("artifact_sha256") if k == 0 and isinstance(row.get("evidence"), dict) else None
     if recorded is not None:
-        note = (" · coincide con el confirmado" if recorded == ev.sha256 else " · cambió desde que se confirmó"
-                if isinstance(recorded, str) and SHA_RE.fullmatch(recorded) else " · sha256 registrado no válido")
+        note = " · " + (T("coincide con el confirmado") if recorded == ev.sha256 else T("cambió desde que se confirmó")
+                        if isinstance(recorded, str) and SHA_RE.fullmatch(recorded) else T("sha256 registrado no válido"))
     return f"<p>sha256 <code>{ev.sha256}</code>{note}</p>"
 
 
 def evidence_body(name: str, line: int, k: int, item: EvidenceFile, ev: Evidence, row: dict, view: bool) -> str:
     """What one file shows: a problem; or its sha256, the fixed notice and, by D1/D2/D3, its text, a link or «binario»."""
     if ev.problem:
-        return f'<p class="notice" role="note">{ev.problem}</p>'
+        return f'<p class="notice" role="note">{T(ev.problem)}</p>'
     link = f"/w/{esc(name)}/f/{line}/evidencia/{k}"
     kind = evidence_kind(ev.head)
     sensitive = item.parts[0].lower() == "loot" or ev.nlink > 1
     if kind:
-        content = f"<p>binario · {kind}: no se muestra el contenido</p>"
+        content = f'<p>{T("binario · {kind}: no se muestra el contenido", kind=T(kind))}</p>'
     elif not view and sensitive:
-        content = f'<p><a href="{link}">Mostrar contenido (puede tener credenciales)</a></p>'
+        content = f'<p><a href="{link}">{T("Mostrar contenido (puede tener credenciales)")}</a></p>'
     elif not view and ev.size > EVIDENCE_INLINE_MAX:
-        content = f'<p><a href="{link}">Ver contenido completo ({ev.size} bytes)</a></p>'
+        content = f'<p><a href="{link}">{T("Ver contenido completo ({size} bytes)", size=ev.size)}</a></p>'
     else:
         whole = len(ev.head) >= ev.size
-        cut = "" if whole else f'<p class="notice" role="note">Se muestran {len(ev.head)} de {ev.size} bytes (faltan {ev.size - len(ev.head)}).</p>'
+        cut = "" if whole else ('<p class="notice" role="note">'
+                                + T("Se muestran {shown} de {size} bytes (faltan {missing}).", shown=len(ev.head), size=ev.size, missing=ev.size - len(ev.head)) + "</p>")
         content = f"{cut}<pre>{esc(evidence_text(ev.head, whole))}</pre>"
-    return f'{evidence_sha(k, ev, row)}<p class="notice" role="note">{EVIDENCE_NOTICE}</p>{content}'
+    return f'{evidence_sha(k, ev, row)}<p class="notice" role="note">{T(EVIDENCE_NOTICE)}</p>{content}'
 
 
 def evidence_files_section(name: str, line: int, row: dict, ledger: Path) -> str:
@@ -1261,10 +1274,12 @@ def evidence_files_section(name: str, line: int, row: dict, ledger: Path) -> str
         loot = item.parts[0].lower() == "loot" if item.parts else False
         ev = Evidence(problem=item.problem) if item.problem else read_evidence(ledger, item.parts, 0 if loot else EVIDENCE_INLINE_MAX)
         size = "" if ev.problem else f" · {ev.size} bytes"
-        blocks.append(f'<details class="literal"><summary>{item.role} · <code>{esc(item.shown)}</code>{size}</summary>'
+        blocks.append(f'<details class="literal"><summary>{T(item.role)} · <code>{esc(item.shown)}</code>{size}</summary>'
                       f'{evidence_body(name, line, k, item, ev, row, False)}</details>')
     if more:
-        blocks.append(f'<p class="notice" role="note">{more} script{"s" if more > 1 else ""} más en el comando no se muestran.</p>')
+        hidden = (T("{n} scripts más en el comando no se muestran.", n=more) if more > 1
+                  else T("{n} script más en el comando no se muestran.", n=more))
+        blocks.append(f'<p class="notice" role="note">{hidden}</p>')
     return "".join(blocks)
 
 
@@ -1281,7 +1296,7 @@ def evidence_view(ctx: Ctx, name: str, line: int, k: int, headers: dict[str, str
     ledger = ctx.root / "engagements" / name / "findings.jsonl"
     ev = Evidence(problem=item.problem) if item.problem else read_evidence(ledger, item.parts, EVIDENCE_VIEW_MAX)
     size = "" if ev.problem else f" · {ev.size} bytes"
-    body = (f'<div class="detail"><a class="back-link" href="/w/{esc(name)}/f/{line}#evidencia">{ico("left")}Volver al hallazgo</a>'
-            f'<h1>{item.role} · <code>{esc(item.shown)}</code>{size}</h1>{evidence_body(name, line, k, item, ev, row, True)}</div>')
-    return page(ctx, f"Evidencia · {name}", [("Workspaces", "/"), (name, f"/w/{name}/"), ("Hallazgo", f"/w/{name}/f/{line}"), ("Evidencia", None)],
+    body = (f'<div class="detail"><a class="back-link" href="/w/{esc(name)}/f/{line}#evidencia">{ico("left")}{T("Volver al hallazgo")}</a>'
+            f'<h1>{T(item.role)} · <code>{esc(item.shown)}</code>{size}</h1>{evidence_body(name, line, k, item, ev, row, True)}</div>')
+    return page(ctx, T("Evidencia · {name}", name=name), [("Workspaces", "/"), (name, f"/w/{name}/"), (T("Hallazgo"), f"/w/{name}/f/{line}"), (T("Evidencia"), None)],
                 body, workspace=name)

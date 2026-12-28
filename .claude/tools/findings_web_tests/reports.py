@@ -375,7 +375,7 @@ def selftest_reports(ok, tmp: Path) -> None:
             ok("REQ-RPT-052", len(data_urls) == 1 and data_urls[0] == f'"data:image/png;base64,{BRAND_PNG["horizontal-claro"]}"'.replace('"', "")
                and "img-src data:" in html_doc and "script-src" not in html_doc and "connect-src" not in html_doc
                and not re.search(r"<(?:script|img|a|link|iframe)\b|@import|https?://", html_doc) and "print-color-adjust:exact" in html_doc
-               and 'role="img" aria-label="Logo por defecto"' in html_doc and html_doc == report_html(rows_now, lang, tipo, draft)
+               and 'role="img" aria-label="GEKKO · Offensive Security"' in html_doc and html_doc == report_html(rows_now, lang, tipo, draft)
                and "wsname19b" not in html_doc and not re.search(r"20\d\d-\d\d-\d\d", html_doc),
                f"{tipo}/{lang} HTML: the black horizontal logo as the only data: URL, img-src data: the only addition to the inner CSP, no link, script or image tag, deterministic, no workspace name or date")
         exec_html = report_html(rows_now, lang, "ejecutivo", draft_e)
@@ -462,7 +462,7 @@ def selftest_reports(ok, tmp: Path) -> None:
        and "width:70px" in CSS and "@media(min-width:1280px)" in CSS and ":root.barra-plegada" in CSS and ":root:not(.barra-abierta)" in CSS,
        "every navigation link keeps an accessible name folded and open, the toggle is a form, and the CSS folds to 70px with the default of D10")
     ws_bars = [re.search(r'<aside class="sidebar">.*?</aside>', request(p_)[2].decode(), re.S).group(0)
-               for p_ in ("/w/wsname19b/", "/w/wsname19b/f/1", "/w/wsname19b/reporte", "/w/wsname19b/galeria", "/w/wsname19b/cobertura",
+               for p_ in ("/w/wsname19b/", "/w/wsname19b/f/1", "/w/wsname19b/reporte", "/w/wsname19b/galeria",
                           "/w/wsname19b/mapa", "/w/wsname19b/grafo", "/w/wsname19b/matriz")]
     index_bar = re.search(r'<aside class="sidebar">.*?</aside>', request("/")[2].decode(), re.S).group(0)
     back_a = lambda b: re.search(r'<a class="ws-back" href="/">(.*?)</a>', b)

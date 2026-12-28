@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from findings import Refusal
-from findings_web_pkg.core import LIBRARY_IMPORT_MAX_BODY, body_limit, ticket
+from findings_web_pkg.core import IMPORT_ONE_FILE_NOTICE, LIBRARY_IMPORT_MAX_BODY, body_limit, ticket
 
 
 def selftest_library_import(ok, _tmp: Path) -> None:
@@ -514,12 +514,6 @@ def check_library_uploads(ok, ctx, workspace, request, global_page, ws_page) -> 
        and 'accept=".json,application/json"' in import_form.group(0)
        and 'name="ficha"' in import_form.group(0) and ws_import_form is not None,
        "global and workspace forms have the same single-file help, ticket and prefixed action")
-    from findings_web_pkg.core import IMPORT_ONE_FILE_NOTICE
-    template_empty_body, template_empty_type = multipart(fields=(
-        ("nombre", "b3-vacio"), ("ficha", ticket(ctx, "plantilla-importar", "ninguno"))))
-    template_empty = request("POST", "/plantillas/importar", extra={"Content-Type": template_empty_type}, body=template_empty_body)
-    ok("REQ-RPT-111", template_empty[0] == 422 and IMPORT_ONE_FILE_NOTICE in template_empty[2],
-       "the 063b template importer reuses the same one-file message")
     with mock.patch.object(library, "load_library", return_value=([{"id": f"{n:016x}", "title": f"Cap {n}"}
                                                                     for n in range(library.LIBRARY_MAX)], [])):
         full_page = request("GET", "/biblioteca")

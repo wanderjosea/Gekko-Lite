@@ -95,24 +95,24 @@ def selftest_technique_matrix(ok, tmp: Path) -> None:
 
     # ---- REQ-RPT-083: one cell
     cell_of = lambda lines, row_of: matrix_cell("M", lines, row_of, matrix_ranks(row_of))
-    labels = {"confirmed": "Confirmado", "remediated": "Remediado", "needs_validation": "Por validar", "triaged": "Triado", "hypothesis": "Hipótesis", "weird": "otro estado", "refuted": "Refutado"}
+    labels = {"confirmed": "Confirmed", "remediated": "Remediated", "needs_validation": "Needs validation", "triaged": "Triaged", "hypothesis": "Hypothesis", "weird": "other status", "refuted": "Refuted"}
     order = list(labels)
     wrong = []
     for stronger, weaker in zip(order, order[1:]):
         cell = cell_of([1, 2], {1: row(1, weaker), 2: row(2, stronger)})
-        if labels[stronger] not in cell or (weaker != "refuted" and labels[weaker] in cell) or "Probado y descartado" in cell or "×2" not in cell:
+        if labels[stronger] not in cell or (weaker != "refuted" and labels[weaker] in cell) or "Tested and discarded" in cell or "×2" not in cell:
             wrong.append((stronger, weaker))
     ok("REQ-RPT-083", not wrong, f"the strongest status wins in the order confirmado, remediado, por validar, triado, hipótesis, otro estado, refutado ({wrong})")
     seven = {n: row(n, "triaged") for n in range(1, 8)}
     seven[7] = row(7, "confirmed")
     cell = cell_of(list(range(1, 8)), seven)
-    ok("REQ-RPT-083", cell.count("<a ") == 5 and "y 2 más" in cell and "×7" in cell and 'href="/w/M/f/7"' in cell and "#evidencia" not in cell and "title=" not in cell,
+    ok("REQ-RPT-083", cell.count("<a ") == 5 and "and 2 more" in cell and "×7" in cell and 'href="/w/M/f/7"' in cell and "#evidencia" not in cell and "title=" not in cell,
        "7 findings give «×7», five links, the strongest first, and «y 2 más»")
     refuted_cell = cell_of([1, 2], {1: row(1, "refuted", refutation="probado y no reproduce"), 2: row(2, "refuted")})
-    ok("REQ-RPT-083", "Probado y descartado" in refuted_cell and refuted_cell.count("#evidencia") == 2 and refuted_cell.count("sin nota de refutación") == 1 and "×2" in refuted_cell,
+    ok("REQ-RPT-083", "Tested and discarded" in refuted_cell and refuted_cell.count("#evidencia") == 2 and refuted_cell.count("no refutation note") == 1 and "×2" in refuted_cell,
        "only refuted: «Probado y descartado», each link to #evidencia, and the one without a note says so")
     odd = cell_of([3, 4], {3: {"id": "<script>" + "x" * 100}, 4: {"id": "", "status": ["x"]}})
-    ok("REQ-RPT-083", cell_of([], {}) == "—" and "<script>" not in odd and "&lt;script&gt;" in odd and "línea 4" in odd and "x" * 30 not in odd and "…" in odd and "otro estado" in odd,
+    ok("REQ-RPT-083", cell_of([], {}) == "—" and "<script>" not in odd and "&lt;script&gt;" in odd and "line 4" in odd and "x" * 30 not in odd and "…" in odd and "other status" in odd,
        "an empty cell is «—»; an id is escaped and cut, a blank id is «línea N», a row with no usable status is «otro estado»")
 
     # ---- REQ-RPT-083: the page
@@ -141,9 +141,9 @@ def selftest_technique_matrix(ok, tmp: Path) -> None:
         ok("REQ-RPT-083", answer[0] == 200 and "<h1>Matriz</h1>" in page_text and "Activos 6 · Técnicas 3 · Celdas con hallazgos 14 · Probadas y descartadas 2" in page_text and took < load_scaled(3),
            f"GET /w/<ws>/matriz answers 200 with «Activos N · Técnicas T · Celdas con hallazgos C · Probadas y descartadas D» ({took:.2f} s)")
         ok("REQ-RPT-083", [plain(h) for h in headers] == ["Activo", "adcs-esc1-esc8", "kerberoast no está en la KB", "kerberoasting-asrep", MATRIX_BAD_TECHNIQUE, MATRIX_NO_TECHNIQUE]
-           and [label for label, _ in body_rows] == ["10.0.0.5", "10.0.0.6", "10.0.0.7", "10.0.0.0/24", "elsewhere.example fuera del alcance declarado", f"{MATRIX_NO_TARGET} fuera del alcance declarado"],
+           and [label for label, _ in body_rows] == ["10.0.0.5", "10.0.0.6", "10.0.0.7", "10.0.0.0/24", "elsewhere.example sin coincidencia en scope.txt", f"{MATRIX_NO_TARGET} sin coincidencia en scope.txt"],
            f"columns in alphabetical order with «no está en la KB» only on the name the KB does not have, and the two fixed ones last; rows: the scope in order, then the hosts outside it ({[plain(h) for h in headers]})")
-        cells = {label.split(" fuera")[0]: dict(zip(headers[1:], tds)) for label, tds in body_rows}
+        cells = {label.split(" sin coincidencia")[0]: dict(zip(headers[1:], tds)) for label, tds in body_rows}
         by_name = lambda label, column: next(c for h, c in cells[label].items() if plain(h).startswith(column))
         ok("REQ-RPT-083", "Confirmado" in by_name("10.0.0.5", "kerberoasting") and "×2" in by_name("10.0.0.5", "kerberoasting") and 'href="/w/M/f/1"' in by_name("10.0.0.5", "kerberoasting")
            and 'href="/w/M/f/2"' in by_name("10.0.0.5", "kerberoasting") and by_name("10.0.0.5", "adcs") == "—" and "Hipótesis" in by_name("10.0.0.6", "adcs")
@@ -159,7 +159,7 @@ def selftest_technique_matrix(ok, tmp: Path) -> None:
         ok("REQ-RPT-083", second[2] == page_text, "the same input gives the same bytes")
         after = {str(f.relative_to(folder)): hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(folder.rglob("*")) if f.is_file()}
         forms = re.findall(r"<form\b[^>]*>", page_text)
-        ok("REQ-RPT-083", after == before and request(ctx, "/w/M/matriz", method="POST", extra=SAME_ORIGIN)[0] == 405 and forms and all(re.search(r'\saction="(/barra|/tema|/actualizar)"', f) for f in forms) and "<script" not in page_text
+        ok("REQ-RPT-083", after == before and request(ctx, "/w/M/matriz", method="POST", extra=SAME_ORIGIN)[0] == 405 and forms and all(re.search(r'\saction="(/barra|/tema|/idioma|/actualizar)"', f) for f in forms) and "<script" not in page_text
            and "script-src" not in answer[1]["content-security-policy"] and answer[1] == request(ctx, "/w/M/mapa", extra=SAME_ORIGIN)[1] and request(ctx, "/w/NOPE/matriz", extra=SAME_ORIGIN)[0] == 404,
            "the page never writes (every file keeps its sha256), POST is 405, every form is the bar's, no script, the base CSP, and a missing workspace is 404")
 
@@ -207,7 +207,7 @@ def selftest_technique_matrix(ok, tmp: Path) -> None:
     ok("REQ-RPT-083", len(wide_headers) == 1 + 30 and len(wide_rows) == 150 and "La matriz muestra 150 de 200 activos y 30 de 40 técnicas;" in wide_page, "200 assets and 40 techniques show 150 rows, 30 columns and the notice")
     workspace("MS", [row(1, target="10.0.0.5", technique="a-tech")], [f"10.1.{n // 250}.{n % 250}" for n in range(1_100)] + ["10.0.0.5"])
     scope_page = request(ctx, "/w/MS/matriz", extra=SAME_ORIGIN)[2]
-    ok("REQ-RPT-083", "la matriz usa las primeras" not in scope_page and "fuera del alcance declarado" not in re.sub(r'<p class="panel-hint cov-legend">.*?</p>', "", scope_page, flags=re.S)
+    ok("REQ-RPT-083", "la matriz usa las primeras" not in scope_page and "sin coincidencia en scope.txt" not in re.sub(r'<p class="panel-hint cov-legend">.*?</p>', "", scope_page, flags=re.S)
        and any(label == "10.0.0.5" for label in table_of(scope_page)[1] and [l for l, _ in table_of(scope_page)[1]]), "a scope of 1 101 lines is read whole: the finding aimed at the last line is in its row, not outside")
 
     # ---- REQ-RPT-083: hostile text
@@ -223,7 +223,7 @@ def selftest_technique_matrix(ok, tmp: Path) -> None:
             "r = w.respond('GET', '/w/M/matriz', '', {'Host': '127.0.0.1:4998', 'Sec-Fetch-Site': 'same-origin'}, ctx, b'')[2]; print(hashlib.sha256(r).hexdigest())") % (str(HERE), str(root))
     digests = {seed: subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONHASHSEED": seed}, capture_output=True, text=True, timeout=60).stdout.strip() for seed in ("1", "2", "3")}
     ok("REQ-RPT-083", len(set(digests.values())) == 1 and all(len(d) == 64 for d in digests.values()), f"the same page in three processes with different PYTHONHASHSEED ({digests})")
-    bars = {path: request(ctx, path, extra=SAME_ORIGIN)[2] for path in ("/w/M/", "/w/M/reporte", "/w/M/galeria", "/w/M/cobertura", "/w/M/mapa", "/w/M/grafo", "/w/M/matriz")}
+    bars = {path: request(ctx, path, extra=SAME_ORIGIN)[2] for path in ("/w/M/", "/w/M/reporte", "/w/M/galeria", "/w/M/mapa", "/w/M/grafo", "/w/M/matriz")}
     ok("REQ-RPT-076", all(b.find('href="/w/M/matriz"') > b.find('href="/w/M/grafo"') > 0 for b in bars.values()) and 'href="/w/M/matriz" aria-current="page"' in bars["/w/M/matriz"]
        and 'href="/w/M/" aria-current="page"' not in bars["/w/M/matriz"] and all('href="/w/M/matriz" aria-current' not in b for p, b in bars.items() if p != "/w/M/matriz"),
        "every page of the workspace links «Matriz» right after «Grafo»; on /matriz it is the current section and «Hallazgos» is not")
@@ -252,7 +252,7 @@ def selftest_technique_matrix(ok, tmp: Path) -> None:
     workspace("MR1", [row(1, "hypothesis", "192.0.2.1", technique="a-tech"), row(2, "confirmed", "192.0.2.180", technique="a-tech"), row(3, "confirmed", "203.0.113.50", technique="a-tech")],
               [f"192.0.2.{n}" for n in range(1, 201)])
     page_r1 = request(ctx, "/w/MR1/matriz", extra=SAME_ORIGIN)[2]
-    ok("REQ-RPT-083", {"192.0.2.180", "192.0.2.1"} <= {l.split(" fuera")[0] for l in seen_rows(page_r1)} and "203.0.113.50 fuera del alcance declarado" in seen_rows(page_r1) and 'href="/w/MR1/f/2"' in page_r1 and 'href="/w/MR1/f/3"' in page_r1
+    ok("REQ-RPT-083", {"192.0.2.180", "192.0.2.1"} <= {l.split(" sin coincidencia")[0] for l in seen_rows(page_r1)} and "203.0.113.50 sin coincidencia en scope.txt" in seen_rows(page_r1) and 'href="/w/MR1/f/2"' in page_r1 and 'href="/w/MR1/f/3"' in page_r1
        and "Activos 201 · Técnicas 1 · Celdas con hallazgos 3 · Probadas y descartadas 0" in page_r1,
        "200 scope lines of which three have findings: the rows with findings are shown, the confirmed one on line 180 and the one outside the scope included, and the counters are those of everything")
     workspace("MR2", [row(1, "confirmed", "203.0.113.7", technique="a-tech")], [f"198.51.100.{n}" for n in range(1, 151)])
@@ -286,21 +286,21 @@ def selftest_technique_matrix(ok, tmp: Path) -> None:
     twice_matrix = technique_matrix(twice, *coverage("10.0.0.5\n10.0.0.0/24", twice))
     ok("REQ-RPT-083", "zzz-dup" not in twice_matrix.columns and "a-30" in twice_matrix.columns, "a finding that falls in two rows weighs once when the columns are chosen")
 
-    # ---- REQ-RPT-083 (M2): a scope.txt that cannot be read is said so, and nothing is called «fuera del alcance declarado»
+    # ---- REQ-RPT-083 (M2): a scope.txt that cannot be read is said so, and nothing is called «sin coincidencia en scope.txt»
     link_scope = workspace("MU1", [row(1, "confirmed", "192.0.2.5", technique="a-tech")], ["192.0.2.5"])
     (link_scope / "scope.txt").unlink()
     (link_scope / "scope.txt").symlink_to("real-scope")
     (link_scope / "real-scope").write_text("192.0.2.5\n")
     page_u = request(ctx, "/w/MU1/matriz", extra=SAME_ORIGIN)[2]
     without_legend = lambda text: re.sub(r'<p class="panel-hint cov-legend">.*?</p>', "", text, flags=re.S)
-    ok("REQ-RPT-083", "No se pudo leer scope.txt" in page_u and 'role="alert"' in page_u and "fuera del alcance declarado" not in without_legend(page_u) and "alcance sin leer" in page_u and "Activos sin leer" in page_u,
-       "an unreadable scope.txt gives the alert of «Cobertura», no row «fuera del alcance declarado» and no count")
+    ok("REQ-RPT-083", "No se pudo leer scope.txt" in page_u and 'role="alert"' in page_u and "sin coincidencia en scope.txt" not in without_legend(page_u) and "alcance sin leer" in page_u and "Activos sin leer" in page_u,
+       "an unreadable scope.txt gives the alert of the other pages, no row «sin coincidencia en scope.txt» and no count")
 
     # ---- REQ-RPT-083 (M5): an empty cell of a row outside the scope says so; the legend does not tell to test there
     workspace("MO", [row(1, "confirmed", "10.0.0.7", technique="a-tech", corroboration="dos señales"), row(2, "hypothesis", "far.example", technique="b-tech")], ["10.0.0.7"])
     page_o = request(ctx, "/w/MO/matriz", extra=SAME_ORIGIN)[2]
-    cells_o = {label.split(" fuera")[0]: tds for label, tds in table_of(page_o)[1]}
-    ok("REQ-RPT-083", cells_o["far.example"][0] == "fuera del alcance" and cells_o["10.0.0.7"][1] == "—", "an empty cell in a row outside the declared scope says «fuera del alcance», one inside the scope «—»")
+    cells_o = {label.split(" sin coincidencia")[0]: tds for label, tds in table_of(page_o)[1]}
+    ok("REQ-RPT-083", cells_o["far.example"][0] == "sin coincidencia" and cells_o["10.0.0.7"][1] == "—", "an empty cell in a row that no scope line names says «sin coincidencia», one inside the scope «—»")
     # ---- REQ-RPT-083 (M6): a kb/techniques/ that is there but cannot be read marks no column as missing
     _aviews.KB_TECHNIQUES_DIR = tmp / "kb-link"
     try:
@@ -329,6 +329,6 @@ def selftest_technique_matrix(ok, tmp: Path) -> None:
     ok("REQ-RPT-083", len(heads_l) == 2 and len(set(heads_l)) == 2 and len({re.sub(r"<[^>]+>", "", h) for h in heads_l}) == 1, f"a target written exactly like the cut text of a long one is another row with another heading ({heads_l})")
     long_lines = ["a" * 130 + "x", "a" * 130 + "y"]
     workspace("ML3", [], long_lines)
-    shown_lines = re.findall(r'<th scope="row">([^<]*)</th>', request(ctx, "/w/ML3/cobertura", extra=SAME_ORIGIN)[2])
+    shown_lines = re.findall(r'<th scope="row">([^<]*)</th>', request(ctx, "/w/ML3/mapa", extra=SAME_ORIGIN)[2])
     ok("REQ-RPT-076", len(shown_lines) == 2 and len(set(shown_lines)) == 2 and all(len(line) == SHOWN_ASSET_MAX for line in shown_lines), f"two scope lines that start alike are shown with different hashes ({shown_lines})")
     # ---- the pinned script and the style

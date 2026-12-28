@@ -186,3 +186,8 @@ def list_count_of(body: str) -> str:
 
 def tr_of(body: str, n: int) -> str:
     return next(tr for tr in re.findall(r"<tr>.*?</tr>", body, re.S) if f'/f/{n}"' in tr)
+
+
+def asset_states(page: str) -> dict[str, str]:
+    """Each scope line and its coverage state, from the asset table of «Mapa» or «Grafo»."""
+    return dict(re.findall(r'<th scope="row">([^<]+)</th><td><span class="state [^"]*">([^<]*)</span>', page))

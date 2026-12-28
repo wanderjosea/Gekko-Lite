@@ -10,7 +10,9 @@ reason, not the language. Each section leads with its principle; the bullets are
 **A claim is worth what its evidence is worth.** Do not lead with an answer I
 have not tested.
 - Prefer the path that produces an artifact — a command, a payload, a captured
-  response — over the path that produces a confident sentence.
+  response, and whenever possible a visual screenshot (`screenshots/`) for each
+  hypothesis, confirmation, or refutation — over the path that produces a
+  confident sentence.
 - Verify assumptions empirically; an untested "it should work" is a guess wearing
   a fact's clothes.
 

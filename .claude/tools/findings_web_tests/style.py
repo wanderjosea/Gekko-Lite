@@ -1,7 +1,6 @@
 """Page-specific styles, selectors and content policy."""
 from __future__ import annotations
 
-import base64
 import dataclasses
 import hashlib
 import json
@@ -11,15 +10,14 @@ import shutil
 from functools import partial
 from pathlib import Path
 
-from findings import TEMPLATES_DIR, load_templates
+from findings import TEMPLATES_DIR
 from findings_fixtures import selftest_png
 from findings_web import respond
-from findings_web_pkg import chrome as _chrome, core as _core
+from findings_web_pkg import core as _core
 from findings_web_pkg.chrome import (
-    CSS, CSS_MAX_BYTES, KB_CSS, PAGE_JS, PLANTILLAS_CSS, VIEW_CSP, VIEW_CSP_JS, VIEW_CSS,
+    CSS, CSS_MAX_BYTES, PAGE_JS, VIEW_CSP, VIEW_CSP_JS, VIEW_CSS,
 )
-from findings_web_pkg.core import Ctx, ticket
-from findings_web_pkg.plantillas_views import editor_fields
+from findings_web_pkg.core import Ctx
 
 from .browser import browser_request, expected_page_view, page_script_responses
 from .kb_fixture import kb_test_repo
@@ -173,10 +171,6 @@ def selftest_view_css(ok, tmp: Path) -> None:
         assigned |= set(m.split())
     ok("UI", assigned == set(PAGE_JS_CLASS_HOOKS),
        f"spec 062a: the classes assigned by className/classList in PAGE_JS are exactly the table {sorted(PAGE_JS_CLASS_HOOKS)}; found: {sorted(assigned)}")
-    ok("UI", bool(PLANTILLAS_CSS) and PLANTILLAS_CSS not in VIEW_CSS["report"] and PLANTILLAS_CSS in VIEW_CSS["plantillas"] and CSS.endswith(KB_CSS),
-       f"spec 063b (T9): PLANTILLAS_CSS ({len(PLANTILLAS_CSS.encode())} B) vive en la vista `plantillas` y no en `report`, y el trozo KB sigue cerrando el unido (TB2)")
-    ok("REQ-RPT-054", len(VIEW_CSS["plantillas"].encode()) <= CSS_MAX_BYTES,
-       f"la vista `plantillas` servida ({len(VIEW_CSS['plantillas'].encode())} B) queda bajo CSS_MAX_BYTES ({CSS_MAX_BYTES} B)")
     try:
         for theme, bar in (("claro", "abierta"), ("claro", "plegada"), ("oscuro", "abierta"), ("oscuro", "plegada")):
             cookie = f"gekko_tema={theme}; gekko_barra={bar}"
@@ -230,7 +224,7 @@ def selftest_view_css(ok, tmp: Path) -> None:
                 bad_prop.append(f"propio {theme}/{bar} {pr[0]}")
             vista_md = request("/w/V/reporte", "vista=md")
             page_case("reporte vista", vista_md, "report", conecta=rutas_reporte("V", vista_md[2]))
-            for view_page in ("cobertura", "mapa", "grafo", "matriz"):
+            for view_page in ("mapa", "grafo", "matriz"):
                 page_case(view_page, request(f"/w/V/{view_page}"), "analysis")
             page_case("kb", request("/kb"), "kb")
             page_case("kb buscar", request("/kb", "q=Beta"), "kb")
@@ -238,37 +232,6 @@ def selftest_view_css(ok, tmp: Path) -> None:
             page_case("kb agregar", request("/kb/agregar"), "kb")
             agregar = form_with(request("/kb/agregar")[2], "/kb/agregar")["fields"]
             page_case("kb agregar 422", request("/kb/agregar", method="POST", body=urlencode({**agregar, "texto": "   "}).encode()), "kb")
-            ctx_pl63 = dataclasses.replace(ctx, templates=TEMPLATES_DIR)
-            def req_pl63(path, query="", method="GET", body=b"", extra=None):
-                status, headers, answer = respond(method, path, query, {"Host": "127.0.0.1:4321", "Sec-Fetch-Site": "same-origin", "Cookie": cookie, **(extra or {})}, ctx_pl63, body)
-                return status, {k.lower(): v for k, v in headers}, answer.decode("utf-8", "replace")
-            CT63 = {"Content-Type": "application/x-www-form-urlencoded"}
-            ent_pl63, _av63 = load_templates(ctx_pl63.templates)
-            cas_l63 = {k: (v if len(v) > 1 else v[0]) for k, v in editor_fields(ent_pl63["limpio63"].datos).items()}
-            sha_l63 = ent_pl63["limpio63"].sha256
-            page_case("plantillas lista", req_pl63("/plantillas"), "plantillas")  # la lista no llama a ningún fragmento: sin `connect-src`
-            page_case("plantillas editor", req_pl63("/plantillas/editar/limpio63"), "plantillas", conecta=("/plantillas/fragmento/limpio63",))
-            page_case("plantillas crear 422", req_pl63("/plantillas/crear", method="POST",
-                    body=urlencode({"base": "tecnico", "nombre": "Mal_Name", "ficha": ticket(ctx_pl63, "plantilla-crear", "ninguno")}).encode(), extra=CT63), "plantillas")
-            body_imp63 = (b"--x63\r\nContent-Disposition: form-data; name=\"ficha\"\r\n\r\n" + ticket(ctx_pl63, "plantilla-importar", "ninguno").encode()
-                          + b"\r\n--x63\r\nContent-Disposition: form-data; name=\"nombre\"\r\n\r\nsub63v\r\n"
-                          + b"--x63\r\nContent-Disposition: form-data; name=\"archivo\"; filename=\"a.json\"\r\nContent-Type: application/json\r\n\r\n{}\r\n--x63--\r\n")
-            page_case("plantillas importar 422", req_pl63("/plantillas/importar", method="POST", body=body_imp63,
-                    extra={"Content-Type": "multipart/form-data; boundary=x63"}), "plantillas")
-            page_case("plantillas editor 422", req_pl63("/plantillas/editar/limpio63", method="POST",
-                    body=urlencode({**cas_l63, "etiqueta": "@mala", "accion": "guardar", "visto": sha_l63, "ficha": ticket(ctx_pl63, "plantilla", "limpio63", sha_l63)}, doseq=True).encode(), extra=CT63), "plantillas", conecta=("/plantillas/fragmento/limpio63",))
-            page_case("plantillas editor 409", req_pl63("/plantillas/editar/limpio63", method="POST",
-                    body=urlencode({**cas_l63, "accion": "guardar", "visto": "0" * 64, "ficha": ticket(ctx_pl63, "plantilla", "limpio63", "0" * 64)}, doseq=True).encode(), extra=CT63), "plantillas", conecta=("/plantillas/fragmento/limpio63",))
-            st_pv63, hd_pv63, cue_pv63 = req_pl63("/plantillas/editar/prop63")
-            hojas_pv63 = re.findall(r"<style>(.*?)</style>", cue_pv63, re.S)
-            mol63 = _chrome.molde_css(ent_pl63["prop63"].datos["colores"])
-            csp_pv63 = hd_pv63.get("content-security-policy", "")
-            hash_de = lambda css: f"'sha256-{base64.b64encode(hashlib.sha256(css.encode()).digest()).decode()}'"
-            if (st_pv63 != 200 or hojas_pv63 != [VIEW_CSS["plantillas"], mol63] or hash_de(VIEW_CSS["plantillas"]) not in csp_pv63
-                    or hash_de(mol63) not in csp_pv63 or sum(len(h.encode("utf-8")) for h in hojas_pv63) > CSS_MAX_BYTES):
-                bad_prop.append(f"plantillas colores {theme}/{bar} {st_pv63}")
-            fixed_case("404 editor plantilla", req_pl63("/plantillas/editar/tecnico"))
-            fixed_case("405 crear prefijo", req_pl63("/w/nada/plantillas/crear"))
             page_case("reporte ledger roto", request("/w/UNRD/reporte"), "base")
             page_case("reporte linea mala", request("/w/BADL/reporte"), "base")
             fixed_case("405 kb", request("/kb", method="POST", body=b""))

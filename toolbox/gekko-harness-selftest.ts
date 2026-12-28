@@ -1,14 +1,16 @@
+import { resetGuardSingletonForTest } from "./gekko-guard.ts";
 // Casos del arnés contra el handler REAL del guard (auditoría 2026-12): subagentes, runtime de contenedores, escritura sobre
 // el arnés y relectura del scope. Los corre el gate de `gekko-guard.ts` con el mismo `req`/`ok` de la traza REQ.
 // API de Pi y Docker simulados. Resolución de rutas de Pi y archivos temporales reales.
-import { mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { piCoreDir } from "./pi-core-selftest.ts";
 
 import { buildPanelState, runtime } from "./gekko-panel.ts";
-import { absolutePath, parseAgentsCommand } from "./gekko-guard.ts";
+import { checkLocalPath, reviewWorkspace, scopeEntries } from "./gekko-workspace.ts";
+import { absolutePath, execDeps, netRecorder, parseAgentsCommand, pendingKbRead } from "./gekko-guard.ts";
 
 type Handlers = Record<string, (ev: unknown, ctx?: unknown) => unknown>;
 type CommandHandler = (args: string, ctx: unknown) => Promise<void> | void;
@@ -18,7 +20,7 @@ type Mount = (pi: unknown) => void;
 
 export async function runHarnessSelftest(req: (id: string) => void, ok: (c: boolean, m: string) => void, tmp: string, gekkoGuard: Mount): Promise<void> {
   const repo = fileURLToPath(new URL("..", import.meta.url)).replace(/\/$/, "");
-  const watched = ["GEKKO_ALLOW_SUBAGENTS", "GEKKO_ALLOW_SELF_EDIT", "GEKKO_ALLOW_DESTRUCTIVE", "GEKKO_SCOPE", "GEKKO_EXEC", "GEKKO_TOOLBOX", "GEKKO_WORKSPACE_DIR", "GEKKO_WS_ROOT", "GEKKO_PANEL", "GEKKO_PANEL_STATE", "GEKKO_AUDIT"];
+  const watched = ["GEKKO_ALLOW_SUBAGENTS", "GEKKO_ALLOW_SELF_EDIT", "GEKKO_ALLOW_DESTRUCTIVE", "GEKKO_SCOPE", "GEKKO_WORKSPACE", "GEKKO_ONBOARDING_READY", "GEKKO_ONBOARDING_SESSION", "GEKKO_EXEC", "GEKKO_TOOLBOX", "GEKKO_WORKSPACE_DIR", "GEKKO_WS_ROOT", "GEKKO_PANEL", "GEKKO_PANEL_STATE", "GEKKO_AUDIT"];
   const saved = Object.fromEntries(watched.map((k) => [k, process.env[k]]));
   const quiet = console.error; console.error = () => {};
   const scopeFile = `${tmp}/scope-harness.txt`;
@@ -31,7 +33,8 @@ export async function runHarnessSelftest(req: (id: string) => void, ok: (c: bool
   writeScope("192.0.2.10\n");
   const baseEnv: Record<string, string | undefined> = { GEKKO_SCOPE: scopeFile, GEKKO_EXEC: "os", GEKKO_PANEL_STATE: `${tmp}/harness-panel.json`, GEKKO_AUDIT: `${tmp}/harness-decisions.jsonl` };
   for (const k of watched) delete process.env[k];
-  const mount = (env: Record<string, string | undefined> = {}): Mounted => {
+  const mounted: Handlers[] = [];
+  const mount = (env: Record<string, string | undefined> = {}, toolApi = {}): Mounted => {
     const handlers: Handlers = {};
     const commands: Record<string, CommandHandler> = {};
     const applied = { ...baseEnv, ...env };
@@ -41,9 +44,13 @@ export async function runHarnessSelftest(req: (id: string) => void, ok: (c: bool
         on: (n: string, h: never) => { handlers[n] = h; },
         registerCommand(name: string, def: { handler: CommandHandler }) { commands[name] = def.handler; },
         registerShortcut() {},
+        registerFlag() {},
+        getFlag() { return process.env.GEKKO_EXEC === "os"; },
+        ...toolApi,
       });
     }
     finally { for (const k of watched) if (!(k in baseEnv)) delete process.env[k]; for (const [k, v] of Object.entries(baseEnv)) process.env[k] = v!; }
+    mounted.push(handlers);
     return Object.assign(handlers, { commands });
   };
   let n = 0;
@@ -70,6 +77,217 @@ export async function runHarnessSelftest(req: (id: string) => void, ok: (c: bool
   };
 
   try {
+    req("REQ-WS-019");
+    const pending = mount({ GEKKO_EXEC: "pending", GEKKO_ALLOW_SUBAGENTS: "1", GEKKO_ALLOW_SELF_EDIT: "1" });
+    for (const tool of ["bash", "write", "edit", "session_new", "session_read", "coord_mail_send", "Agent"]) {
+      ok(await blocks(pending, tool, { command: "echo sintético", path: join(tmp, "marca") }), `090: pendiente niega ${tool} aunque cambie el entorno tras cargar`);
+    }
+    ok(await blocks(pending, "read", { path: scopeFile }), "090: pendiente niega un archivo regular fuera de KB");
+    ok(await blocks(pending, "read", { path: "kb/../CLAUDE.md" }), "090: pendiente niega rutas que se transforman");
+    ok(!!await pending.user_bash?.({ command: "echo sintético" }, headless), "090: pendiente intercepta user_bash");
+    for (const hook of ["session_before_switch", "session_before_fork"]) {
+      const result = await pending[hook]?.({}, headless) as { cancel?: boolean } | undefined;
+      ok(result?.cancel === true, `090: pendiente impide ${hook}`);
+    }
+    const signal = resolve(tmp, "ready");
+    const pendingEnv = { GEKKO_EXEC: "pending", GEKKO_WORKSPACE: "sintetico", GEKKO_WORKSPACE_DIR: resolve(tmp), GEKKO_ONBOARDING_READY: signal };
+    let tools: string[] = ["bash"];
+    let shutdowns = 0;
+    let selected = false;
+    const pendingCtx = {
+      cwd: repo, mode: "tui", hasUI: true,
+      shutdown: () => { shutdowns++; },
+      ui: { setStatus() {}, select: async () => { selected = true; return "Más tarde"; } },
+    };
+    const startPending = async (h: Mounted) => {
+      process.env.GEKKO_WORKSPACE = pendingEnv.GEKKO_WORKSPACE;
+      process.env.GEKKO_WORKSPACE_DIR = pendingEnv.GEKKO_WORKSPACE_DIR;
+      try { await h.session_start({}, pendingCtx); }
+      finally { delete process.env.GEKKO_WORKSPACE; delete process.env.GEKKO_WORKSPACE_DIR; }
+    };
+    const badSignal = signal + "-bad";
+    const bad = mount({ ...pendingEnv, GEKKO_ONBOARDING_READY: badSignal }, { setActiveTools() {}, getActiveTools: () => tools });
+    await startPending(bad);
+    ok(shutdowns === 1 && !existsSync(badSignal), "090: un conjunto de herramientas incorrecto impide señalar listo");
+    const active = mount(pendingEnv, {
+      setActiveTools: (names: string[]) => { tools = names; },
+      getActiveTools: () => tools,
+    });
+    await startPending(active);
+    ok(existsSync(signal) && readFileSync(signal, "utf8") === "ready\n" && (statSync(signal).mode & 0o777) === 0o600
+      && tools.join(",") === "read" && !selected, "090: señal exclusiva 0600 tras verificar read y antes del diálogo");
+    const pendingPanel = baseEnv.GEKKO_PANEL_STATE!;
+    const published = existsSync(pendingPanel) && JSON.parse(readFileSync(pendingPanel, "utf8"));
+    ok(published && !published.exec && published.bar.workspace === "sintetico" && JSON.stringify(published.cards).includes("pendiente · Alt+W"),
+      "090: panel pendiente sin modo ejecutable ni sondeos del workspace");
+    ok(existsSync(baseEnv.GEKKO_AUDIT!) && readFileSync(baseEnv.GEKKO_AUDIT!, "utf8").includes("Configuración pendiente"),
+      "090: los rechazos del guard pendiente dejan traza");
+    if (existsSync(signal)) {
+      await new Promise<void>((done) => setImmediate(done));
+      ok(selected, "090: la TUI ofrece configurar o posponer después de la señal");
+      ok(!await blocks(active, "read", { path: "kb/README.md" }), "090: la lectura regular bajo KB pasa tras quedar listo");
+      symlinkSync(join(repo, "kb/README.md"), resolve(tmp, "kb-link.md"));
+      ok(await blocks(active, "read", { path: resolve(tmp, "kb-link.md") }), "090: un enlace fuera de KB no pasa");
+      const localKb = join(tmp, "kb");
+      mkdirSync(localKb, { recursive: true });
+      const copy = join(localKb, "copia.md");
+      writeFileSync(copy, "texto de prueba");
+      symlinkSync(scopeFile, join(localKb, "externo.md"));
+      ok(pendingKbRead(localKb, "kb/copia.md", tmp) && !pendingKbRead(localKb, "kb/externo.md", tmp),
+        "090: en la KB se lee un archivo propio y se rechaza un enlace simbólico al exterior");
+      linkSync(copy, join(tmp, "otra-ruta.md"));
+      ok(!pendingKbRead(localKb, "kb/copia.md", tmp), "090: un archivo de la KB con otro enlace físico no se puede leer en pendiente");
+      ok(await blocks(active, "write", { path: "kb/README.md" }), "090: posponer mantiene bloqueada la escritura");
+    }
+    // Un fallo DESPUÉS de aceptar OS (Pi se niega a activar herramientas) debe restaurar también la sesión.
+    const ws = join(tmp, "engagements", "sintetico");
+    mkdirSync(ws, { recursive: true });
+    writeFileSync(join(ws, "scope.txt"), "192.0.2.1\n");
+    writeFileSync(join(ws, "workspace-type"), "CTF 2026-12-25T00:00:00.000Z\n");
+    writeFileSync(join(ws, ".gekko-onboarding"), "b".repeat(32) + "\n");
+    const failedEnv = { ...pendingEnv, GEKKO_ONBOARDING_READY: signal + "-retry", GEKKO_WS_ROOT: tmp, GEKKO_WORKSPACE_DIR: ws, GEKKO_SCOPE: join(ws, "scope.txt") };
+    let openSettings: ((ctx: unknown) => Promise<void>) | undefined;
+    let refuseTools = true;
+    const errors: string[] = [], steps = ["Ejecución", "OS", "Activar", "Confirmar"];
+    const ctx = { ...pendingCtx, isIdle: () => true, hasPendingMessages: () => false, getContextUsage: () => undefined, ui: { ...pendingCtx.ui,
+      setWidget() {}, setFooter() {}, theme: { name: "dark", getFgAnsi: () => "" },
+      select: async (title: string, options: string[]) => {
+        if (title === "Configuración pendiente") return "Más tarde";
+        const step = steps.shift();
+        return step && options.find(o => o.startsWith(step));
+      },
+      notify: (msg: string, level: string) => { if (level === "error") errors.push(msg); },
+    } };
+    const deniedEnv = { ...failedEnv, GEKKO_ONBOARDING_READY: signal + "-no-skip" };
+    let deniedOpen: ((ctx: unknown) => Promise<void>) | undefined;
+    const deniedErrors: string[] = [], deniedSteps = ["Ejecución", "OS", "Activar", "Confirmar"];
+    const deniedActivation = mount(deniedEnv, {
+      setActiveTools: (names: string[]) => { tools = names; }, getActiveTools: () => tools, getFlag: () => false,
+      registerShortcut(key: string, def: { handler: (ctx: unknown) => Promise<void> }) { if (key === "alt+w") deniedOpen = def.handler; },
+    });
+    const deniedCtx = { ...ctx, ui: { ...ctx.ui,
+      select: async (title: string, options: string[]) => {
+        if (title === "Configuración pendiente") return "Más tarde";
+        const step = deniedSteps.shift();
+        return step && options.find(o => o.startsWith(step));
+      },
+      notify: (msg: string, level: string) => { if (level === "error") deniedErrors.push(msg); },
+    } };
+    Object.assign(process.env, deniedEnv);
+    await deniedActivation.session_start({}, deniedCtx);
+    await new Promise<void>((done) => setImmediate(done));
+    await deniedOpen?.(deniedCtx);
+    ok(deniedErrors.some(e => e.includes("dangerously-skip-containment")) && process.env.GEKKO_EXEC === "pending" && !existsSync(join(ws, "exec")),
+      "097: Alt+W no activa OS sin --dangerously-skip-containment y conserva el alta pendiente sin exec");
+    const failedActivation = mount(failedEnv, {
+      setActiveTools: (names: string[]) => { tools = refuseTools && names.includes("write") ? [] : names; },
+      getActiveTools: () => tools, getFlag: () => true,
+      registerShortcut(key: string, def: { handler: (ctx: unknown) => Promise<void> }) { if (key === "alt+w") openSettings = def.handler; },
+    });
+    const recordNet = netRecorder.capture;
+    netRecorder.capture = async () => false;
+    Object.assign(process.env, failedEnv);
+    try {
+      await failedActivation.session_start({}, ctx);
+      await new Promise<void>((done) => setImmediate(done));
+      await openSettings?.({ ...ctx, hasPendingMessages: () => true });
+      ok(steps.length === 4 && !existsSync(join(ws, "exec")), "090: un mensaje pendiente impide iniciar el diálogo y no toca el modo");
+      await openSettings?.(ctx);
+      ok(!steps.length && errors.some(e => e.includes("herramientas")) && tools.join(",") === "read" &&
+        process.env.GEKKO_EXEC === "pending" && !process.env.GEKKO_TOOLBOX && runtime.exec?.state === null &&
+        await blocks(failedActivation, "write", { path: join(tmp, "marca") }),
+        "090: fallo al habilitar herramientas restaura el estado pendiente y mantiene el bloqueo");
+      refuseTools = false;
+      steps.push("Ejecución", "OS", "Activar", "Confirmar");
+      const runBefore = execDeps.run, reportCalls: string[][] = [];
+      execDeps.run = async (_file, args) => { reportCalls.push(args); return { code: 0, out: "http://127.0.0.1:4355/\n", err: "", timedOut: false }; };
+      process.env.GEKKO_REPORT_AFTER_SETUP = "1";
+      try {
+        await openSettings?.(ctx);
+        await new Promise<void>((done) => setImmediate(done));
+        req("REQ-RPT-114");
+        ok(reportCalls.filter((a) => a.at(-1) === "ensure").length === 1 && process.env.GEKKO_REPORT_URL === "http://127.0.0.1:4355/",
+          "RPT-114: activar el alta levanta Reportes una vez y publica su URL");
+        req("REQ-WS-019");
+      } finally { execDeps.run = runBefore; delete process.env.GEKKO_REPORT_AFTER_SETUP; delete process.env.GEKKO_REPORT_URL; }
+      const start = "Workspace sintetico starts pending. Only chat and read access to the repository KB are available until the operator activates it with Alt+W.";
+      const turn = await failedActivation.before_agent_start({}, { getSystemPrompt: () => "base\n" + start }) as { systemPrompt: string };
+      ok(tools.includes("write") && turn?.systemPrompt?.includes("sintetico") && !turn.systemPrompt.includes("starts pending") && turn.systemPrompt.includes("base") && turn.systemPrompt.includes("Gekko HITL operator"),
+        "090: reintentar actualiza las herramientas y sustituye el aviso pendiente en el prompt de Pi");
+      req("REQ-EGR-003");
+      const previousRun = execDeps.run;
+      const filters: string[] = [];
+      let replaceScope = false, locked = false;
+      execDeps.run = async (_file, args) => {
+        if (args[2] === "nft") {
+          filters.push(args[3]);
+          if (replaceScope) {
+            const file = failedEnv.GEKKO_SCOPE;
+            writeFileSync(file + ".copy", readFileSync(file));
+            renameSync(file + ".copy", file);
+            replaceScope = false;
+          } else if (filters.length > 1) {
+            try { reviewWorkspace("sintetico").lock()(); }
+            catch (e) { locked = /proceso|ocupado/.test(String(e)); }
+          }
+        }
+        return { code: 0, out: "", err: "", timedOut: false };
+      };
+      const edit = async (targets: string) => {
+        filters.length = errors.length = 0;
+        steps.push("Objetivos", "Guardar", "Confirmar");
+        await openSettings?.({ ...ctx, ui: { ...ctx.ui, editor: async () => targets } });
+      };
+      try {
+        await edit("192.0.2.2\n192.0.2.3");
+        ok(!errors.length && filters.length === 1 && filters[0].includes("192.0.2.2") && !filters[0].includes("192.0.2.1"),
+          "090: al guardar en OS el lateral recibe la baja antes del siguiente turno");
+        linkSync(join(ws, "exec"), join(ws, "exec-link"));
+        await edit("192.0.2.2\n192.0.2.4");
+        ok(errors.some(e => e.includes("no se pudo guardar") && e.includes("sin enlaces")) && runtime.scope.join(",") === "192.0.2.2" &&
+          filters.length === 1 && filters[0].includes("192.0.2.2") && !/192\.0\.2\.[34]/.test(filters[0]),
+          "090: si falla el cambio de modo, el guard y el lateral conservan las bajas sin aplicar las altas");
+        req("REQ-WS-020");
+        const reopened = readFileSync(failedEnv.GEKKO_SCOPE, "utf8");
+        ok(scopeEntries(reopened).join(",") === "192.0.2.2" && /# \(reemplazado [^)]+\) 192\.0\.2\.3/.test(reopened),
+          "090: tras fallar el guardado, al reabrir persiste la baja y no aparece el alta fallida");
+        unlinkSync(join(ws, "exec-link"));
+        replaceScope = true;
+        await edit("192.0.2.5");
+        const effective = scopeEntries(readFileSync(failedEnv.GEKKO_SCOPE, "utf8"));
+        ok(errors.some(e => e.includes("cambió")) && !effective.length && !runtime.scope.length &&
+          locked && filters.at(-1)?.includes("flush set") && !filters.at(-1)?.includes("192.0.2."),
+          "090: sustituir el inodo durante la aplicación impide el alta y reconcilia disco, memoria y filtro antes de soltar el bloqueo");
+      } finally { execDeps.run = previousRun; }
+      req("REQ-WS-019");
+      const reloadEnv = { ...failedEnv, GEKKO_EXEC: "os", GEKKO_ONBOARDING_SESSION: "1", GEKKO_ONBOARDING_READY: undefined };
+      const reloaded = mount(reloadEnv);
+      process.env.GEKKO_WORKSPACE = failedEnv.GEKKO_WORKSPACE;
+      process.env.GEKKO_WORKSPACE_DIR = ws;
+      const after = await reloaded.before_agent_start({ systemPrompt: start }, {}) as { systemPrompt: string };
+      ok(after?.systemPrompt?.includes("Gekko HITL operator") && !after.systemPrompt.includes("starts pending"),
+        "090: recargar Pi después de activar conserva las instrucciones vigentes");
+    } finally {
+      netRecorder.capture = recordNet;
+      for (const key of Object.keys(failedEnv)) delete process.env[key];
+      Object.assign(process.env, baseEnv);
+    }
+    const guardDir = fileURLToPath(new URL("./guard/", import.meta.url));
+    const guardSrc = [readFileSync(new URL("./gekko-guard.ts", import.meta.url), "utf8"),
+      ...readdirSync(guardDir).sort().map((file) => readFileSync(join(guardDir, file), "utf8"))].join("\n");
+    const shellSrc = readFileSync(new URL("./shell-session.ts", import.meta.url), "utf8");
+    const withOutsideCall = guardSrc.replace('pi.on("tool_call", async (ev: ToolCallEvent, ctx: ExtensionContext) => {', '$& changeToOs();');
+    const { execPathViolations } = await import("./gekko-guard.ts");
+    ok(execPathViolations(withOutsideCall, shellSrc).some((v) => v.includes("changeToOs")),
+      "090: una llamada a cambio de modo desde tool_call sigue fuera de la frontera TUI");
+    const privilegedReset = guardSrc.replace('process.env.GEKKO_EXEC = "pending";', 'process.env.GEKKO_EXEC = "os";');
+    ok(execPathViolations(privilegedReset, shellSrc).some(v => v.includes("GEKKO_EXEC")), "090: el camino de recuperación no puede otorgar OS");
+    const earlyShell = shellSrc.replace('if (process.env.GEKKO_ONBOARDING_READY) throw', 'if (false) throw');
+    ok(execPathViolations(guardSrc, earlyShell).some(v => v.includes("pendiente")), "090: las nuevas sesiones también necesitan completar la activación");
+    const noTuiCheck = guardSrc.replace('if (ctx.mode !== "tui" || !ctx.hasUI || !activeWorkspace()', 'if (!ctx.hasUI || !activeWorkspace()');
+    ok(execPathViolations(noTuiCheck, shellSrc).some((v) => v.includes("Alt+W")),
+      "090: el contrato detecta si Alt+W pierde su guardia TUI");
+
     // ── REQ-BRK-008: las tools de subagentes se niegan salvo que el operador las habilite al lanzar ──
     req("REQ-BRK-008");
     const subagentTools = ["Agent", "SubagentWorkflow", "get_subagent_result", "steer_subagent"];
@@ -86,10 +304,12 @@ export async function runHarnessSelftest(req: (id: string) => void, ok: (c: bool
     delete process.env.GEKKO_ALLOW_SUBAGENTS;
     for (const off of ["0", "", "no", "2", "enabled"]) ok(await blocks(mount({ GEKKO_ALLOW_SUBAGENTS: off }), "Agent", subInput), `SUB: GEKKO_ALLOW_SUBAGENTS=${JSON.stringify(off)} no habilita`);
     for (const on of ["1", "true", "YES"]) {
-      const open = mount({ GEKKO_ALLOW_SUBAGENTS: on });
+      resetGuardSingletonForTest();
+      const open = mount({ GEKKO_EXEC: "os", GEKKO_ALLOW_SUBAGENTS: on });
       ok(!await blocks(open, "Agent", subInput), `SUB: GEKKO_ALLOW_SUBAGENTS=${on} lo habilita el operador`);
     }
-    const open = mount({ GEKKO_ALLOW_SUBAGENTS: "1" });
+    resetGuardSingletonForTest();
+    const open = mount({ GEKKO_EXEC: "os", GEKKO_ALLOW_SUBAGENTS: "1" });
     ok(runtime.subagents === true && JSON.stringify(buildPanelState(runtime, {}, 1)).includes("permitidos, SIN guard"), "SUB: habilitados, el panel lo dice: «permitidos, SIN guard»");
     ok(await blocks(open, "Agent", { ...subInput, prompt: "scan 10.6.6.6" }), "SUB: habilitados, el prompt con una IP fuera de scope se bloquea igual");
     ok(!await bash(open, "echo hola"), "SUB control: bash común sigue pasando");
@@ -174,6 +394,7 @@ export async function runHarnessSelftest(req: (id: string) => void, ok: (c: bool
       ["heredocs", "cat <<A\n".repeat(12000)], ["cd", "cd x;".repeat(20000)], ["destinos", ">a".repeat(30000)], ["asignaciones", "A=b ".repeat(25000) + "ls"],
       ["tee", "tee " + "a ".repeat(50000)], ["sh -c anidado", "sh -c '".repeat(14000)], ["backticks", "`".repeat(100000)], ["parens", "(".repeat(100000)], ["una palabra", "a".repeat(100000)],
       ["líneas vacías (GAP-88)", "\n".repeat(100000)], ["llaves {", "{".repeat(100000)], ["llaves {a,b}", "echo x > " + "{a,b}".repeat(20000)], ["glob *", "*".repeat(100000)], ["glob d?cker", "d?cker ps ".repeat(10000)],
+      ["scripts repetidos (GAP-88)", "bash a.sh; ".repeat(9000)],
       ["here-strings", "ash <<< a;".repeat(9000)], ["tmux new-window", "tmux new-window a;".repeat(5500)], ["$' con \\x", "echo $'" + "\\x41".repeat(20000) + "'"], ["$( con comillas en comillas dobles", "echo \"" + "$(echo ')' \"x\")".repeat(5000)],
       ["$( con case", "echo \"" + "$(case a in a) x;; esac)".repeat(4000)], ["cp -r de 50 000 orígenes", "cp -r " + "a ".repeat(50000)], ["glob */ de 100 kB", "echo x > " + "*/".repeat(50000)],
     ];
@@ -207,9 +428,9 @@ export async function runHarnessSelftest(req: (id: string) => void, ok: (c: bool
     symlinkSync(`${repo}/.pi`, `${tmp}/enlace-a-pi`);
     const protectedPaths = [
       `${repo}/.pi/extensions/plantada.ts`, `${repo}/.pi/SYSTEM.md`, `${repo}/.pi/extensions/nuevo/profundo/x.ts`, `${home}/.pi/agent/extensions/x.ts`, `${home}/.pi/agent/models.json`,
-      "~/.pi/agent/settings.json", `${repo}/toolbox/gekko-guard.ts`, `${repo}/tools/pi-hitl.sh`, `${repo}/.githooks/pre-commit`, `${repo}/.claude/rules/scope.md`,
+      "~/.pi/agent/settings.json", `${repo}/toolbox/gekko-guard.ts`, `${repo}/tools/pi-hitl.sh`, `${repo}/.githooks/pre-commit`, `${repo}/.github/workflows/ci.yml`, `${repo}/tsconfig.json`, `${repo}/.claude/rules/scope.md`,
       `${repo}/.gekko-state/panel.json`, `${repo}/.git/hooks/pre-commit`, `${repo}/CLAUDE.md`, `${repo}/AGENTS.md`, `${repo}/setup.sh`,
-      "toolbox/gekko-guard.ts", ".pi/SYSTEM.md", "./tools/../.githooks/pre-commit", `${repo}/kb/../toolbox/x.ts`, `${tmp}/enlace-a-pi/extensions/x.ts`, `${wsDir}/exec`, `${wsDir}/AUTHORIZATION.md`,
+      "toolbox/gekko-guard.ts", ".pi/SYSTEM.md", "./tools/../.githooks/pre-commit", `${repo}/kb/../toolbox/x.ts`, `${tmp}/enlace-a-pi/extensions/x.ts`, `${wsDir}/exec`, `${wsDir}/.gekko-onboarding`, `${wsDir}/AUTHORIZATION.md`,
     ];
     const { resolveToCwd, resolveReadPath } = await import(pathToFileURL(join(piCoreDir(), "tools/path-utils.js")).href);
     for (const [name, other] of [["@nota", "nota"], ["dos\u3000palabras", "dos palabras"]]) {
@@ -242,7 +463,7 @@ export async function runHarnessSelftest(req: (id: string) => void, ok: (c: bool
     for (const path of writable) ok(!await blocks(h4, "write", { path, content: "x" }), `HW control: write permite ${path.replace(repo, "<repo>").replace(tmp, "<tmp>")}`);
     ok(!await blocks(h4, "read", { path: `${repo}/.pi/settings.json` }), "HW control: leer el arnés sigue permitido");
     const shellDenied = [
-      "echo x > .pi/extensions/p.ts", "echo x >> toolbox/gekko-guard.ts", "echo x>.claude/rules/scope.md", "echo x &> .githooks/pre-commit", "cat a | tee .githooks/pre-commit", "echo x | tee -a CLAUDE.md",
+      "echo x > .pi/extensions/p.ts", "echo x >> toolbox/gekko-guard.ts", "echo x>.claude/rules/scope.md", "echo x &> .githooks/pre-commit", "echo x > .github/workflows/ci.yml", "cat a | tee .github/workflows/ci.yml", "cat a | tee .githooks/pre-commit", "echo x | tee -a CLAUDE.md",
       "cp /tmp/x .pi/SYSTEM.md", "cp -t tools/ /tmp/x", "mv a.ts toolbox/b.ts", "mv toolbox/gekko-guard.ts /tmp/x", "ln -s /tmp/x tools/y", "sed -i s/a/b/ AGENTS.md", "sudo install -m755 x setup.sh",
       `echo x > ${repo}/.gekko-state/panel.json`, "echo x > ~/.pi/agent/extensions/x.ts", `echo x > ${wsDir}/exec`, "echo x > $HOME/.pi/agent/settings.json", "echo a; echo x > .git/hooks/pre-commit",
     ];
@@ -263,7 +484,7 @@ export async function runHarnessSelftest(req: (id: string) => void, ok: (c: bool
     const wsRoot = `${tmp}/ws-root-039`;
     mkdirSync(`${wsRoot}/engagements/alfa`, { recursive: true });
     const hNet = mount({ GEKKO_WS_ROOT: wsRoot, GEKKO_WORKSPACE_DIR: `${wsRoot}/engagements/alfa` });
-    for (const path of [`${repo}/.gekko-state/net.alfa.jsonl`, `${wsRoot}/.gekko-state/net.alfa.jsonl`, `${wsRoot}/engagements/alfa/../../.gekko-state/net.alfa.jsonl`, ".gekko-state/net.alfa.jsonl"]) {
+    for (const path of [`${repo}/.gekko-state/net.alfa.jsonl`, `${wsRoot}/.gekko-state/net.alfa.jsonl`, `${wsRoot}/.gekko-state/provider-notice/alfa.json`, `${wsRoot}/engagements/alfa/../../.gekko-state/net.alfa.jsonl`, ".gekko-state/net.alfa.jsonl"]) {
       for (const tool of ["write", "edit"]) ok(await blocks(hNet, tool, { path, content: "x" }), `HW (spec 039): ${tool} niega el registro de red ${path.replace(repo, "<repo>").replace(tmp, "<tmp>")}`);
     }
     for (const command of [`echo '{}' > ${wsRoot}/.gekko-state/net.alfa.jsonl`, `echo x >> ${wsRoot}/.gekko-state/net.alfa.jsonl`, `echo x | tee -a ${wsRoot}/.gekko-state/net.alfa.jsonl`,
@@ -379,7 +600,7 @@ export async function runHarnessSelftest(req: (id: string) => void, ok: (c: bool
       `echo toolbox > ${root}/beta/exec`, `echo x > ${root}/beta/AUTHORIZATION.md`, `echo 0.0.0.0/0 > ${root}/beta/scope.txt`, `echo toolbox > ${root}/alfa/exec`,
     ];
     for (const command of harnessDeniedAgain) ok(await bash(h5, command), `HW (2.ª revisión): bash niega ${JSON.stringify(command)}`);
-    for (const path of ["~/.bashrc.d/z.sh", "~/.config/environment.d/g.conf", "~/.ssh/rc", `${root}/beta/exec`, `${root}/beta/AUTHORIZATION.md`, `${root}/beta/scope.txt`, `${root}/alfa/exec`]) {
+    for (const path of ["~/.bashrc.d/z.sh", "~/.config/environment.d/g.conf", "~/.ssh/rc", `${root}/beta/exec`, `${root}/beta/.gekko-onboarding`, `${root}/engagements/beta/.gekko-onboarding`, `${root}/beta/AUTHORIZATION.md`, `${root}/beta/scope.txt`, `${root}/alfa/exec`]) {
       for (const tool of ["write", "edit"]) ok(await blocks(h5, tool, { path, content: "x" }), `HW (2.ª revisión): ${tool} niega ${path.replace(root, "<ws-root>")}`);
     }
     const harnessAllowedAgain = [
@@ -414,24 +635,58 @@ export async function runHarnessSelftest(req: (id: string) => void, ok: (c: bool
     // ── REQ-OP-006: el modelo no invoca ni escribe las herramientas de acceso del operador desde el host ──
     req("REQ-OP-006");
     const opBlocked = [
-      "./tools/gekko-op.sh shell alfa", "tools/gekko-op.sh socks alfa", "bash tools/gekko-op.sh shell alfa",
+      "./tools/gekko-op.sh shell alfa", "tools/gekko-op.sh socks alfa", "tools/gekko-op.sh forward alfa 1445:host.example:445",
+      "tools/gekko-op.sh browser alfa https://host.example/", "bash tools/gekko-op.sh shell alfa",
       "sh -c './tools/gekko-op.sh shell alfa'", "source tools/gekko-op.sh", "sudo tools/gekko-op.sh stop alfa",
-      "python3 tools/gekko-op-socks.py --op-id a --sock-dir /tmp", "python3 -I ./tools/gekko-op-socks.py selftest",
-      "./tools/gekko-op-socks.py --op-id a --sock-dir /tmp",
+      "bash tools/gekko-op-bin.sh /tmp/op-bin selftest", "./tools/gekko-op-bin.sh /tmp/op-bin --build-id",
+      "./.gekko-state/op-bin/gekko-op --build-id", "env ./.gekko-state/op-bin/gekko-op selftest",
+      "go run ./tools/gekko-op-go/...", "go -C tools/gekko-op-go build", "cd tools/gekko-op-go && go run .",
+      "cp -r tools/gekko-op-go /tmp/x",
+      "cd tools/gekko-op-g* && go run .", "go -C tools/gekko-op-g* run .", "pushd tools/*-go", "cp -r tools/gekko-op-g* /tmp/x",
       "node --experimental-strip-types toolbox/gekko-workspace.ts op alfa", "node toolbox/gekko-workspace.ts toolbox alfa",
       "node toolbox/gekko-workspace.ts new x --exec toolbox --egress internet", "node toolbox/gekko-workspace.ts pick",
+      "node toolbox/gekko-workspace.ts launch-prepare --workspace alfa",
+      "GEKKO_EGRESS_SCOPE=0.0.0.0/0 node toolbox/gekko-workspace.ts launch-prepare --workspace alfa",
       "node --experimental-strip-types toolbox/gekko-workspace.ts {op,alfa}", "node toolbox/gekko-work*.ts op alfa",
       "cp tools/gekko-op.sh /tmp/o.sh", "cp tools/gekko-op*.sh /tmp/o.sh", "cp toolbox/gekko-workspace.ts /tmp/w.ts",
-      "rsync tools/gekko-op.sh /tmp/o.sh", "ln -s tools/gekko-op-socks.py /tmp/s.py", "install tools/gekko-op.sh /tmp/o",
+      "rsync tools/gekko-op.sh /tmp/o.sh", "ln -s tools/gekko-op-bin.sh /tmp/b.sh", "install tools/gekko-op.sh /tmp/o",
       "./tools/gekko-op.{sh,bak} shell alfa", "./tools/gekko-op*.sh shell alfa", "./tools/*op.* shell alfa",
       "bash < tools/gekko-op.sh",
+      "./tools/gekko-endpoint.sh status alfa", "node toolbox/gekko-endpoint-cli.ts list", "python3 tools/setup_profile.py parse-env x",
+      "python3 tools/setup_onboarding.py status", "cp tools/gekko-endpoint.sh /tmp/endpoint.sh",
+      "ln -s toolbox/gekko-endpoint-cli.ts /tmp/endpoint.ts", "cp tools/setup_profile.py /tmp/profile.py",
     ];
     for (const cmd of opBlocked) ok(await blocks(h5, "bash", { command: cmd }), `OP-006: bash bloquea ${JSON.stringify(cmd)}`);
+    ok(!await blocks(h5, "bash", { command: `cd ${root}/alfa && bash setup.sh` }), "OP-006 control: un setup.sh de PoC dentro del workspace no se confunde con el setup del operador");
     ok(await blocks(h5, "session_new", { name: "op", command: "bash tools/gekko-op.sh shell alfa" }), "OP-006: session_new bloquea tools/gekko-op.sh");
-    ok(await blocks(h5, "write", { path: "tools/gekko-op.sh", content: "x" }) && await blocks(h5, "edit", { path: "tools/gekko-op-socks.py", oldText: "a", newText: "b" }), "OP-006: write/edit sobre tools/gekko-op* siguen bloqueados (REQ-BRK-010)");
-    for (const okCmd of ["cat tools/gekko-op.sh", "head -n 5 tools/gekko-op-socks.py", "node toolbox/gekko-workspace.ts mode alfa"])
+    ok(await blocks(h5, "write", { path: "tools/gekko-op.sh", content: "x" }) && await blocks(h5, "edit", { path: "tools/gekko-op-go/main.go", oldText: "a", newText: "b" }), "OP-006: write/edit sobre tools/gekko-op* siguen bloqueados (REQ-BRK-010)");
+    for (const okCmd of ["cat tools/gekko-op.sh", "cat tools/gekko-op-bin.sh", "grep package tools/gekko-op-go/main.go", "head -n 5 tools/gekko-op-go/main.go", "node toolbox/gekko-workspace.ts mode alfa"])
       ok(!await blocks(h5, "bash", { command: okCmd }), `OP-006 control: bash deja pasar lectura/consulta benigna ${JSON.stringify(okCmd)}`);
     ok(!await blocks(h5, "session_send", { name: "s", input: "echo tools/gekko-op.sh\n" }), "OP-006 control: session_send no se bloquea");
+
+    req("REQ-WS-025");
+    const localOpts = { wsDir: `${root}/alfa`, repoRoot: repo, allowSelfEdit: false, skipContainment: false };
+    for (const sensitive of [join(repo, ".gekko-state", "env"), join(repo, ".gekko-state", "pi-hitl.env"), join(homedir(), ".pi", "agent", "models.json")]) {
+      ok(checkLocalPath("read", sensitive, `${root}/alfa`, localOpts).ok === false
+        && checkLocalPath("write", sensitive, `${root}/alfa`, localOpts).ok === false,
+      `099-AC7: lectura/escritura local bloqueada para ${sensitive}`);
+    }
+
+    // ── REQ-OP-009: paridad estructural de la frontera de operador ──
+    req("REQ-OP-009");
+    const operatorSource = readFileSync(join(repo, "toolbox/guard/operator-tools.ts"), "utf8");
+    const harnessSource = readFileSync(join(repo, "toolbox/guard/harness.ts"), "utf8");
+    const boundary = readFileSync(join(repo, ".githooks/trust-boundary.txt"), "utf8");
+    const living = readFileSync(join(repo, "specs/SECURITY-GUARDRAILS-SPEC.md"), "utf8");
+    const boundaryLines = boundary.split("\n");
+    for (const file of ["tools/gekko-op.sh", "tools/gekko-op-bin.sh"])
+      ok(boundaryLines.includes(file) && living.includes(`- \`${file}\``), `OP-009: ${file} permanece en trust-boundary y §1`);
+    ok(boundaryLines.includes("tools/gekko-op-go/*") && living.includes("tools/gekko-op-go/*"), "OP-009: tools/gekko-op-go/* está en trust-boundary y §1");
+    const goEntries = readdirSync(join(repo, "tools/gekko-op-go"), { withFileTypes: true });
+    ok(goEntries.length > 0 && goEntries.every((e) => e.isFile() && (boundaryLines.includes("tools/gekko-op-go/*") || boundaryLines.includes(`tools/gekko-op-go/${e.name}`))),
+      "OP-009: todo archivo bajo tools/gekko-op-go es plano y está cubierto en trust-boundary");
+    ok(operatorSource.includes('"gekko-op.sh"') && operatorSource.includes('"gekko-op-bin.sh"') && operatorSource.includes('"gekko-op"') && harnessSource.includes('"tools"'),
+      "OP-009: operatorToolBlock conserva todos los basenames y harnessPaths protege tools/");
 
     // ── REQ-SCP-004: el scope que queda vigente es el que el operador vio en el diálogo ──
     req("REQ-SCP-004");
@@ -440,7 +695,9 @@ export async function runHarnessSelftest(req: (id: string) => void, ok: (c: bool
     const ui = { hasUI: true, cwd: repo, getContextUsage: () => undefined, model: { id: "selftest" },
       ui: { confirm: async (_t: string, m: string) => { dialogs.push(m); return onConfirm(); }, setWidget() {}, setStatus() {}, notify() {}, setFooter() {}, theme: { name: "dark", getFgAnsi: () => "" } } };
     writeScope("192.0.2.10\n");
-    const hs = mount();
+    const hs = mount({}, {
+      registerShortcut(key: string, def: { handler: (ctx: unknown) => Promise<void> }) { if (key === "alt+w") openSettings = def.handler; },
+    });
     let q = 0;
     const reaches = (host: string) => blocks(hs, "bash", { command: `curl http://${host}/?q=${++q}` }, ui).then((b) => !b);
     ok(!await reaches("203.0.113.9"), "SCP-004 control: antes de cualquier cambio un host ajeno se bloquea");
@@ -471,12 +728,12 @@ export async function runHarnessSelftest(req: (id: string) => void, ok: (c: bool
     ok(await reaches("192.0.2.20"), "SCP-004 control: 192.0.2.20 quedó aprobado antes de la edición mixta");
     writeScope("192.0.2.10\n198.51.100.99\n");
     onConfirm = () => false;
-    const { execDeps } = await import("./gekko-guard.ts"); // el filtro de salida del lateral recibe lo mismo que quedó vigente
-    const savedRun = execDeps.run, pushed: string[] = [];
+    const savedRun = execDeps.run, savedCapture = netRecorder.capture, pushed: string[] = [];
+    netRecorder.capture = async () => false; // la captura del registro de red (spec 039) se prueba en el selftest del guard
     execDeps.run = async (_file, args) => { pushed.push(args.join(" ")); return { code: 0, out: "", err: "", timedOut: false }; };
     process.env.GEKKO_WORKSPACE = "alfa"; process.env.GEKKO_WORKSPACE_DIR = wsDir;
     try { await blocks(hs, "bash", { command: "ls" }, ui); }
-    finally { execDeps.run = savedRun; delete process.env.GEKKO_WORKSPACE; delete process.env.GEKKO_WORKSPACE_DIR; }
+    finally { execDeps.run = savedRun; netRecorder.capture = savedCapture; delete process.env.GEKKO_WORKSPACE; delete process.env.GEKKO_WORKSPACE_DIR; }
     ok(pushed.length > 0 && pushed.every((c) => c.includes("192.0.2.10") && !c.includes("192.0.2.20") && !c.includes("198.51.100.99")), "SCP-004: el filtro de salida recibe la misma intersección (192.0.2.10 sin la baja ni lo rechazado)");
     ok(!await reaches("192.0.2.20"), "SCP-004: rechazada la ampliación de una edición mixta, la baja de 192.0.2.20 se aplica igual");
     ok(!await reaches("198.51.100.99") && await reaches("192.0.2.10"), "SCP-004: lo rechazado no entra y lo que sigue en el archivo sigue vigente");
@@ -496,8 +753,17 @@ export async function runHarnessSelftest(req: (id: string) => void, ok: (c: bool
     onConfirm = () => false;
     await blocks(hs, "bash", { command: "ls" }, ui);
     ok(pairsAre([["192.0.2.10", "a.ejemplo.com"]]), "SCP-004 + 034: rechazada la ampliación quedan los nombres del último texto aprobado menos los de la IP quitada: ni la etiqueta nueva ni la de lo rechazado");
+    Object.assign(process.env, { GEKKO_WS_ROOT: tmp, GEKKO_WORKSPACE: "faltante", GEKKO_WORKSPACE_DIR: join(tmp, "engagements", "faltante") });
+    try {
+      await openSettings?.({ ...ui, mode: "tui", isIdle: () => true, hasPendingMessages: () => false });
+      ok(runtime.scope.join(",") === "192.0.2.10" && pairsAre([["192.0.2.10", "a.ejemplo.com"]]),
+        "090: fallar al abrir Alt+W tras rechazar una ampliación no repone la baja ni sus nombres");
+    } finally {
+      delete process.env.GEKKO_WS_ROOT; delete process.env.GEKKO_WORKSPACE; delete process.env.GEKKO_WORKSPACE_DIR;
+    }
     mount();
   } finally {
+    for (const handlers of mounted) await handlers.session_shutdown?.({ reason: "quit" });
     console.error = quiet;
     for (const k of watched) if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
   }

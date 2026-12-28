@@ -1,6 +1,6 @@
 // Spec 073A / 073B — Extensión de coordinación multimodelo y buzón en Pi.
 // Cero dependencias runtime externas: sólo `import type` de Pi/TypeBox, built-ins de Node,
-// ./gekko-workspace.ts y la función pura formatCoordInboxBatch de ./gekko-guard.ts.
+// ./gekko-workspace.ts y la función pura formatCoordInboxBatch de ./guard/coord-format.ts.
 // Registra exactamente 7 tools (6 de tablero + coord_mail_send, sin identidad por argumento)
 // y el comando /gekko-coord (sólo TUI). Nunca toca modo/egress/alcance/autorizaciones.
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -11,8 +11,9 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { formatCoordInboxBatch } from "./gekko-guard.ts";
-import { COORD_NAME_RE, resolvePythonBin } from "./gekko-workspace.ts";
+import { formatCoordInboxBatch } from "./guard/coord-format.ts";
+import { COORD_MIGRATION_HINT, COORD_NAME_RE, resolvePythonBin } from "./gekko-workspace.ts";
+import { t } from "./panel/i18n.ts";
 
 export type CoordReply = Record<string, unknown>;
 export type CoordRunner = (args: string[]) => Promise<CoordReply>;
@@ -301,8 +302,9 @@ function reconstructMessages(
 }
 
 export function createGekkoCoord(deps: CoordDeps = {}) {
-  const repoRoot = deps.repoRoot ?? defaultRepoRoot();
-  const runCoord = deps.runCoord ?? defaultRunCoord(repoRoot);
+  const codeRoot = deps.repoRoot ?? defaultRepoRoot();
+  const repoRoot = deps.repoRoot ?? (process.env.GEKKO_WS_ROOT || codeRoot);
+  const runCoord = deps.runCoord ?? defaultRunCoord(codeRoot);
   const getStateFile = deps.stateFile ?? (() => process.env.GEKKO_COORD_STATE);
   const getModelsFile = deps.modelsFile ?? defaultModelsFile;
   const getLlmUrl = deps.llmUrl ?? (() => process.env.GEKKO_LLM_URL ?? "");
@@ -312,6 +314,7 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
   return function gekkoCoord(pi: ExtensionAPI) {
     let timer: ReturnType<typeof setInterval> | null = null;
     let expiredNotified = false;
+    const degradedNotices = new Set<string>();
     let lastCtx: ExtensionContext | null = null;
     let activeTurnIndex = 0;
     let knownSessionId: string | null = null;
@@ -331,7 +334,7 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
       expiredNotified = true;
       notify(
         ctx,
-        "GEKKO: la sesión de coordinación expiró (session_expired); usá /gekko-coord replace-session en la TUI para abrir una nueva identidad",
+        t("GEKKO: la sesión de coordinación expiró (session_expired); usá /gekko-coord replace-session en la TUI para abrir una nueva identidad"),
         "warning",
       );
     };
@@ -339,7 +342,7 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
     const updateProviderNotice = (ctx: ExtensionContext | null, modelId: string, others: string[]) => {
       if (others.length > 0) {
         const cur = stripCtrl(modelId, 128) || "?";
-        const msg = `GEKKO: Provider con otro modelo activo (${others.join(", ")}; esta sesión usa ${cur}) — posible recarga en el servidor`;
+        const msg = t("GEKKO: Provider con otro modelo activo ({others}; esta sesión usa {current}) — posible recarga en el servidor", { others: others.join(", "), current: cur });
         setCoordStatus(ctx, `Provider: ${others.join(", ")} + ${cur}`);
         notify(ctx, msg, "warning");
       } else {
@@ -369,10 +372,10 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
         const shortTok = tok.slice(0, 8);
         if (entry.identityUnverifiable) {
           unreconciledClaims.delete(tok);
-          const kindLabel = entry.origin === "claim" ? "reclamo" : "confirmación";
+          const kindLabel = entry.origin === "claim" ? t("reclamo") : t("confirmación");
           notify(
             ctx,
-            `GEKKO: buzón no pudo acreditar el desenlace de ${kindLabel} (claim ${shortTok}): la identidad o sus registros fueron reemplazados/purgados antes de reconciliar; el resultado permanece desconocido y no habrá reentrega automática`,
+            t("GEKKO: buzón no pudo acreditar el desenlace de {kind} (claim {claim}): la identidad o sus registros fueron reemplazados/purgados antes de reconciliar; el resultado permanece desconocido y no habrá reentrega automática", { kind: kindLabel, claim: shortTok }),
             "warning",
           );
           continue;
@@ -391,27 +394,27 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
           if (status !== "completed" && status !== "uncertain" && status !== "not_found" && status !== "unknown") continue;
           unreconciledClaims.delete(tok);
           if (status === "unknown") {
-            const kindLabel = entry.origin === "claim" ? "reclamo" : "confirmación";
+            const kindLabel = entry.origin === "claim" ? t("reclamo") : t("confirmación");
             notify(
               ctx,
-              `GEKKO: buzón no pudo acreditar el desenlace de ${kindLabel} (claim ${shortTok}): no se conserva el registro de la sesión original en PostgreSQL; el resultado permanece desconocido y no habrá reentrega automática`,
+              t("GEKKO: buzón no pudo acreditar el desenlace de {kind} (claim {claim}): no se conserva el registro de la sesión original en PostgreSQL; el resultado permanece desconocido y no habrá reentrega automática", { kind: kindLabel, claim: shortTok }),
               "warning",
             );
           } else if (entry.origin === "claim") {
             if (status === "not_found") {
-              notify(ctx, `GEKKO: buzón reconcilió reclamo indeterminado (claim ${shortTok}: sin evidencia persistida en PostgreSQL; los mensajes no fueron reclamados por ese token)`, "info");
+              notify(ctx, t("GEKKO: buzón reconcilió reclamo indeterminado (claim {claim}: sin evidencia persistida en PostgreSQL; los mensajes no fueron reclamados por ese token)", { claim: shortTok }), "info");
             } else if (status === "uncertain") {
-              notify(ctx, `GEKKO: buzón reconcilió reclamo indeterminado (claim ${shortTok}: entrega reclamada persistida sin turno completado; marcada incierta y sin reentrega automática)`, "warning");
+              notify(ctx, t("GEKKO: buzón reconcilió reclamo indeterminado (claim {claim}: entrega reclamada persistida sin turno completado; marcada incierta y sin reentrega automática)", { claim: shortTok }), "warning");
             } else {
-              notify(ctx, `GEKKO: buzón reconcilió reclamo indeterminado (claim ${shortTok}: entrega confirmada en PostgreSQL)`, "info");
+              notify(ctx, t("GEKKO: buzón reconcilió reclamo indeterminado (claim {claim}: entrega confirmada en PostgreSQL)", { claim: shortTok }), "info");
             }
           } else {
             if (status === "completed") {
-              notify(ctx, `GEKKO: buzón reconcilió confirmación previa en PostgreSQL (claim ${shortTok}: turno completado)`, "info");
+              notify(ctx, t("GEKKO: buzón reconcilió confirmación previa en PostgreSQL (claim {claim}: turno completado)", { claim: shortTok }), "info");
             } else if (status === "uncertain") {
-              notify(ctx, `GEKKO: buzón reconcilió entrega incierta en PostgreSQL (claim ${shortTok}: turn_completed_at permanece sin registrar; sin reentrega automática)`, "warning");
+              notify(ctx, t("GEKKO: buzón reconcilió entrega incierta en PostgreSQL (claim {claim}: turn_completed_at permanece sin registrar; sin reentrega automática)", { claim: shortTok }), "warning");
             } else {
-              notify(ctx, `GEKKO: buzón reconcilió confirmación indeterminada (claim ${shortTok}: sin evidencia persistida para ese claim_token en PostgreSQL; sin reentrega automática)`, "warning");
+              notify(ctx, t("GEKKO: buzón reconcilió confirmación indeterminada (claim {claim}: sin evidencia persistida para ese claim_token en PostgreSQL; sin reentrega automática)", { claim: shortTok }), "warning");
             }
           }
         } else if (reply.code === "session_expired") {
@@ -456,6 +459,7 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
     pi.on("session_start", async (_ev, ctx) => {
       lastCtx = ctx;
       expiredNotified = false;
+      degradedNotices.clear();
       activeTurnIndex = 0;
       knownSessionId = readSessionIdFromStateFile(getStateFile());
       inFlightClaim = null;
@@ -471,7 +475,7 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
         inFlightClaim = null;
         notify(
           ctx,
-          `GEKKO: entrega incierta del buzón en turno previo interrumpido (claim ${orphan.claimToken.slice(0, 8)}); no habrá reentrega automática`,
+          t("GEKKO: entrega incierta del buzón en turno previo interrumpido (claim {claim}); no habrá reentrega automática", { claim: orphan.claimToken.slice(0, 8) }),
           "warning",
         );
         if (sf) {
@@ -503,9 +507,18 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
         if (reply.committed === false) {
           if (reply.code === "session_expired") {
             handleExpired(ctx);
-            notify(ctx, "GEKKO: buzón no disponible en este turno (session_expired); los mensajes pendientes no se reclaman", "warning");
+            notify(ctx, t("GEKKO: buzón no disponible en este turno (session_expired); los mensajes pendientes no se reclaman"), "warning");
+          } else if (reply.code === "coord_degraded") {
+            const reason = safeToken(reply.reason, "coord_degraded");
+            if (ctx.hasUI && !degradedNotices.has(reason)) {
+              degradedNotices.add(reason);
+              const hint = reason === "migration_pending"
+                ? t(COORD_MIGRATION_HINT)
+                : t("Revisá /gekko-coord status.");
+              notify(ctx, t("GEKKO: buzón no disponible ({reason}). {hint} Los mensajes quedan pendientes.", { reason, hint }), "warning");
+            }
           } else if (reply.code !== "not_configured") {
-            notify(ctx, `GEKKO: buzón no disponible al iniciar turno (${safeToken(reply.code, "unavailable")}); los mensajes pendientes se conservan sin reclamar`, "warning");
+            notify(ctx, t("GEKKO: buzón no disponible al iniciar turno ({code}); los mensajes pendientes se conservan sin reclamar", { code: safeToken(reply.code, "unavailable") }), "warning");
           }
         } else {
           if (reply.code === "session_expired") handleExpired(ctx);
@@ -516,7 +529,7 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
           });
           notify(
             ctx,
-            `GEKKO: entrega incierta del buzón — resultado indeterminado al reclamar mensajes (claim ${claimToken.slice(0, 8)}); no habrá reentrega automática`,
+            t("GEKKO: entrega incierta del buzón — resultado indeterminado al reclamar mensajes (claim {claim}); no habrá reentrega automática", { claim: claimToken.slice(0, 8) }),
             "warning",
           );
           await callCoord(["mail-uncertain", "--root", repoRoot, "--state-file", sf, "--claim-token", claimToken]);
@@ -529,7 +542,7 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
         await callCoord(["mail-uncertain", "--root", repoRoot, "--state-file", sf, "--claim-token", claimToken]);
         notify(
           ctx,
-          `GEKKO: entrega incierta del buzón — lote retenido por formato inválido (claim ${claimToken.slice(0, 8)}); sin reentrega automática`,
+          t("GEKKO: entrega incierta del buzón — lote retenido por formato inválido (claim {claim}); sin reentrega automática", { claim: claimToken.slice(0, 8) }),
           "warning",
         );
         inFlightClaim = null;
@@ -538,7 +551,7 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
       if (formatted.priorUncertainCount > 0) {
         notify(
           ctx,
-          `GEKKO: buzón detectó ${formatted.priorUncertainCount} entrega(s) previa(s) con procesamiento incierto; no se reentregarán automáticamente`,
+          t("GEKKO: buzón detectó {count} entrega(s) previa(s) con procesamiento incierto; no se reentregarán automáticamente", { count: formatted.priorUncertainCount }),
           "warning",
         );
         await callCoord(["mail-uncertain", "--root", repoRoot, "--state-file", sf, "--prior", "--exclude-claim-token", claimToken]);
@@ -577,7 +590,7 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
         await callCoord(["mail-uncertain", "--root", repoRoot, "--state-file", sf, "--claim-token", claimToken]);
         notify(
           ctx,
-          `GEKKO: entrega incierta del buzón — fallo al incorporar el lote en el contexto del turno (claim ${claimToken.slice(0, 8)}); sin reentrega automática`,
+          t("GEKKO: entrega incierta del buzón — fallo al incorporar el lote en el contexto del turno (claim {claim}); sin reentrega automática", { claim: claimToken.slice(0, 8) }),
           "warning",
         );
         return returnHistoricalOnly();
@@ -596,7 +609,7 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
       if (!current.incorporated || current.turnIndex !== evTurnIndex || !stagedOnBranch || evOutcome !== "completed") {
         notify(
           ctx,
-          `GEKKO: entrega incierta del buzón — el turno no completó el procesamiento del lote reclamado (claim ${current.claimToken.slice(0, 8)}, outcome=${safeToken(evOutcome, "unknown")}); sin reentrega automática`,
+          t("GEKKO: entrega incierta del buzón — el turno no completó el procesamiento del lote reclamado (claim {claim}, outcome={outcome}); sin reentrega automática", { claim: current.claimToken.slice(0, 8), outcome: safeToken(evOutcome, "unknown") }),
           "warning",
         );
         if (sf) {
@@ -616,7 +629,7 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
       if (ack.committed === false) {
         notify(
           ctx,
-          `GEKKO: fallo confirmado antes del commit al registrar fin de turno del buzón (claim ${shortTok}, ${safeToken(ack.code, "unavailable")}); la entrega queda incierta en PostgreSQL y no habrá reentrega automática`,
+          t("GEKKO: fallo confirmado antes del commit al registrar fin de turno del buzón (claim {claim}, {code}); la entrega queda incierta en PostgreSQL y no habrá reentrega automática", { claim: shortTok, code: safeToken(ack.code, "unavailable") }),
           "warning",
         );
         if (sf) {
@@ -631,7 +644,7 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
       });
       notify(
         ctx,
-        `GEKKO: resultado indeterminado al confirmar fin de turno del buzón (claim ${shortTok}); se desconoce si PostgreSQL persistió turn_completed_at, se reconciliará por claim_token y no habrá reentrega automática`,
+        t("GEKKO: resultado indeterminado al confirmar fin de turno del buzón (claim {claim}); se desconoce si PostgreSQL persistió turn_completed_at, se reconciliará por claim_token y no habrá reentrega automática", { claim: shortTok }),
         "warning",
       );
     });
@@ -673,7 +686,7 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
         const sf = getStateFile();
         notify(
           activeCtx,
-          `GEKKO: entrega incierta del buzón al cerrar la sesión con reclamo en vuelo (claim ${orphan.claimToken.slice(0, 8)}); sin reentrega automática`,
+          t("GEKKO: entrega incierta del buzón al cerrar la sesión con reclamo en vuelo (claim {claim}); sin reentrega automática", { claim: orphan.claimToken.slice(0, 8) }),
           "warning",
         );
         if (sf) {
@@ -866,16 +879,16 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
     });
 
     pi.registerCommand("gekko-coord", {
-      description: "Administración de coordinación del operador (status | cancel <T-NNNN> | purge | replace-session [nombre])",
+      description: t("Administración de coordinación del operador (status | cancel <T-NNNN> | purge | replace-session [nombre])"),
       async handler(rawArgs: string, ctx: ExtensionCommandContext) {
         lastCtx = ctx;
         if (ctx.mode !== "tui") {
-          if (ctx.hasUI) ctx.ui.notify("GEKKO: /gekko-coord sólo funciona en la TUI de Pi: la administración del tablero es del operador", "warning");
+          if (ctx.hasUI) ctx.ui.notify(t("GEKKO: /gekko-coord sólo funciona en la TUI de Pi: la administración del tablero es del operador"), "warning");
           return;
         }
         const sf = getStateFile();
         if (!sf) {
-          notify(ctx, "GEKKO: coordinación no configurada en esta sesión", "warning");
+          notify(ctx, t("GEKKO: coordinación no configurada en esta sesión"), "warning");
           return;
         }
         const trimmed = (rawArgs ?? "").trim();
@@ -899,17 +912,17 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
               : null;
           const liveCount = Array.isArray(reply.live_sessions) ? reply.live_sessions.length : undefined;
           const summary = [
-            `estado=${safeToken(sess?.state)}`,
-            sess?.session_name ? `sesion=${safeToken(sess.session_name)}` : "",
-            liveCount !== undefined ? `vivas=${liveCount}` : "",
-            typeof counts?.pendiente === "number" ? `pendientes=${counts.pendiente}` : "",
-            typeof counts?.en_curso === "number" ? `en_curso=${counts.en_curso}` : "",
-            typeof counts?.terminada === "number" ? `terminadas=${counts.terminada}` : "",
-            typeof counts?.cancelada === "number" ? `canceladas=${counts.cancelada}` : "",
-            typeof reply.pending_deliveries === "number" ? `buzon_pendientes=${reply.pending_deliveries}` : "",
-            typeof reply.uncertain_deliveries === "number" ? `buzon_inciertas=${reply.uncertain_deliveries}` : "",
-            typeof reply.unnotified_uncertain === "number" ? `inciertas_sin_notificar=${reply.unnotified_uncertain}` : "",
-            sess?.reason ? `motivo=${safeToken(sess.reason)}` : "",
+            t("estado={value}", { value: safeToken(sess?.state) }),
+            sess?.session_name ? t("sesion={value}", { value: safeToken(sess.session_name) }) : "",
+            liveCount !== undefined ? t("vivas={value}", { value: liveCount }) : "",
+            typeof counts?.pendiente === "number" ? t("pendientes={value}", { value: counts.pendiente }) : "",
+            typeof counts?.en_curso === "number" ? t("en_curso={value}", { value: counts.en_curso }) : "",
+            typeof counts?.terminada === "number" ? t("terminadas={value}", { value: counts.terminada }) : "",
+            typeof counts?.cancelada === "number" ? t("canceladas={value}", { value: counts.cancelada }) : "",
+            typeof reply.pending_deliveries === "number" ? t("buzon_pendientes={value}", { value: reply.pending_deliveries }) : "",
+            typeof reply.uncertain_deliveries === "number" ? t("buzon_inciertas={value}", { value: reply.uncertain_deliveries }) : "",
+            typeof reply.unnotified_uncertain === "number" ? t("inciertas_sin_notificar={value}", { value: reply.unnotified_uncertain }) : "",
+            sess?.reason ? t("motivo={value}", { value: safeToken(sess.reason) }) : "",
           ].filter(Boolean).join(" · ");
           notify(ctx, `GEKKO · coord: ${stripCtrl(summary, 320)}`, "info");
           return;
@@ -918,14 +931,14 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
         if (sub === "cancel" && parts.length === 2) {
           const taskId = parts[1];
           if (!TASK_ID_RE.test(taskId)) {
-            notify(ctx, "GEKKO · coord: ID de tarea inválido (formato T-NNNN)", "warning");
+            notify(ctx, t("GEKKO · coord: ID de tarea inválido (formato T-NNNN)"), "warning");
             return;
           }
           const reply = await callCoord(["admin-cancel", "--root", repoRoot, "--state-file", sf, "--task-id", taskId]);
           if (reply.ok === true) {
-            notify(ctx, `GEKKO · coord: tarea ${taskId} cancelada`, "info");
+            notify(ctx, t("GEKKO · coord: tarea {task} cancelada", { task: taskId }), "info");
           } else {
-            notify(ctx, `GEKKO · coord: no se pudo cancelar ${taskId} (${safeToken(reply.code, "unavailable")})`, "warning");
+            notify(ctx, t("GEKKO · coord: no se pudo cancelar {task} ({code})", { task: taskId, code: safeToken(reply.code, "unavailable") }), "warning");
           }
           return;
         }
@@ -936,11 +949,11 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
           }
           if (ctx.hasUI) {
             const confirmed = await ctx.ui.confirm(
-              "GEKKO · coordinación",
-              "¿Purgar sesiones cerradas y tareas terminales de este workspace? (La autoría ya registrada en history permanece intacta.)",
+              t("GEKKO · coordinación"),
+              t("¿Purgar sesiones cerradas y tareas terminales de este workspace? (La autoría ya registrada en history permanece intacta.)"),
             );
             if (!confirmed) {
-              notify(ctx, "GEKKO · coord: purga cancelada por el operador", "info");
+              notify(ctx, t("GEKKO · coord: purga cancelada por el operador"), "info");
               return;
             }
           }
@@ -957,11 +970,11 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
             const deliveries = typeof reply.purged_deliveries === "number" ? reply.purged_deliveries : undefined;
             const messages = typeof reply.purged_messages === "number" ? reply.purged_messages : undefined;
             const mailPart = deliveries !== undefined || messages !== undefined
-              ? `, ${deliveries ?? 0} entrega(s) y ${messages ?? 0} mensaje(s)`
+              ? t(", {deliveries} entrega(s) y {messages} mensaje(s)", { deliveries: deliveries ?? 0, messages: messages ?? 0 })
               : "";
-            notify(ctx, `GEKKO · coord: purgados ${tasks} tarea(s) terminal(es), ${sessions} sesión(es) cerrada(s)${mailPart}`, "info");
+            notify(ctx, t("GEKKO · coord: purgados {tasks} tarea(s) terminal(es), {sessions} sesión(es) cerrada(s){mail}", { tasks, sessions, mail: mailPart }), "info");
           } else {
-            notify(ctx, `GEKKO · coord: no se pudo purgar (${safeToken(reply.code, "unavailable")})`, "warning");
+            notify(ctx, t("GEKKO · coord: no se pudo purgar ({code})", { code: safeToken(reply.code, "unavailable") }), "warning");
           }
           return;
         }
@@ -969,7 +982,7 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
         if (sub === "replace-session" && parts.length <= 2) {
           const requestedName = parts[1];
           if (requestedName !== undefined && !COORD_NAME_RE.test(requestedName)) {
-            notify(ctx, "GEKKO · coord: nombre de sesión inválido (debe cumplir [a-z0-9][a-z0-9_-]{0,31})", "warning");
+            notify(ctx, t("GEKKO · coord: nombre de sesión inválido (debe cumplir [a-z0-9][a-z0-9_-]{0,31})"), "warning");
             return;
           }
           if (unreconciledClaims.size > 0) {
@@ -1009,17 +1022,18 @@ export function createGekkoCoord(deps: CoordDeps = {}) {
               await reconcilePendingClaims(ctx);
             }
             expiredNotified = false;
+            degradedNotices.clear();
             const newName = safeToken(reply.session_name);
             const others = cleanModels(reply.other_provider_models);
-            notify(ctx, `GEKKO · coord: nueva sesión activa '${newName}'`, "info");
+            notify(ctx, t("GEKKO · coord: nueva sesión activa '{name}'", { name: newName }), "info");
             updateProviderNotice(ctx, modelId, others);
           } else {
-            notify(ctx, `GEKKO · coord: no se pudo reemplazar la sesión (${safeToken(reply.code, "unavailable")})`, "warning");
+            notify(ctx, t("GEKKO · coord: no se pudo reemplazar la sesión ({code})", { code: safeToken(reply.code, "unavailable") }), "warning");
           }
           return;
         }
 
-        notify(ctx, "GEKKO · coord: uso /gekko-coord [status | cancel <T-NNNN> | purge | replace-session [nombre]]", "warning");
+        notify(ctx, t("GEKKO · coord: uso /gekko-coord [status | cancel <T-NNNN> | purge | replace-session [nombre]]"), "warning");
       },
     });
   };

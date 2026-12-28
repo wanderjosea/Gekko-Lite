@@ -8,7 +8,7 @@ ok() { if eval "$2" >/dev/null 2>&1; then PASS=$((PASS+1)); echo "[ok]   $1"; el
 unset TMUX TMUX_PANE GEKKO_WORKSPACE GEKKO_WORKSPACE_DIR GEKKO_SCOPE GEKKO_FINDINGS GEKKO_PI_SESSION_DIR GEKKO_MODEL GEKKO_PROVIDER GEKKO_PROVIDER_KEY GEKKO_PANEL_STATE
 mkdir -p "$W/tmux" "$W/bin" "$W/runs" "$W/cfg"; : > "$W/empty.env"
 export GEKKO_WS_ROOT="$W" TMUX_TMPDIR="$W/tmux" GEKKO_TMUX_DIR="$W/sockets" PI_CODING_AGENT_DIR="$W/cfg" GEKKO_HITL_ENV="$W/empty.env" GEKKO_CRED_ENV="$W/empty.env"
-export GEKKO_LLM_URL="http://192.0.2.1:8080/v1" GEKKO_LLM_KEY="dummy" GEKKO_MODEL="m-test" GEKKO_SIDEBAR=0 PATH="$W/bin:$PATH"
+export GEKKO_LLM_URL="http://192.0.2.1:8080/v1" GEKKO_LLM_KEY="dummy" GEKKO_SIDEBAR=0 PATH="$W/bin:$PATH"
 # pi falso: un volcado por lanzamiento; espera 0.4 s ANTES de leer el prompt para que una carrera se note
 cat > "$W/bin/pi" <<EOF
 #!/bin/sh

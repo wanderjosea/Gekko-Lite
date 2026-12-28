@@ -121,7 +121,7 @@ def selftest_spec062b_web(ok, tmp: Path) -> None:
            f"en `.html`/`.imprimir` con `markdown` los bloques siguen cerrados y el documento no gana ningún `<a>`")
     ok("REQ-RPT-054", MD_CSS in REPORT_CSS and MD_CSS in VIEW_CSS["report"] and not any(MD_CSS in VIEW_CSS[v] for v in ("base", "analysis", "kb"))
            and all(len(c) <= CSS_MAX_BYTES for c in VIEW_CSS.values()),
-       f"`MD_CSS` (se sirve en las vistas `report` y `plantillas` y en ninguna otra) deja todas las vistas por debajo de CSS_MAX_BYTES ({max(len(c) for c in VIEW_CSS.values())} B la mayor)")
+       f"`MD_CSS` (se sirve en la vista `report` y en ninguna otra) deja todas las vistas por debajo de CSS_MAX_BYTES ({max(len(c) for c in VIEW_CSS.values())} B la mayor)")
 
     # ---- T5: capturas citadas en la prosa (REQ-RPT-102, y su superficie 007/023/048/064/067)
     imgs = gallery_upload(ws / "findings.jsonl", prepare_images([selftest_png(41, 31), selftest_png(51, 41)]))

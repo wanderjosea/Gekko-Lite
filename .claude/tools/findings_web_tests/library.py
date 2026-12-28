@@ -82,13 +82,13 @@ def selftest_library_web(ok, tmp: Path) -> None:
                        if key in ("href", "action", "formaction") and not value.startswith("/w/ws/")
                        and not (tag == "use" and value.startswith("#i-") and f'id="{value[1:]}"' in SPRITE)
                        and not (tag == "link" and f'href="{value}"' in FAVICON)]
-            back = {f["action"]: f["fields"].get("volver") for f in page.forms if f["action"] in ("/barra", "/tema")}
-            return outside == shell_links and back == {"/barra": path, "/tema": path}
+            back = {f["action"]: f["fields"].get("volver") for f in page.forms if f["action"] in ("/barra", "/tema", "/idioma")}
+            return outside == shell_links and back == {"/barra": path, "/tema": path, "/idioma": path}
 
         shell_links = [("href", "/")] * 2 + [("action", "/barra")] + [("href", "/")] * 2 + [
-            ("action", "/tema"), ("action", "/actualizar")]
+            ("action", "/tema"), ("action", "/idioma"), ("action", "/actualizar")]
         ok("REQ-RPT-111", prefixed_links("/w/ws/kb", ws_kb[2]) and prefixed_links("/w/ws/biblioteca", ws_page[2]),
-           "KB and library share only the seven global shell destinations and preserve the return path")
+           "KB and library share only the eight global shell destinations and preserve the return path")
         global_bar, global_kb_bar = bar_of(global_page[2]), bar_of(global_kb[2])
         ws_bar, ws_kb_bar = bar_of(ws_page[2]), bar_of(ws_kb[2])
         ok("REQ-RPT-111", '<nav class="nav" aria-label="Conocimiento">' in global_bar
@@ -121,8 +121,8 @@ def selftest_library_web(ok, tmp: Path) -> None:
         ):
             status, _, markup = request("GET", route, valid + "&" + invalid)
             returns = {f["action"]: f["fields"].get("volver") for f in forms_of(markup).forms
-                       if f["action"] in ("/barra", "/tema")}
-            ok("REQ-RPT-111", status == 200 and returns == {a: route + "?" + valid for a in ("/barra", "/tema")}
+                       if f["action"] in ("/barra", "/tema", "/idioma")}
+            ok("REQ-RPT-111", status == 200 and returns == {a: route + "?" + valid for a in ("/barra", "/tema", "/idioma")}
                and all(token not in markup for token in ("deadbeefdeadbeef", "para=999", "malformado")),
                f"AC5: invalid library parameters are not reflected, valid return query survives: {valid}")
             for action, field, value, req in (("/tema", "tema", "claro", "REQ-RPT-014"), ("/barra", "barra", "plegada", "REQ-RPT-053")):

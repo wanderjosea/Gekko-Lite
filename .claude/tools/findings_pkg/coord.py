@@ -245,7 +245,7 @@ def _models_file_base_url(provider: str | None, models_file: str | Path | None) 
 
 
 def provider_fingerprint(provider: str | None, llm_url: str | None, models_file: str | Path | None = None) -> str | None:
-    """Return a SHA-256 server fingerprint only when talking to a known local Provider endpoint."""
+    """Return a SHA-256 server fingerprint only when talking to a known local provider endpoint."""
     prov = (provider or "").strip().lower()
     canon_llm = _canonical_endpoint(llm_url)
     base_url = _models_file_base_url(provider, models_file) if provider else None

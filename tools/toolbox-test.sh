@@ -22,6 +22,7 @@ TGT_IN="gekko-030-in-$$"
 TGT_OUT="gekko-030-out-$$"
 VPN_SRV="gekko-030-vpn-$$"
 VWS="tbx-vpn-$$"
+BADVWS="tbx-badvpn-$$"
 IWS="tbx-inet-$$"
 W53="tbx-053-$$"
 PUB_TGT="gekko-052-pub-$$"
@@ -34,7 +35,7 @@ OP_PIDS=()
 cleanup() {
   [ -z "$SERVER" ] || { kill "$SERVER" 2>/dev/null || true; wait "$SERVER" 2>/dev/null || true; }
   for p in "${OP_PIDS[@]}"; do kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; done
-  docker rm -f "$NAME" "$HOSTILE" "$NETNAME" "$TGT_IN" "$TGT_OUT" "$VPN_SRV" "$PUB_TGT" "gekko-tb-$VWS" "gekko-net-$VWS" "gekko-op-$WSNAME" "gekko-op-$VWS" "gekko-tb-$IWS" "gekko-net-$IWS" "gekko-op-$IWS" "gekko-tb-$W53" "gekko-net-$W53" "gekko-op-$W53" >/dev/null 2>&1 || true
+  docker rm -f "$NAME" "$HOSTILE" "$NETNAME" "$TGT_IN" "$TGT_OUT" "$VPN_SRV" "$PUB_TGT" "gekko-tb-$VWS" "gekko-net-$VWS" "gekko-tb-$BADVWS" "gekko-net-$BADVWS" "gekko-op-$WSNAME" "gekko-op-$VWS" "gekko-op-$BADVWS" "gekko-tb-$IWS" "gekko-net-$IWS" "gekko-op-$IWS" "gekko-tb-$W53" "gekko-net-$W53" "gekko-op-$W53" >/dev/null 2>&1 || true
   rm -rf -- "$TMP"
 }
 trap cleanup EXIT
@@ -46,10 +47,10 @@ check() { # check "nombre" cmd...  (el comando corre en un subshell; falla = FAI
 ws_cli() { GEKKO_WS_ROOT="$ROOT" GEKKO_TOOLBOX_IMAGE="$IMAGE" node --no-warnings --experimental-strip-types "$REPO/toolbox/gekko-workspace.ts" "$@"; }
 
 mkdir -p "$TOOLS"
-cp "$REPO/.claude/tools/findings.py" "$REPO/.claude/tools/findings_web.py" "$REPO/.claude/tools/sanitize_target_content.py" "$TOOLS/"
+cp "$REPO/.claude/tools/findings.py" "$REPO/.claude/tools/findings_web.py" "$REPO/.claude/tools/sanitize_target_content.py" "$REPO/.claude/tools/kb_manifest.py" "$REPO/.claude/tools/evidence_shot.py" "$TOOLS/"
 cp -R "$REPO/.claude/tools/findings_pkg" "$REPO/.claude/tools/findings_web_pkg" "$TOOLS/"
-check "copia aislada: ningún .py de findings_pkg/findings_web_pkg falta en TOOLS" \
-  python3 -I -c 'from pathlib import Path; import sys; src, dst = Path(sys.argv[1]), Path(sys.argv[2]); miss = [f"{p}/{f.name}" for p in ("findings_pkg","findings_web_pkg") for f in sorted((src/p).glob("*.py")) if not (dst/p/f.name).is_file()]; assert not miss, miss' "$REPO/.claude/tools" "$TOOLS"
+check "copia aislada: ningún archivo de findings_pkg/findings_web_pkg falta en TOOLS" \
+  python3 -I -c 'from pathlib import Path; import sys; src, dst = Path(sys.argv[1]), Path(sys.argv[2]); miss = [f"{p}/{f.relative_to(src/p)}" for p in ("findings_pkg","findings_web_pkg") for f in sorted((src/p).rglob("*")) if f.is_file() and "__pycache__" not in f.parts and not (dst/p/f.relative_to(src/p)).is_file()]; assert not miss, miss' "$REPO/.claude/tools" "$TOOLS"
 ws_cli new "$WSNAME" --exec toolbox 192.0.2.10 >/dev/null 2>&1
 mkdir -p "$WS/.pi-sessions"; chmod 700 "$WS/.pi-sessions"   # lo crea el lanzador antes del contenedor
 
@@ -193,7 +194,7 @@ W=sys.argv[2]
 page=urllib.request.urlopen(base+f'/w/{W}/',timeout=3).read().decode()
 for title in ('host-h1','host-h20','20'):
  assert title in page, title
-for title in ('host-h1','container-c1'):
+for title in ('host-h1','host-h20'):
  line=re.search(r'href="/w/'+re.escape(W)+r'/f/(\d+)"[^>]*>'+re.escape(title)+r'</a>', page)
  assert line, title
  detail=urllib.request.urlopen(base+f'/w/{W}/f/'+line.group(1),timeout=3).read().decode()
@@ -340,6 +341,31 @@ if command -v openssl >/dev/null 2>&1; then
   docker run -d --name "$VPN_SRV" --cap-add=NET_ADMIN --device=/dev/net/tun -v "$VDIR:/k:ro" "$IMAGE" sh -c "(python3 -m http.server 80 >/dev/null 2>&1 &); (while ! ip link show tun0 >/dev/null 2>&1; do sleep .2; done; exec tcpdump -l -A -n -i tun0 udp port 53 2>/dev/null) & exec openvpn --dev tun --proto udp --port 1194 --ifconfig 10.99.0.1 10.99.0.2 --tls-server --dh none --cert /k/srv.crt --key /k/srv.key --peer-fingerprint $(cat "$VDIR/cli.fp")" >/dev/null
   SRV_IP="$(ip_of "$VPN_SRV")"
   { printf 'dev tun\nremote %s 1194 udp\nifconfig 10.99.0.2 10.99.0.1\ntls-client\npeer-fingerprint %s\n<cert>\n' "$SRV_IP" "$(cat "$VDIR/srv.fp")"; cat "$VDIR/cli.crt"; printf '</cert>\n<key>\n'; cat "$VDIR/cli.key"; printf '</key>\n'; } > "$VDIR/client.ovpn"
+  cat > "$VDIR/hostile.ovpn" <<EOF
+dev tun
+remote $SRV_IP 1194 udp
+ignore-unknown-option </ca>;x
+<ca>
+</ca>x
+plugin /nonexistent.so
+</ca>;x
+EOF
+  ws_cli new "$BADVWS" --exec toolbox 10.99.0.1 >/dev/null 2>&1
+  hostile_ovpn_refused_before_openvpn() {
+    ! GEKKO_OVPN="$VDIR/hostile.ovpn" ws_cli toolbox "$BADVWS" >/dev/null 2>&1 &&
+      ! docker inspect --type container "gekko-net-$BADVWS" >/dev/null 2>&1
+  }
+  check "099-AC1: .ovpn con cierre/comment diferencial se rechaza antes de invocar OpenVPN" hostile_ovpn_refused_before_openvpn
+  {
+    printf 'client\ndev tun\nproto udp\nremote %s 1194\n<ca>\nAAAA\n' "$SRV_IP"
+    python3 -c 'print("A"*255 + "</ca>")'
+    printf 'plugin /nonexistent-gekko-probe.so\n"<cert>"\n</ca>\n<cert>\nBBBB\n</cert>\n'
+  } > "$VDIR/hostile-255.ovpn"
+  hostile_255_refused_before_openvpn() {
+    ! GEKKO_OVPN="$VDIR/hostile-255.ovpn" ws_cli toolbox "$BADVWS" >/dev/null 2>&1 &&
+      ! docker inspect --type container "gekko-net-$BADVWS" >/dev/null 2>&1
+  }
+  check "099-AC1: .ovpn con línea >255 B (chunk-split OpenVPN) se rechaza antes de invocar OpenVPN" hostile_255_refused_before_openvpn
   ws_cli new "$VWS" --exec toolbox 10.99.0.1 >/dev/null 2>&1
   VWSDIR="$ROOT/engagements/$VWS"
   mkdir -p "$VWSDIR/.pi-sessions"; chmod 700 "$VWSDIR/.pi-sessions"
@@ -365,12 +391,28 @@ if command -v openssl >/dev/null 2>&1; then
   check "030-T5: tcpdump captura en tun0" bash -c 'docker exec -d "$0" sh -c "timeout 8 tcpdump -i tun0 -c 1 -w /tmp/gk030.pcap tcp port 80 2>/dev/null"; sleep 1.5; docker exec "$0" curl -s -m 3 -o /dev/null http://10.99.0.1/; sleep 1.5; docker exec "$0" test -s /tmp/gk030.pcap' "$VID"
   check "030-T5: impacket-smbserver escucha en 445" bash -c 'docker exec "$0" sh -c "timeout 4 impacket-smbserver gk /tmp >/dev/null 2>&1; [ \$? = 124 ]"' "$VID"
   check "030-T5: responder arranca en modo análisis sobre tun0" bash -c 'docker exec "$0" sh -c "timeout 6 responder -I tun0 -A >/tmp/gk030-responder.log 2>&1; [ \$? = 124 ]"' "$VID"
-  # Túnel caído: el objetivo deja de alcanzarse y nada sale en claro por la red del host.
+  # 099-AC2: la reconexión reinicia sólo OpenVPN; la toolbox y sus shells siguen vivas.
+  docker exec "$VID" tmux -L gekko099 new-session -d -s live 'sleep 300'
+  VID_BEFORE="$(docker inspect --type container --format '{{.Id}}' "gekko-tb-$VWS")"
+  PANE_BEFORE="$(docker exec "$VID" tmux -L gekko099 list-panes -t live -F '#{pane_pid}')"
+  openvpn_has_script_security() {
+    docker exec "gekko-net-$VWS" sh -c 'p="$(pgrep -o -x openvpn)"; tr "\000" " " < "/proc/$p/cmdline" | grep -q -- "--script-security 1"'
+  }
+  check "099-AC2: OpenVPN inicial corre con --script-security 1" openvpn_has_script_security
   docker exec "gekko-net-$VWS" pkill -x openvpn || true
   for _ in $(seq 1 20); do docker exec "$VID" ip -o link show tun0 >/dev/null 2>&1 || break; sleep .5; done
   check "030-AC6: con el túnel caído el objetivo de la VPN no se alcanza" nope vhttp 10.99.0.1
   check "030-AC6: con el túnel caído tampoco sale nada del scope por la red del host" nope vhttp "$IN_IP"
-  check "030-AC6: el comando vuelve a arrancar OpenVPN en el lateral y el objetivo vuelve por el túnel" bash -c 'GEKKO_OVPN="$5/client.ovpn" GEKKO_WS_ROOT="$1" GEKKO_TOOLBOX_IMAGE="$2" node --no-warnings --experimental-strip-types "$3/toolbox/gekko-workspace.ts" toolbox "$4" >/dev/null && for _ in $(seq 1 60); do docker exec "$0" curl -sf -m 2 -o /dev/null http://10.99.0.1/ && exit 0; sleep .5; done; exit 1' "$VID" "$ROOT" "$IMAGE" "$REPO" "$VWS" "$VDIR"
+  raw_to "$VID" eth0 "$IN_IP" crudo-eth-vpn-down-099 "$(mac_of "$TGT_IN")"
+  check "099-AC2: túnel caído no filtra paquetes crudos por eth0" nope saw "$TGT_IN" crudo-eth-vpn-down-099
+  reconnect_099() {
+    node --no-warnings --experimental-strip-types --input-type=module -e 'import {pathToFileURL} from "node:url"; import {join} from "node:path"; const [repo,root,ws,image,ovpn]=process.argv.slice(1); const {reconnectWorkspaceVpn,realRun}=await import(pathToFileURL(join(repo,"toolbox/gekko-workspace.ts")).href); const r=reconnectWorkspaceVpn({root,ws,image,ovpn,run:realRun}); if(!r.ok){console.error(r);process.exit(1)}' "$REPO" "$ROOT" "$VWS" "$IMAGE" "$VDIR/client.ovpn"
+  }
+  check "099-AC2: reconnectWorkspaceVpn real reinicia la VPN sin recrear contenedores" reconnect_099
+  check "099-AC2: tun0 vuelve y el objetivo 10.99.0.1 responde" bash -c 'for _ in $(seq 1 60); do docker exec "$0" curl -sf -m 2 -o /dev/null http://10.99.0.1/ && exit 0; sleep .5; done; exit 1' "$VID"
+  check "099-AC2: OpenVPN reconectado conserva --script-security 1" openvpn_has_script_security
+  check "099-AC2: gekko-tb conserva Container.Id y pane_pid vivo" bash -c '[ "$(docker inspect --type container --format "{{.Id}}" "gekko-tb-$0")" = "$1" ] && docker exec "$2" kill -0 "$3"' "$VWS" "$VID_BEFORE" "$VID" "$PANE_BEFORE"
+  docker exec "$VID" tmux -L gekko099 kill-server >/dev/null 2>&1 || true
 else
   echo "SKIP: sin openssl no se arma el túnel falso (030-AC6 R)"
 fi
@@ -452,7 +494,7 @@ check "051-AC4: gekko-tb no ve /run/gekko-op ni procesos del puente" \
 
 # AC3: recarga en vivo de nft en gekko-net-<ws> aplica al puente SOCKS5 sin reiniciarlo.
 docker exec "$NET_LIVE" nft "$(ws_cli egress-scope "$IN_IP" "$OUT_IP")"
-check "051-AC3: tras ampliar el conjunto nft, el puente SOCKS5 alcanza la nueva IP sin reiniciarse" socks_http "$OUT_IP"
+check "096-AC3: ampliar nft no amplía el snapshot inmutable del puente ya iniciado" nope socks_http "$OUT_IP"
 docker exec "$NET_LIVE" nft "$(ws_cli egress-scope "$IN_IP")"
 check "051-AC3: tras quitar la IP del conjunto nft, el puente SOCKS5 vuelve a negarla sin reiniciarse" nope socks_http "$OUT_IP"
 
@@ -593,6 +635,211 @@ check "052-AC10: puente SOCKS5 bloquea IP privada en bridge fuera de scope e IPv
 check "052-AC10: shell CLI de 051 (gekko-op) resuelve DNS y alcanza público, y bloquea privada fuera de scope" \
   bash -c 'GEKKO_WS_ROOT="$1" GEKKO_TOOLBOX_IMAGE="$2" GEKKO_DNS=198.51.100.10 bash "$3" shell "$4" -- curl -sf -m 3 -o /dev/null http://api.cliente.test/ && ! GEKKO_WS_ROOT="$1" GEKKO_TOOLBOX_IMAGE="$2" GEKKO_DNS=198.51.100.10 bash "$3" shell "$4" -- curl -sf -m 3 -o /dev/null "http://$5/"' _ "$ROOT" "$IMAGE" "$OP_SH" "$IWS" "$OUT_IP"
 
+# Spec 096 T6: DNS explícito dentro del netns, forward real y Brave headless real.
+OP_DOUT="$TMP/op-096-dns.out"
+GEKKO_WS_ROOT="$ROOT" GEKKO_TOOLBOX_IMAGE="$IMAGE" GEKKO_DNS=198.51.100.10 bash "$OP_SH" socks "$IWS" --dns 198.51.100.10 --allow-public-dns --port 0 >"$OP_DOUT" 2>"$TMP/op-096-dns.err" &
+OP_DNS_PID=$!; OP_PIDS+=("$OP_DNS_PID"); OP_DNS_PORT=""
+for _ in $(seq 1 50); do u="$(head -1 "$OP_DOUT" 2>/dev/null || true)"; [[ "$u" =~ ^socks5h://127\.0\.0\.1:([0-9]+)$ ]] && { OP_DNS_PORT="${BASH_REMATCH[1]}"; break; }; sleep .2; done
+check "096-AC1/AC3: DNS explícito del netns resuelve y SOCKS fija una IPv4 permitida" \
+  curl -sf -m 5 --socks5-hostname "127.0.0.1:$OP_DNS_PORT" -o /dev/null http://api.cliente.test/
+
+FWD_PORT="$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
+GEKKO_WS_ROOT="$ROOT" GEKKO_TOOLBOX_IMAGE="$IMAGE" GEKKO_DNS=198.51.100.10 bash "$OP_SH" forward "$IWS" --dns 198.51.100.10 --allow-public-dns "$FWD_PORT:api.cliente.test:80" >"$TMP/op-096-forward.out" 2>"$TMP/op-096-forward.err" &
+OP_FWD_PID=$!; OP_PIDS+=("$OP_FWD_PID")
+for _ in $(seq 1 50); do grep -q '^forward:' "$TMP/op-096-forward.out" 2>/dev/null && break; sleep .2; done
+check "096-AC6: forward loopback same-UID atraviesa SOCKS al destino permitido" curl -sf -m 5 -o /dev/null "http://127.0.0.1:$FWD_PORT/"
+
+TRAP_PORT="$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
+printf 'HOST-SECRET-096\n' > "$TMP/trap-096.txt"
+python3 -m http.server "$TRAP_PORT" --bind 127.0.0.1 --directory "$TMP" >"$TMP/trap-096.log" 2>&1 & OP_TRAP_PID=$!; OP_PIDS+=("$OP_TRAP_PID")
+cat > "$TMP/brave-browser" <<'EOF'
+#!/usr/bin/env -S python3 -I
+import base64
+import json
+import os
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+def recv_exact(sock, size):
+    chunks = []
+    while size:
+        chunk = sock.recv(size)
+        if not chunk:
+            raise OSError("WebSocket cerrado")
+        chunks.append(chunk)
+        size -= len(chunk)
+    return b"".join(chunks)
+
+
+def http_json(port, path):
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+        sock.sendall(
+            f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        response = b""
+        while b"\r\n\r\n" not in response:
+            response += sock.recv(65536)
+        head, sep, body = response.partition(b"\r\n\r\n")
+        content_length = next(
+            int(line.split(b":", 1)[1])
+            for line in head.split(b"\r\n")[1:]
+            if line.lower().startswith(b"content-length:")
+        )
+        while len(body) < content_length:
+            body += sock.recv(content_length - len(body))
+    if not sep or b" 200 " not in head.split(b"\r\n", 1)[0]:
+        raise OSError("CDP /json/list no respondió 200")
+    return json.loads(body[:content_length])
+
+
+def ws_connect(url):
+    parsed = urlsplit(url)
+    port = parsed.port or 80
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    sock = socket.create_connection((parsed.hostname, port), timeout=3)
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    sock.sendall(
+        (
+            f"GET {path} HTTP/1.1\r\nHost: {parsed.hostname}:{port}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+    )
+    response = b""
+    while b"\r\n\r\n" not in response:
+        response += sock.recv(4096)
+        if len(response) > 65536:
+            raise OSError("handshake WebSocket excesivo")
+    if b" 101 " not in response.split(b"\r\n", 1)[0]:
+        sock.close()
+        raise OSError("CDP rechazó WebSocket")
+    return sock
+
+
+def ws_send_text(sock, text):
+    payload = text.encode("utf-8")
+    mask = os.urandom(4)
+    size = len(payload)
+    if size < 126:
+        header = bytes((0x81, 0x80 | size))
+    elif size <= 65535:
+        header = bytes((0x81, 0xFE)) + struct.pack("!H", size)
+    else:
+        header = bytes((0x81, 0xFF)) + struct.pack("!Q", size)
+    masked = bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
+    sock.sendall(header + mask + masked)
+
+
+def ws_message(sock):
+    message = bytearray()
+    while True:
+        first, second = recv_exact(sock, 2)
+        opcode, masked, size = first & 0x0F, second & 0x80, second & 0x7F
+        if size == 126:
+            size = struct.unpack("!H", recv_exact(sock, 2))[0]
+        elif size == 127:
+            size = struct.unpack("!Q", recv_exact(sock, 8))[0]
+        mask = recv_exact(sock, 4) if masked else b""
+        payload = recv_exact(sock, size)
+        if masked:
+            payload = bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
+        if opcode == 8:
+            raise OSError("CDP cerró WebSocket")
+        if opcode == 9:
+            continue
+        if opcode in (1, 0):
+            message.extend(payload)
+            if first & 0x80:
+                return message.decode("utf-8")
+
+
+def rendered_state(port):
+    pages = [entry for entry in http_json(port, "/json/list") if entry.get("type") == "page" and entry.get("webSocketDebuggerUrl")]
+    if not pages:
+        raise OSError("CDP aún no publicó una página")
+    page = next((entry for entry in pages if entry.get("url") != "about:blank"), pages[0])
+    with ws_connect(page["webSocketDebuggerUrl"]) as sock:
+        ws_send_text(sock, json.dumps({
+            "id": 1,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": "JSON.stringify({ready:document.readyState,href:location.href,html:document.documentElement?document.documentElement.outerHTML:''})",
+                "returnByValue": True,
+            },
+        }, separators=(",", ":")))
+        while True:
+            reply = json.loads(ws_message(sock))
+            if reply.get("id") == 1:
+                value = reply.get("result", {}).get("result", {}).get("value")
+                if not isinstance(value, str):
+                    raise OSError("CDP no devolvió el DOM por valor")
+                return json.loads(value)
+
+
+args = sys.argv[1:]
+profile_arg = next((arg for arg in args if arg.startswith("--user-data-dir=")), None)
+if profile_arg is None:
+    raise SystemExit(1)
+profile_dir = Path(profile_arg.split("=", 1)[1])
+p = subprocess.Popen(
+    ["/usr/bin/brave-browser", "--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", *args],
+    start_new_session=True,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+ok = False
+try:
+    active = profile_dir / "DevToolsActivePort"
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not active.is_file():
+        if p.poll() is not None:
+            raise SystemExit(1)
+        time.sleep(0.05)
+    if not active.is_file():
+        raise SystemExit(1)
+    port = int(active.read_text(encoding="ascii").splitlines()[0])
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if p.poll() is not None:
+            break
+        try:
+            state = rendered_state(port)
+            html = state.get("html", "")
+            if state.get("ready") == "complete" and state.get("href") != "about:blank" and "</html>" in html.lower():
+                print(html)
+                ok = True
+                break
+        except (OSError, ValueError, json.JSONDecodeError, KeyError):
+            pass
+        time.sleep(0.1)
+finally:
+    if p.poll() is None:
+        os.killpg(p.pid, signal.SIGTERM)
+        try:
+            p.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait(timeout=3)
+raise SystemExit(0 if ok else 1)
+EOF
+chmod 700 "$TMP/brave-browser"
+BROWSER_OK=0
+GEKKO_WS_ROOT="$ROOT" GEKKO_TOOLBOX_IMAGE="$IMAGE" GEKKO_DNS=198.51.100.10 GEKKO_OP_BROWSER="$TMP/brave-browser" bash "$OP_SH" browser "$IWS" --dns 198.51.100.10 --allow-public-dns http://198.51.100.10/ >"$TMP/browser-ok.out" 2>"$TMP/browser-ok.err" || BROWSER_OK=$?
+check "096-AC9/AC10: Brave headless real atraviesa SOCKS hacia URL permitida" bash -c '[ "$0" -eq 0 ] && grep -qi "directory listing" "$1"' "$BROWSER_OK" "$TMP/browser-ok.out"
+BROWSER_TRAP=0
+GEKKO_WS_ROOT="$ROOT" GEKKO_TOOLBOX_IMAGE="$IMAGE" GEKKO_DNS=198.51.100.10 GEKKO_OP_BROWSER="$TMP/brave-browser" bash "$OP_SH" browser "$IWS" "http://127.0.0.1:$TRAP_PORT/trap-096.txt" >"$TMP/browser-trap.out" 2>"$TMP/browser-trap.err" || BROWSER_TRAP=$?
+check "096-AC10: Brave headless real no alcanza listener loopback del host" \
+  bash -c '[ "$0" -eq 0 ] && ! grep -q HOST-SECRET-096 "$1" && [ ! -s "$2" ]' "$BROWSER_TRAP" "$TMP/browser-trap.out" "$TMP/trap-096.log"
+
 # AC5 + AC10: cambio en vivo internet -> scope -> internet sin matar procesos ni reiniciar el puente SOCKS5
 RULES_SCOPE_LIVE="$(GK_MOD="$REPO/toolbox/gekko-workspace.ts" GK_IP="$IN_IP" node --no-warnings --experimental-strip-types -e 'import(process.env.GK_MOD).then((m)=>console.log(m.egressRules([process.env.GK_IP], null, "scope")))')"
 RULES_INET_LIVE="$(GK_MOD="$REPO/toolbox/gekko-workspace.ts" GK_IP="$IN_IP" node --no-warnings --experimental-strip-types -e 'import(process.env.GK_MOD).then((m)=>console.log(m.egressRules([process.env.GK_IP], null, "internet")))')"
@@ -644,6 +891,167 @@ if [ -n "${VDIR:-}" ] && [ -f "$VDIR/client.ovpn" ]; then
       });
     " && newid="$(env -u GEKKO_OVPN GEKKO_DNS=198.51.100.10 GEKKO_WS_ROOT="$2" GEKKO_TOOLBOX_IMAGE="$3" node --no-warnings --experimental-strip-types "$1/toolbox/gekko-workspace.ts" toolbox "$4")" && [[ "$newid" =~ ^[0-9a-f]{64}$ ]] && ! docker inspect --format "{{range .Mounts}}{{.Destination}} {{end}}" "gekko-net-$4" | grep -q "/vpn/target.ovpn"' _ "$REPO" "$ROOT" "$IMAGE" "$W53"
 fi
+
+# ── Spec 097: bash contenido sin secretos del host, ledgerCliOnly cerrado y pausa ante deriva @scope ──
+TB97="$(ws_cli toolbox "$WSNAME")"
+check "097-AC6: bash contenido corre dentro de gekko-tb sin filtrar GEKKO_LLM_KEY ni GEKKO_PG_SOCKET" \
+  env GEKKO_LLM_KEY=SECRET_HOST_KEY GEKKO_PG_SOCKET=/tmp/host-pg.sock GK_REPO="$REPO" GK_ID="$TB97" GK_WS="$WS" \
+  node --no-warnings --experimental-strip-types -e '
+    const m = await import(process.env.GK_REPO + "/toolbox/gekko-workspace.ts");
+    const ops = m.createToolboxBashOperations({
+      mode: () => "toolbox", skipContainment: () => false, execState: () => "lista",
+      containerId: () => process.env.GK_ID, wsDir: () => process.env.GK_WS, repoRoot: () => process.env.GK_REPO,
+    });
+    let out = "";
+    const r = await ops.exec("echo KEY=${GEKKO_LLM_KEY:-EMPTY}:PG=${GEKKO_PG_SOCKET:-EMPTY}", process.env.GK_WS, { onData: (d) => { out += d.toString(); } });
+    if (r.exitCode !== 0 || !out.includes("KEY=EMPTY:PG=EMPTY") || out.includes("SECRET_HOST_KEY")) process.exit(1);
+  '
+check "097-AC11: ledgerCliOnly lista el findings.jsonl propio y rechaza --ledger de otro workspace" \
+  env GK_REPO="$REPO" GK_WS="$WS" GK_OTHER="$ROOT/engagements/otro-ws" \
+  node --no-warnings --experimental-strip-types -e '
+    const m = await import(process.env.GK_REPO + "/toolbox/gekko-workspace.ts");
+    const repo = process.env.GK_REPO, ws = process.env.GK_WS, other = process.env.GK_OTHER;
+    const ok = m.parseLedgerCliArgv("python3 " + repo + "/.claude/tools/findings.py list", ws, ws, repo);
+    const bad = m.parseLedgerCliArgv("python3 " + repo + "/.claude/tools/findings.py list --ledger " + other + "/findings.jsonl", ws, ws, repo);
+    if (ok?.kind !== "ok" || bad?.kind !== "reject") process.exit(1);
+  '
+check "097-AC13: deriva real de @scope detectada por nftScopeMatches y docker pause inmoviliza gekko-tb" \
+  bash -c 'listed="$(docker exec "$1" nft list ruleset)" && GK_REPO="$2" GK_IN="$3" GK_LISTED="$listed" node --no-warnings --experimental-strip-types -e '\''
+    const m = await import(process.env.GK_REPO + "/toolbox/gekko-workspace.ts");
+    const listed = process.env.GK_LISTED ?? "";
+    if (!m.nftScopeMatches(listed, ["192.0.2.10", process.env.GK_IN])) process.exit(1);
+    if (m.nftScopeMatches(listed, ["198.51.100.254"])) process.exit(2);
+  '\'' && docker pause "$4" >/dev/null && [ "$(docker inspect -f "{{.State.Paused}}" "$4")" = true ] && docker unpause "$4" >/dev/null' _ "$NETNAME" "$REPO" "$IN_IP" "$TB97"
+
+# ── Spec 098: /proc limpio, op-bin.lock fuera de op-bin, HTTP/1.1 CONNECT (--http-port) e higiene de FDs en browser ──
+S98_PORT="$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
+H98_PORT="$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
+OP98_OUT="$TMP/op-098.out"; OP98_ERR="$TMP/op-098.err"
+GEKKO_WS_ROOT="$ROOT" GEKKO_TOOLBOX_IMAGE="$IMAGE" GEKKO_DNS=198.51.100.10 bash "$OP_SH" socks "$IWS" --port "$S98_PORT" --http-port "$H98_PORT" >"$OP98_OUT" 2>"$OP98_ERR" &
+OP98_PID=$!; OP_PIDS+=("$OP98_PID")
+for _ in $(seq 1 50); do
+  grep -q "^socks5h://127.0.0.1:$S98_PORT$" "$OP98_OUT" 2>/dev/null && break
+  sleep 0.2
+done
+OP98_ID="$(docker inspect -f '{{.Id}}' "gekko-op-$IWS" 2>/dev/null || true)"
+check "098-AC2: cmdline/environ del puente Go, docker exec y --daemon sin código ni policy_token, y op-bin.lock fuera de op-bin y sin retener" \
+  env GK_PID="$OP98_PID" GK_OP_ID="$OP98_ID" GK_ROOT="$ROOT" GK_IN="$IN_IP" python3 -I -c '
+import os, subprocess, sys
+pid, op_id, root, in_ip = sys.argv[1:]
+bad = (b"policy_token", b"\"egress\"", b"eyJ", in_ip.encode(), b"python3 -c")
+def check_proc(cmd, env):
+    for b in bad:
+        if b in cmd or b in env:
+            print(f"LEAK {b!r} in cmd/env", file=sys.stderr)
+            sys.exit(1)
+try:
+    check_proc(open(f"/proc/{pid}/cmdline", "rb").read(), open(f"/proc/{pid}/environ", "rb").read())
+except OSError as exc:
+    print(exc, file=sys.stderr); sys.exit(2)
+# Check op-bin.lock exists outside op-bin and is not open by bridge
+lock = os.path.join(root, ".gekko-state", "op-bin.lock")
+if not os.path.exists(lock):
+    print("missing op-bin.lock", file=sys.stderr); sys.exit(3)
+for fd in os.listdir(f"/proc/{pid}/fd"):
+    try:
+        if os.readlink(f"/proc/{pid}/fd/{fd}") == lock:
+            print("bridge holds op-bin.lock", file=sys.stderr); sys.exit(4)
+    except OSError:
+        pass
+# Check inside container: op-bin.lock absent and --daemon cmdline/environ clean
+if subprocess.call(["docker", "exec", op_id, "test", "!", "-e", lock]) != 0:
+    print("op-bin.lock visible in container", file=sys.stderr); sys.exit(5)
+out = subprocess.check_output(["docker", "exec", op_id, "sh", "-c", "for p in /proc/[0-9]*; do tr \"\\0\" \" \" < \"$p/cmdline\" 2>/dev/null; echo; done"])
+if any(b in out for b in (b"eyJ", b"python3 -c", in_ip.encode(), b"\"egress\"")):
+    print("LEAK in container cmdline", file=sys.stderr); sys.exit(6)
+' "$OP98_PID" "$OP98_ID" "$ROOT" "$IN_IP"
+check "098-AC6: HTTP/1.1 CONNECT permite @scope (200), rechaza GET (405) y rechaza fuera de scope (403)" \
+  env GK_HPORT="$H98_PORT" GK_IN="$IN_IP" GK_OUT="$OUT_IP" python3 -I -c '
+import socket, sys
+port, in_ip, out_ip = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+def send(raw):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        s.sendall(raw)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk: break
+            buf += chunk
+        return buf
+r_ok = send(f"CONNECT {in_ip}:80 HTTP/1.1\r\nHost: {in_ip}:80\r\n\r\n".encode())
+if not r_ok.startswith(b"HTTP/1.1 200 "):
+    print("expected 200, got:", r_ok[:80], file=sys.stderr); sys.exit(1)
+r_get = send(f"GET http://{in_ip}:80/ HTTP/1.1\r\nHost: {in_ip}:80\r\n\r\n".encode())
+if not r_get.startswith(b"HTTP/1.1 405 "):
+    print("expected 405, got:", r_get[:80], file=sys.stderr); sys.exit(2)
+r_out = send(f"CONNECT {out_ip}:80 HTTP/1.1\r\nHost: {out_ip}:80\r\n\r\n".encode())
+if not r_out.startswith(b"HTTP/1.1 403 "):
+    print("expected 403, got:", r_out[:80], file=sys.stderr); sys.exit(3)
+' "$H98_PORT" "$IN_IP" "$OUT_IP"
+kill "$OP98_PID" 2>/dev/null || true; wait "$OP98_PID" 2>/dev/null || true
+
+mkdir -p "$TMP/fd-check"
+cat > "$TMP/fd-check/chromium" <<'EOF'
+#!/usr/bin/env -S python3 -I
+import os, sys
+fds = []
+proc_fd_dir = f"/proc/{os.getpid()}/fd"
+for name in sorted(os.listdir("/proc/self/fd")):
+    try:
+        n = int(name)
+    except ValueError:
+        continue
+    try:
+        target = os.readlink(f"/proc/self/fd/{name}")
+    except OSError:
+        continue
+    if n >= 3 and target != proc_fd_dir:
+        fds.append((n, target))
+if fds:
+    print("LEAKED_FDS:", fds, file=sys.stderr)
+    raise SystemExit(1)
+raise SystemExit(0)
+EOF
+chmod 700 "$TMP/fd-check/chromium"
+check "098-AC7: browser hereda sólo FDs 0, 1 y 2 (sin FD 3, FD 63 ni locks internos)" \
+  env GEKKO_WS_ROOT="$ROOT" GEKKO_TOOLBOX_IMAGE="$IMAGE" GEKKO_DNS=198.51.100.10 GEKKO_OP_BROWSER="$TMP/fd-check/chromium" bash "$OP_SH" browser "$IWS" "http://$IN_IP/"
+
+# TBX-014: screenshots/ creada por el root de la toolbox vuelve al operador; un enlace plantado no cambia de dueño nada fuera.
+screenshot_owner_repair() {
+  rm -rf "$WS/screenshots" && docker exec "$TB97" sh -c 'mkdir -p "$1/screenshots/generated" && echo x > "$1/screenshots/generated/previa.txt" && ln -s /etc "$1/screenshots/original"' _ "$WS" || return 1
+  [ "$(stat -c %u "$WS/screenshots")" = 0 ] || return 1
+  prepare_screens() { env GK_REPO="$REPO" GK_WS="$WS" GEKKO_TOOLBOX_IMAGE="$IMAGE" node --no-warnings --experimental-strip-types -e '
+    const m = await import(process.env.GK_REPO + "/toolbox/gekko-workspace.ts"); m.prepareScreenshotDirs(process.env.GK_WS);'; }
+  ! prepare_screens 2>/dev/null && [ "$(stat -c %u /etc)" = 0 ] || return 1
+  docker exec "$TB97" rm "$WS/screenshots/original" && prepare_screens &&
+    [ "$(stat -c %u "$WS/screenshots" "$WS/screenshots/browser" "$WS/screenshots/generated" "$WS/screenshots/original" | sort -u)" = "$(id -u)" ] &&
+    [ "$(cat "$WS/screenshots/generated/previa.txt")" = x ]
+}
+check "TBX-014: screenshots/ de root vuelve al operador sin tocar su contenido ni seguir enlaces" screenshot_owner_repair
+
+# 100-AC4: el contenedor genera la captura como root; la excepción host validada registra la evidencia visual.
+mkdir -p "$WS/screenshots/generated"
+docker exec "$TB97" sh -c 'printf "%s\n" "HTTP/1.1 200 OK" "Authorization: Bearer tok_secret_demo_12345" > "$1/http-capture.txt"' _ "$WS"
+evidence_shot_100() {
+  docker exec "$TB97" python3 -I "$TOOLS/evidence_shot.py" --input "$WS/http-capture.txt" --output "$WS/screenshots/generated/http_proof.png" --title "Prueba HTTP" &&
+    [ "$(stat -c %u "$WS/screenshots/generated/http_proof.png")" = 0 ]
+}
+check "100-AC4: evidence_shot genera PNG redactado como uid=0 dentro de la toolbox" evidence_shot_100
+visual_ledger_100() {
+  env GK_REPO="$REPO" GK_WS="$WS" node --no-warnings --experimental-strip-types -e '
+    import { execFileSync } from "node:child_process";
+    const m = await import(process.env.GK_REPO + "/toolbox/gekko-workspace.ts");
+    const command = "python3 " + process.env.GK_REPO + "/.claude/tools/findings.py add --title visual-http --severity info --target 192.0.2.10 --screenshot screenshots/generated/http_proof.png --screenshot-caption '\''Prueba HTTP toolbox'\''";
+    const lp = m.parseLedgerCliArgv(command, process.env.GK_WS, process.env.GK_WS, process.env.GK_REPO);
+    if (lp?.kind !== "ok") process.exit(2);
+    execFileSync(lp.file, lp.args, { cwd: process.env.GK_WS, env: process.env, stdio: "ignore" });
+  ' &&
+    grep -q '"via":"cli"' "$WS/evidencia/galeria.jsonl" &&
+    SHOT_SHA="$(sha256sum "$WS/screenshots/generated/http_proof.png" | cut -d' ' -f1)" &&
+    [ -f "$WS/evidencia/$SHOT_SHA.png" ]
+}
+check "100-AC4: parseLedgerCliArgv ejecuta findings.py add con screenshot y crea galería/evidencia content-addressed" visual_ledger_100
+docker exec "$TB97" rm -f "$WS/screenshots/generated/http_proof.png" "$WS/http-capture.txt" >/dev/null 2>&1 || true
 
 if [ "$FAILS" -ne 0 ]; then echo "FAIL: $FAILS caso(s) de Docker real" >&2; exit 1; fi
 echo "PASS: ensureToolbox real (crea, reutiliza, rehúsa ajenos); 030 filtro de salida (sólo el scope, en cualquier forma; root no lo toca; recarga; sin lateral no hay red); 051 acceso operador (SOCKS5 127.0.0.1+UID, invariante sin egress propio, /etc/hosts sin DNS, loopback/IP propia/rebind rechazados, VPN tun*, recarga en vivo, gekko-op aislado, death-pact y falla cerrada); 052 salida internet (público + DNS, privadas/AF_PACKET/IPv6/entrante bloqueados, recarga @scope, cambio en vivo sin matar shells, invariante combinado con puente SOCKS5 y shell de 051, exclusión VPN); 053 red por workspace (VPN guardada sin GEKKO_OVPN, gekko-op sin GEKKO_OVPN, coexistencia con internet, reemplazo A1a por ID); H2 .pi-sessions enmascarado; M3 exec/scope.txt/AUTHORIZATION.md de sólo lectura; L5 ACL; T12 mounts/shell/cwd/cierre/artefacto; T13 20 altas simultáneas, ids únicos, campos iguales y visor local"

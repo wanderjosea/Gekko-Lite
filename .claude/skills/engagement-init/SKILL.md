@@ -23,6 +23,7 @@ engagements/<codename>/
 ├── AUTHORIZATION.md  # client: signed-order ref, scope, testing window, contacts, retention
 ├── notes.md          # central log — numbered phases (see pentest-cycle skill)
 ├── scripts/          # numbered, reproducible phase scripts: 01_recon.sh …
+├── screenshots/      # visual proofs per hypothesis/confirmed/refuted ({browser,generated,original}/ + SHA256SUMS, SOURCE.txt)
 ├── canaries/         # callback/canary test files (optional, web/print targets)
 └── loot/             # captured creds/hashes/dumps — creds.md vault (stays in this private repo)
 ```

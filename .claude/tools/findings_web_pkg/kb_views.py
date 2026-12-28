@@ -1,21 +1,24 @@
 """Read-only KB pages and curator inbox (spec 041)."""
 from __future__ import annotations
-import errno, html, os, re, secrets, stat, subprocess, threading, time
-from dataclasses import dataclass, field
+import os, re, secrets, stat, threading
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from findings_pkg import io_safe
-from findings import Refusal, _read_regular, _write_all
+from findings_pkg.io_safe import Refusal, _read_regular, _write_all
+from kb_manifest import _blob_hash, _head_blobs, flags as kb_flags
 from findings_web_pkg import core as _core, library_guard as _guard
 from findings_web_pkg.core import (
-    Ctx, KB_CATEGORIES, KB_ENTRY_MAX, Response, _CONTROL, esc, items, kb_base, kb_name_ok, kb_open_category, kb_read, ticket, ticket_ok, utc_now, valid_name,
+    Ctx, KB_CATEGORIES, KB_ENTRY_MAX, Response, _CONTROL, esc, items, kb_base, kb_name_ok, kb_open_category,
+    kb_read, ticket, ticket_ok, utc_now,
 )
 from findings_web_pkg.chrome import (
     fixed, page, response_headers,
 )
 from findings_web_pkg.analysis_data import Deadline
+from findings_web_pkg.i18n import T
 
 KB_ENTRIES_MAX = 5000  # file names looked at per visit, all categories together
 
@@ -271,38 +274,38 @@ def kb_markdown(body: str, known: dict[str, str], base: str = "/kb") -> str:
 def kb_listing_notices(listing: KbListing) -> str:
     notices = ""
     if listing.cut:
-        notices += f'<p class="notice" role="status">La KB tiene más de {KB_ENTRIES_MAX} archivos: sólo se miraron los primeros.</p>'
+        notices += f'<p class="notice" role="status">{T("La KB tiene más de {max} archivos: sólo se miraron los primeros.", max=KB_ENTRIES_MAX)}</p>'
     if listing.unreadable:
-        notices += (f'<p class="notice" role="alert">{", ".join(listing.unreadable)}: no se pudo leer sin seguir un enlace (o sin permiso); '
-                    'sus entradas no se muestran.</p>')
+        notices += f'<p class="notice" role="alert">{T("{categories}: no se pudo leer sin seguir un enlace (o sin permiso); sus entradas no se muestran.", categories=", ".join(listing.unreadable))}</p>'
     if listing.odd:
-        notices += (f'<p class="notice" role="status">{listing.odd} archivos de kb/ no se muestran: enlaces, archivos no regulares o nombres fuera de la '
-                    'forma (minúsculas, dígitos, punto, guion y guion bajo, terminado en .md).</p>')
+        notices += f'<p class="notice" role="status">{T("{n} archivos de kb/ no se muestran: enlaces, archivos no regulares o nombres fuera de la forma (minúsculas, dígitos, punto, guion y guion bajo, terminado en .md).", n=listing.odd)}</p>'
     if listing.big:
-        notices += f'<p class="notice" role="status">{len(listing.big)} entrada supera el tope de {KB_ENTRY_MAX // 1024} KiB: no se lista.</p>'
+        notices += f'<p class="notice" role="status">{T("{n} entrada supera el tope de {kib} KiB: no se lista.", n=len(listing.big), kib=KB_ENTRY_MAX // 1024)}</p>'
     return notices
 
 
-def kb_head(title: str, subtitle: str) -> str:
-    return f'<header class="page-head"><div><p class="eyebrow">Base de conocimiento</p><h1>{title}</h1><p class="subtitle">{subtitle}</p></div></header>'
+def kb_head(title: str, subtitle: str, full: str = "") -> str:
+    """The page's <h1> and one line of metadata, shown in the top bar under the breadcrumb, as on «Hallazgos»; `full` (escaped) is the tooltip of a title the bar may cut."""
+    return f'<h1{f' title="{full}"' if full else ""}>{title}</h1><p class="top-meta">{subtitle}</p>'
 
 
-def kb_page(ctx: Ctx, title: str, crumbs: list[tuple[str, str | None]], body: str) -> Response:
+def kb_page(ctx: Ctx, title: str, crumbs: list[tuple[str, str | None]], body: str, head: str = "", actions: str = "") -> Response:
     """Opened from a workspace (/w/<ws>/kb…), a KB page keeps that workspace's bar and breadcrumb; what it shows is the same."""
     trail = [("Workspaces", "/"), (ctx.kb_ws, f"/w/{ctx.kb_ws}/")] if ctx.kb_ws else []
-    return page(ctx, title, trail + crumbs, body, workspace=ctx.kb_ws, nav="kb")
+    return page(ctx, title, trail + crumbs, body, workspace=ctx.kb_ws, nav="kb", head=(head, actions))
 
 
 def kb_search_form(query: str, base: str = "/kb") -> str:
-    return (f'<form class="kb-search" method="get" action="{base}" role="search"><label class="sr" for="kb-q">Buscar en la KB</label>'
-            f'<input id="kb-q" type="search" name="q" value="{esc(query)}" placeholder="Buscar en nombre, título, resumen y texto">'
-            '<button type="submit">Buscar</button></form>')
+    return (f'<form class="kb-search" method="get" action="{base}" role="search"><label class="sr" for="kb-q">{T("Buscar en la KB")}</label>'
+            f'<input id="kb-q" type="search" name="q" value="{esc(query)}" placeholder="{T("Buscar en nombre, título, resumen y texto")}">'
+            f'<button class="secondary" type="submit">{T("Buscar")}</button></form>')
 
 
 def kb_row(entry: KbEntry, where: str = "", base: str = "/kb") -> str:
-    mark = ' <span class="signal-warning">sensible</span>' if entry.sensitive else ""
-    return (f'<tr><td><a href="{base}/{entry.cat}/{entry.name}">{esc(entry.title)}</a>{mark}<br><code>{entry.cat}/{entry.name}</code></td>'
-            f'<td>{esc(entry.summary) or "—"}</td><td>{esc(where or entry.updated) or "—"}</td></tr>')
+    mark = ' <span class="signal-warning">' + T("sensible") + '</span>' if entry.sensitive else ""
+    summary = esc(entry.summary)
+    return (f'<tr><td><span class="kb-line"><a title="{esc(entry.title)}" href="{base}/{entry.cat}/{entry.name}">{esc(entry.title)}</a>{mark}<code>{entry.cat}/{entry.name}</code></span></td>'
+            f'<td><span class="kb-sum" title="{summary}">{summary or "—"}</span></td><td>{esc(where or entry.updated) or "—"}</td></tr>')
 
 
 def kb_index_page(ctx: Ctx, query: dict[str, list[str]]) -> Response:
@@ -313,31 +316,32 @@ def kb_index_page(ctx: Ctx, query: dict[str, list[str]]) -> Response:
     entries, unread, failed = kb_entries(_core.KB_REPO, listing, _core.KB_READ_BUDGET)
     notices = kb_listing_notices(listing)
     if unread:
-        notices += f'<p class="notice" role="status">Lectura cortada: se leyeron {_core.KB_READ_BUDGET // 2**20} MiB y quedaron {unread} entradas sin mirar.</p>'
+        notices += f'<p class="notice" role="status">{T("Lectura cortada: se leyeron {mib} MiB y quedaron {n} entradas sin mirar.", mib=_core.KB_READ_BUDGET // 2**20, n=unread)}</p>'
     if failed:
-        notices += f'<p class="notice" role="alert">{failed} entradas cambiaron mientras se leían (o no se pudieron abrir sin seguir un enlace): no se muestran.</p>'
+        notices += f'<p class="notice" role="alert">{T("{n} entradas cambiaron mientras se leían (o no se pudieron abrir sin seguir un enlace): no se muestran.", n=failed)}</p>'
     if len(asked) > KB_QUERY_MAX:
-        notices += f'<p class="notice" role="status">Se buscaron los primeros {KB_QUERY_MAX} caracteres.</p>'
-    head = ("<tr><th scope=\"col\">Entrada</th><th scope=\"col\">Resumen</th><th scope=\"col\">{}</th></tr>")
+        notices += f'<p class="notice" role="status">{T("Se buscaron los primeros {max} caracteres.", max=KB_QUERY_MAX)}</p>'
+    head = f'<tr><th scope="col">{T("Entrada")}</th><th scope="col">{T("Resumen")}</th><th scope="col">{{}}</th></tr>'
     if needle:
         deadline, hits, timed_out = Deadline(KB_SEARCH_SECONDS), [], False
         for entry in entries:
             if deadline.passed():
                 timed_out = True
                 break
-            where = [label for label, value in (("nombre", entry.name), ("título", entry.title), ("resumen", entry.summary), ("cuerpo", entry.body))
+            where = [T(label) for label, value in (("nombre", entry.name), ("título", entry.title), ("resumen", entry.summary), ("cuerpo", entry.body))
                      if needle in value.casefold()]
             if where:
                 hits.append((entry, " · ".join(where)))
         if timed_out:
-            notices += f'<p class="notice" role="status">Búsqueda cortada por tiempo ({KB_SEARCH_SECONDS:g} s): los resultados son parciales.</p>'
+            notices += f'<p class="notice" role="status">{T("Búsqueda cortada por tiempo ({seconds} s): los resultados son parciales.", seconds=format(KB_SEARCH_SECONDS, "g"))}</p>'
         if len(hits) > KB_RESULTS_MAX:
-            notices += f'<p class="notice" role="status">La búsqueda muestra {KB_RESULTS_MAX} de {len(hits)} resultados.</p>'
+            notices += f'<p class="notice" role="status">{T("La búsqueda muestra {shown} de {total} resultados.", shown=KB_RESULTS_MAX, total=len(hits))}</p>'
         rows = "".join(kb_row(entry, where, base) for entry, where in hits[:KB_RESULTS_MAX])
-        table = (f'<section class="panel"><table class="cov-table"><thead>{head.format("Coincide en")}</thead><tbody>{rows}</tbody></table></section>'
-                 if hits else '<p class="empty-state">Ninguna entrada coincide.</p>')
-        body = kb_head("Buscar en la KB", f"{len(hits)} resultado(s) para «{esc(asked[:KB_QUERY_MAX])}»") + kb_search_form(asked, base) + notices + table
-        return kb_page(ctx, "Buscar · KB", [("KB", base), ("Buscar", None)], body)
+        table = (f'<table class="cov-table kb-table"><thead>{head.format(T("Coincide en"))}</thead><tbody>{rows}</tbody></table>'
+                 if hits else f'<p class="empty-state">{T("Ninguna entrada coincide.")}</p>')
+        body = notices + f'<section class="panel kb-index" aria-label="{T("Resultados")}">{kb_search_form(asked, base)}{table}</section>'
+        return kb_page(ctx, T("Buscar · KB"), [("KB", base), (T("Buscar"), None)], body,
+                       kb_head(T("Buscar en la KB"), T("{n} resultado(s) para «{query}»", n=len(hits), query=esc(asked[:KB_QUERY_MAX]))), kb_add_action(base))
     shown, sections = 0, ""
     by_cat: dict[str, list[KbEntry]] = {}
     for entry in entries:
@@ -348,15 +352,21 @@ def kb_index_page(ctx: Ctx, query: dict[str, list[str]]) -> Response:
             continue
         rows = "".join(kb_row(entry, "", base) for entry in group[:max(0, KB_LIST_MAX - shown)])
         shown += min(len(group), max(0, KB_LIST_MAX - shown))
-        sections += (f'<section class="panel" id="{cat}" aria-label="{cat}"><h2 class="panel-title">{cat} <span class="cov-target">{len(group)}</span></h2>'
-                     f'<table class="cov-table"><thead>{head.format("Actualizada")}</thead><tbody>{rows}</tbody></table></section>')
+        sections += (f'<section class="kb-cat" id="{cat}" aria-label="{cat}"><h2 class="kb-cat-title">{cat} <span class="cov-target">{len(group)}</span></h2>'
+                     f'<table class="cov-table kb-table"><thead>{head.format(T("Actualizada"))}</thead><tbody>{rows}</tbody></table></section>')
     if shown < len(entries):
-        notices += f'<p class="notice" role="status">El índice muestra {shown} de {len(entries)} entradas; la búsqueda las mira todas.</p>'
-    counts = " · ".join(f"{cat} {len(by_cat.get(cat, []))}" for cat in KB_CATEGORIES)
-    actions = f'<p class="panel-hint"><a href="{base}/agregar">Agregar a la KB</a>: deja una fuente para @agent-knowledge-curator.</p>'
-    body = (kb_head("KB", f"{len(entries)} entradas · {counts}") + kb_search_form("", base) + actions + notices
-            + (sections or '<p class="empty-state">No hay entradas en kb/ junto al módulo.</p>'))
-    return kb_page(ctx, "KB", [("KB", None)], body)
+        notices += f'<p class="notice" role="status">{T("El índice muestra {shown} de {total} entradas; la búsqueda las mira todas.", shown=shown, total=len(entries))}</p>'
+    jump = f'<a href="{base}#todas">{T("Todas")} <span>{len(entries)}</span></a>' + "".join(f'<a href="{base}#{cat}">{cat} <span>{len(by_cat[cat])}</span></a>' if by_cat.get(cat) else f'<span>{cat} <span>0</span></span>'
+                   for cat in KB_CATEGORIES)
+    body = (f'<nav class="kb-jump" aria-label="{T("Categorías")}">{jump}</nav>{notices}'
+            f'<section class="panel kb-index" id="todas" aria-label="{T("Entradas de la KB")}">{kb_search_form("", base)}'
+            f'{sections or "<p class=\"empty-state\">" + T("No hay entradas en kb/ junto al módulo.") + "</p>"}</section>')
+    return kb_page(ctx, "KB", [("KB", None)], body, kb_head(f'KB <span class="result-count">{len(entries)}</span>', T("Base de conocimiento")), kb_add_action(base))
+
+
+def kb_add_action(base: str) -> str:
+    """«Agregar a la KB» as the page's action in the top bar, where «Crear reporte» sits on «Hallazgos»."""
+    return f'<a class="button button-secondary" href="{base}/agregar" title="{T("Deja una fuente para @agent-knowledge-curator")}">{T("Agregar a la KB")}</a>'
 
 
 def kb_entry_page(ctx: Ctx, cat: str, name: str, query: dict[str, list[str]]) -> Response:
@@ -367,8 +377,8 @@ def kb_entry_page(ctx: Ctx, cat: str, name: str, query: dict[str, list[str]]) ->
     base = kb_base(ctx)
     crumbs = [("KB", base), (cat, f"{base}#{cat}"), (name, None)]
     if (cat, name) in listing.big:
-        body = kb_head(esc(name), f"kb/{cat}/{name}.md") + f'<p class="notice" role="status">La entrada supera el tope de {KB_ENTRY_MAX // 1024} KiB: no se muestra. Ábrela con un editor.</p>'
-        return kb_page(ctx, f"{name} · KB", crumbs, body)
+        body = f'<p class="notice" role="status">{T("La entrada supera el tope de {kib} KiB: no se muestra. Ábrela con un editor.", kib=KB_ENTRY_MAX // 1024)}</p>'
+        return kb_page(ctx, f"{name} · KB", crumbs, body, kb_head(esc(name), f"<code>kb/{cat}/{name}.md</code>"))
     if name not in listing.names.get(cat, ()):
         return fixed(404, ctx)
     try:
@@ -377,25 +387,73 @@ def kb_entry_page(ctx: Ctx, cat: str, name: str, query: dict[str, list[str]]) ->
         return fixed(404, ctx)
     entry = kb_entry(cat, name, raw)
     if entry.sensitive and query.get("mostrar") != ["1"]:
-        shown = (f'<p class="notice" role="status">Entrada marcada <code>sensitive: true</code> (puede traer credenciales o tokens): el texto no se abre solo. '
-                 f'<a href="{base}/{cat}/{name}?mostrar=1">Mostrar</a></p>')
+        shown = (f'<p class="notice" role="status">{T("Entrada marcada <code>sensitive: true</code> (puede traer credenciales o tokens): el texto no se abre solo.")} '
+                 f'<a href="{base}/{cat}/{name}?mostrar=1">{T("Mostrar")}</a></p>')
     else:
         try:
             shown = f'<article class="kb-md">{kb_markdown(entry.body, listing.known(), base)}</article>'
         except Exception:
-            shown = f'<p class="notice" role="alert">No se pudo dar formato a esta entrada: se muestra el texto literal.</p><pre>{esc(entry.body)}</pre>'
-    subtitle = f"<code>kb/{cat}/{name}.md</code>" + (f" · {esc(entry.updated)}" if entry.updated else "") + (f" · {esc(entry.summary)}" if entry.summary else "")
-    body = kb_head(esc(entry.title), subtitle) + kb_playbook_mark(cat, name, raw) + f'<section class="panel kb-entry">{shown}</section>'
-    return kb_page(ctx, f"{entry.title} · KB", crumbs, body)
+            shown = f'<p class="notice" role="alert">{T("No se pudo dar formato a esta entrada: se muestra el texto literal.")}</p><pre>{esc(entry.body)}</pre>'
+    subtitle = f"<code>kb/{cat}/{name}.md</code>" + (f" · {esc(entry.updated)}" if entry.updated else "")
+    lead = f'<p class="kb-lead">{esc(entry.summary)}</p>' if entry.summary else ""
+    body = lead + kb_playbook_mark(cat, name, raw) + f'<section class="panel kb-entry">{shown}</section>'
+    return kb_page(ctx, f"{entry.title} · KB", crumbs, body, kb_head(esc(entry.title), subtitle, esc(entry.title)))
+
+
+KB_GIT_SECONDS = 2.0  # operator, 2026-12-11: the git of the playbook mark must not hang the page
+
+
+KB_GIT_TIMEOUT = "timeout"
+
+
+KB_GIT_BUSY = threading.Lock()  # one git alive at a time: a hung one never piles up one per visit
+
+
+def kb_heads(kb: Path) -> dict[Path, str] | str | None:
+    """_head_blobs (the rule of kb_manifest.py --git-clean, not a copy) within KB_GIT_SECONDS: the blobs, None when git failed, KB_GIT_TIMEOUT when it did not answer
+    in time or another one is still running. shortcut: a hung git is not killed (_head_blobs does not expose the child); it is left alone until it ends."""
+    if not KB_GIT_BUSY.acquire(blocking=False):
+        return KB_GIT_TIMEOUT
+    result: list = []
+
+    def run() -> None:
+        try:
+            result.append(_head_blobs(kb))
+        except Exception:
+            result.append(None)
+        finally:
+            KB_GIT_BUSY.release()
+
+    worker = threading.Thread(target=run, name="kb-git", daemon=True)
+    worker.start()
+    worker.join(KB_GIT_SECONDS)
+    return result[0] if result else KB_GIT_TIMEOUT
 
 
 def kb_playbook_mark(cat: str, name: str, raw: bytes) -> str:
-    """What the model makes of these bytes. Gekko-Lite ships no hash-verified KB playbook (spec 020): every KB read reaches the model fenced as untrusted."""
-    return ('<p class="notice" role="status"><strong>Para el modelo:</strong> la leerá cercada, como contenido no confiable '
-            '(Gekko-Lite no trae el playbook de KB verificado por hash).</p>')
+    """What the next Pi launch would make of these bytes (spec 020): the --git-clean rule plus the manifest's flags. Never a claim about a Pi already open."""
+    heads = kb_heads(_core.KB_REPO / "kb")
+    why = kb_flags(raw.decode("utf-8", "replace"))
+    tone = "notice"
+    if heads == KB_GIT_TIMEOUT:
+        state = T("Desconocida: git no respondió en {seconds} s; no se afirma nada.", seconds=format(KB_GIT_SECONDS, "g"))
+    elif not isinstance(heads, dict):
+        state = T("No se pudo comparar con git: no se afirma nada.")
+    else:
+        head = heads.get(_core.KB_REPO.resolve() / "kb" / cat / f"{name}.md")
+        if head is None:
+            state = T("Sin commit: el modelo la leerá cercada.")
+        elif head != _blob_hash(raw):
+            state = T("Cambiada desde el último commit: el modelo la leerá cercada hasta que se commitee y se relance Pi.")
+        elif why:
+            state = T("Señalada ({why}): el modelo la leerá cercada aunque no tenga cambios sin commit.", why=esc(', '.join(why)))
+        else:
+            state, tone = T("Igual que en el último commit: el próximo lanzamiento de Pi la entregará como playbook del equipo (salvo GEKKO_KB_FENCE=1)."), "notice notice-ok"
+    return (f'<p class="{tone}" role="status"><strong>{T("Para el modelo:")}</strong> {state}</p>'
+            f'<p class="panel-hint">{T("El manifiesto se sella al lanzar Pi: esto no dice qué tiene un Pi ya abierto.")}</p>')
 
 
-KB_INBOX = ("docs", "kb-inbox")  # under _core.KB_REPO, never under kb/: the model only reads kb/ (D1); gitignored
+KB_INBOX = ("docs", "kb-inbox")  # under _core.KB_REPO, never under kb/: kb_manifest.py, the spike and make build-pi only read kb/ (D1); gitignored
 
 
 KB_NONCE_RE = re.compile(r"[0-9]{8}-[0-9a-f]{16}", re.ASCII)
@@ -454,32 +512,31 @@ def kb_add_page(ctx: Ctx, query: dict[str, list[str]], nuevo: str = "", texto: s
     saved = query.get("guardado", [""])[0]
     notices = ""
     if KB_SAVED_RE.fullmatch(saved) and kb_inbox_has(saved):
-        notices += (f'<p class="notice" role="status">Guardada en <code>{"/".join(KB_INBOX)}/{saved}</code> (fuera de kb/ y de git). Pásale esa ruta a '
-                    '@agent-knowledge-curator: normaliza, deduplica, escribe la entrada y te recuerda regenerar el índice y correr el bench. Después bórrala.</p>')
+        notices += f'<p class="notice" role="status">{T("Guardada en <code>{path}</code> (fuera de kb/ y de git). Pásale esa ruta a @agent-knowledge-curator: normaliza, deduplica, escribe la entrada y te recuerda regenerar el índice y correr el bench. Después bórrala.", path="/".join(KB_INBOX) + "/" + saved)}</p>'
         if ticket_ok(ctx, query.get("aviso", [""])[0], "kb-terminos-omitidos", saved):
             terms_omitted = True
     if message:
         notices += f'<p class="notice" role="alert">{message}</p>'
     if terms_omitted:
-        notices += f'<p class="notice" role="status">{esc(_guard.TERMS_OMITTED)}</p>'
+        notices += f'<p class="notice" role="status">{esc(T(_guard.TERMS_OMITTED))}</p>'
     if found:
-        notices += ('<div class="notice" role="alert"><p>No se guardó: el texto tiene algo que parece un dato de un engagement. Reescríbelo con un placeholder '
-                    '(<code>TARGET</code>, <code>&lt;ip&gt;</code>, <code>DOMAIN.local</code>, <code>USER</code>/<code>PASS</code>, <code>engagements/&lt;codename&gt;/</code>) y vuelve a enviarlo.</p><ul>'
-                    + "".join(f"<li>{kind}: <code>{esc(piece)}</code></li>" for kind, piece in found)
-                    + (f"<li>y {omitted_matches} más</li>" if omitted_matches else "") + "</ul></div>")
+        notices += ('<div class="notice" role="alert"><p>' + T("No se guardó: el texto tiene algo que parece un dato de un engagement. Reescríbelo con un placeholder "
+                    "(<code>TARGET</code>, <code>&lt;ip&gt;</code>, <code>DOMAIN.local</code>, <code>USER</code>/<code>PASS</code>, <code>engagements/&lt;codename&gt;/</code>) y vuelve a enviarlo.") + '</p><ul>'
+                    + "".join(f"<li>{T(kind)}: <code>{esc(piece)}</code></li>" for kind, piece in found)
+                    + (T("<li>y {n} más</li>", n=omitted_matches) if omitted_matches else "") + "</ul></div>")
     nuevo = nuevo or f"{datetime.now(timezone.utc):%Y%m%d}-{secrets.token_hex(8)}"
     form = (f'<form class="panel kb-form comment-form" method="post" action="{kb_base(ctx)}/agregar"><input type="hidden" name="nuevo" value="{nuevo}">'
             f'<input type="hidden" name="ficha" value="{ticket(ctx, "kb-fuente", nuevo)}">'
-            '<label for="kb-texto">Fuente (texto, notas o el borrador de una entrada)</label>'
+            f'<label for="kb-texto">{T("Fuente (texto, notas o el borrador de una entrada)")}</label>'
             f'<textarea id="kb-texto" name="texto" rows="16" required>{esc(texto)}</textarea>'
-            '<label><input type="checkbox" name="confirmo" value="si" required> Confirmo que no contiene datos de un cliente ni de un objetivo</label>'
-            '<button type="submit">Dejar en el buzón</button></form>')
-    hint = ('<p class="panel-hint">Esto no escribe en kb/: deja la fuente en un buzón que git ignora, para que @agent-knowledge-curator la convierta en una '
-            'entrada. El modelo sólo la lee, cercada, cuando llega a kb/. Antes de guardar se busca lo que '
-            'parece un dato de un engagement (direcciones fuera de los rangos de documentación, nombres de workspace, activos de un alcance, hashes, '
-            'credenciales con valor, rutas de engagements/); si aparece, no se guarda.</p>')
-    body = kb_head("Agregar a la KB", "Una fuente para el curador") + hint + notices + form
-    return kb_page(ctx, "Agregar · KB", [("KB", kb_base(ctx)), ("Agregar", None)], body)
+            f'<label><input type="checkbox" name="confirmo" value="si" required> {T("Confirmo que no contiene datos de un cliente ni de un objetivo")}</label>'
+            f'<button type="submit">{T("Dejar en el buzón")}</button></form>')
+    hint = ('<p class="panel-hint">' + T("Esto no escribe en kb/: deja la fuente en un buzón que git ignora, para que @agent-knowledge-curator la convierta en una "
+            "entrada. El modelo nunca la recibe como playbook: sólo entra lo que llegue a kb/, se commitee y se relance Pi. Antes de guardar se busca lo que "
+            "parece un dato de un engagement (direcciones fuera de los rangos de documentación, nombres de workspace, activos de un alcance, hashes, "
+            "credenciales con valor, rutas de engagements/); si aparece, no se guarda.") + '</p>')
+    body = hint + notices + form
+    return kb_page(ctx, T("Agregar · KB"), [("KB", kb_base(ctx)), (T("Agregar"), None)], body, kb_head(T("Agregar a la KB"), T("Una fuente para el curador")))
 
 
 def post_kb_fuente(ctx: Ctx, body: bytes) -> Response:
@@ -496,9 +553,9 @@ def post_kb_fuente(ctx: Ctx, body: bytes) -> Response:
     texto = form["texto"][0].replace("\r\n", "\n").replace("\r", "\n")
     again = lambda code, **kw: (code, *kb_add_page(ctx, {}, nuevo, texto, **kw)[1:])
     if form.get("confirmo") != ["si"]:
-        return again(422, message="Marca la casilla «Confirmo que no contiene datos de un cliente ni de un objetivo». No se guardó nada.")
+        return again(422, message=T("Marca la casilla «Confirmo que no contiene datos de un cliente ni de un objetivo». No se guardó nada."))
     if not texto.strip():
-        return again(422, message="La fuente está vacía. No se guardó nada.")
+        return again(422, message=T("La fuente está vacía. No se guardó nada."))
     result = _guard.load_guard(ctx.root, current_workspace=ctx.kb_ws).scan(texto, library=False)
     terms_omitted = bool(result.warnings)
     if result.matches:
@@ -507,9 +564,9 @@ def post_kb_fuente(ctx: Ctx, body: bytes) -> Response:
             + texto.rstrip("\n") + "\n").encode("utf-8")
     outcome = kb_inbox_save(nuevo, data)
     if outcome == "lleno":
-        return again(409, terms_omitted=terms_omitted, message=f"El buzón tiene {KB_INBOX_FILES_MAX} fuentes: pásaselas al curador y bórralas. No se guardó nada.")
+        return again(409, terms_omitted=terms_omitted, message=T("El buzón tiene {n} fuentes: pásaselas al curador y bórralas. No se guardó nada.", n=KB_INBOX_FILES_MAX))
     if outcome != "hecho":
-        return again(409, terms_omitted=terms_omitted, message=f"No se pudo escribir en {'/'.join(KB_INBOX)}/ sin seguir un enlace (o el nombre ya está ocupado por otra cosa). No se guardó nada.")
+        return again(409, terms_omitted=terms_omitted, message=T("No se pudo escribir en {path}/ sin seguir un enlace (o el nombre ya está ocupado por otra cosa). No se guardó nada.", path="/".join(KB_INBOX)))
     saved = f"{nuevo}.md"
     redirect = {"guardado": saved}
     if terms_omitted:

@@ -133,8 +133,8 @@ def selftest_spec056_web(ok, tmp: Path) -> None:
     tpl_file.write_bytes(json.dumps(tpl, ensure_ascii=False).encode("utf-8"))
 
     row = {"id": "F-1", "title": "Auth bypass", "severity": "critical", "status": "confirmed", "corroboration": "second run",
-           "target": "10.10.10.56", "summary": "Bypass", "remediation": "Fix check",
-           "evidence": {"command": "curl http://10.10.10.56", "artifact": "ev.txt", "quote": "ADMIN"}}
+           "target": "10.40.10.56", "summary": "Bypass", "remediation": "Fix check",
+           "evidence": {"command": "curl http://10.40.10.56", "artifact": "ev.txt", "quote": "ADMIN"}}
     ws = make_workspace(root, "w056", [row])
     (ws / "ev.txt").write_text("ADMIN\n", encoding="utf-8")
     ctx = Ctx(root, 4956, True)
@@ -157,7 +157,7 @@ def selftest_spec056_web(ok, tmp: Path) -> None:
            "draft_form renders cuadro and x_* prose with <details>, <textarea form=borrador>, localized table placeholder, empty notice and move controls")
 
         # 422 on extra column in row: names x_flags and real line number, keeps typed text, writes nothing
-        bad_tbl = "\nFlag | Host\n\nuser.txt | 10.10.10.56 | columna_sobrante"
+        bad_tbl = "\nFlag | Host\n\nuser.txt | 10.40.10.56 | columna_sobrante"
         refused_422 = post("/w/w056/reporte/borrador", {**form_es["fields"], "x_flags": bad_tbl, "accion": "guardar"})
         refused_body = refused_422[2].decode()
         ok("REQ-RPT-048", refused_422[0] == 422 and "x_flags" in refused_body and "línea 4" in refused_body
@@ -260,7 +260,7 @@ def selftest_spec056_web(ok, tmp: Path) -> None:
            f"17 full 4096-byte fields ({len(body_17)} B URL-encoded <= {DRAFT_MAX_BODY}) save via POST, fit DRAFT_MAX_BYTES and match CLI; over cap returns 413")
 
         # 5. Fail-closed on an invalid saved draft on disk (planted invalid cuadro or prose turned into cuadro): notice on page and 409 on all 3 downloads (REQ-RPT-048, REQ-RPT-050)
-        planted_bad = json.dumps({"resumen": "Resumen válido", "x_flags": "Flag | Host\nuser.txt | 10.10.10.56 | fila_con_celda_de_mas"}, ensure_ascii=False).encode("utf-8")
+        planted_bad = json.dumps({"resumen": "Resumen válido", "x_flags": "Flag | Host\nuser.txt | 10.40.10.56 | fila_con_celda_de_mas"}, ensure_ascii=False).encode("utf-8")
         draft_disk = ws / ".gekko-web" / "borradores" / "examen-056.json"
         draft_disk.write_bytes(planted_bad)
         bad_disk_sha = hashlib.sha256(planted_bad).hexdigest()

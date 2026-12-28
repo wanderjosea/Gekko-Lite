@@ -35,7 +35,7 @@ def selftest_spec066_w6(ok, tmp: Path) -> None:
         st_rep, _, b_rep = respond("GET", "/w/ws66w6/reporte", "idioma=es", h_get, ctx)
         other_pages = [
             respond("GET", p, "", h_get, ctx)[2].decode("utf-8")
-            for p in ("/", "/w/ws66w6/", "/w/ws66w6/f/1", "/w/ws66w6/galeria", "/plantillas", "/kb")
+            for p in ("/", "/w/ws66w6/", "/w/ws66w6/f/1", "/w/ws66w6/galeria", "/kb")
         ]
         # Preview with unsaved values -> not exportable -> no PDF form
         rep_html = b_rep.decode("utf-8")

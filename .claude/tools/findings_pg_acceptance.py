@@ -196,7 +196,7 @@ def publication_and_service(root, repo):
     base = f"/w/{name}"
     digest = read_ledger(root, name).digest
     assert "Current DB fixture" in cli("list", path).stdout and "Current DB fixture" in cli("render", path).stdout
-    routes = ("/", "/cobertura", "/grafo", "/reporte", "/reporte.md")
+    routes = ("/", "/grafo", "/reporte", "/reporte.md")
     for route in routes:
         status, _, body = request(ctx, base + route, f"ledger={digest}")
         assert status == 200 and "Stale archived fixture" not in body and "Current DB fixture" in body, route

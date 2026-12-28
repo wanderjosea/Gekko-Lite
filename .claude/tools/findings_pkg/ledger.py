@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from findings_pkg import contract, coord, cut, cvss4, effects, history, io_safe, postgres
+from findings_pkg import images as _images
 from findings_pkg.io_safe import (
     FIELD_FILE_MAX_BYTES, OwnerRefusal, Refusal, _LINE_BREAKS, _NO_CONTROL, _blank,
     _control_files, _control_identity, _control_message, _oneline, _read_all,
@@ -107,12 +108,15 @@ def web_receipt_exists(ledger: Path) -> bool:
 
 
 @contextmanager
-def _cli_intention(args, operation: str):
+def _cli_intention(args, operation: str, *, extra: dict | None = None):
     request_id = getattr(args, "request_id", None) or secrets.token_hex(16)
     if not re.fullmatch(r"[A-Za-z0-9_-]{16,64}", request_id):
         raise Refusal("invalid_request_key", "clave de solicitud inválida")
     values = {k: v for k, v in vars(args).items() if k not in ("fn", "ledger", "request_id")}
-    value = _request.set((request_id, {"operation": operation, "values": values}))
+    body = {"operation": operation, "values": values}
+    if extra:
+        body.update(extra)  # e.g. screenshot_sha256: a retry of the same request-id with other image bytes must not replay silently
+    value = _request.set((request_id, body))
     try:
         yield
     finally:
@@ -622,14 +626,75 @@ def cvss_check(changes: dict):
     return check
 
 
+def _read_screenshot_file(ledger: Path, path: str) -> bytes:
+    """`--screenshot`: one image inside the workspace, never through a link, never a control file; uid 0 is read (REQ-RPT-088).
+    Every refusal names a fixed cause: no byte of the file and no host path."""
+    parts = Path(path).parts
+    if _blank(path) or not parts or Path(path).is_absolute() or ".." in parts or "\0" in path:
+        raise Refusal("screenshot_unreadable", "--screenshot: la ruta debe ser relativa al workspace (sin `..`, sin ruta absoluta ni NUL)")
+    refuse_control_artifact(ledger, path)
+    try:
+        fd = io_safe.web_open(ledger.parent, parts, os.O_RDONLY, read_owner=0)
+        try:
+            is_control = _control_identity(os.fstat(fd)) in _control_files(ledger)
+            data = _read_all(fd, _images.GALLERY_IMAGE_MAX_BYTES)
+        finally:
+            os.close(fd)
+    except (Refusal, OSError) as error:
+        cause = ("no existe dentro del workspace" if isinstance(error, FileNotFoundError)
+                 else "tiene un dueño no aceptado" if isinstance(error, OwnerRefusal)
+                 else "no se puede leer (sin permiso de lectura)" if isinstance(error, PermissionError)
+                 else f"supera {_images.GALLERY_IMAGE_MAX_BYTES} bytes" if isinstance(error, Refusal) and error.kind == "too_large"
+                 else "no es un archivo regular o se alcanza por un enlace simbólico" if isinstance(error, Refusal)
+                 else "no se puede leer dentro del workspace")
+        raise Refusal("screenshot_unreadable", f"--screenshot: el archivo {cause}") from None
+    if is_control:
+        raise Refusal("screenshot_control", "--screenshot: " + _control_message(path))
+    return data
+
+
+def _prepare_cli_screenshots(a, ledger: Path) -> tuple[list, list[str]]:
+    """Validate every `--screenshot` (and its caption) before any lock or write. `vars(a)` is left untouched: it stays JSON."""
+    shots = getattr(a, "screenshot", None) or []
+    inline = getattr(a, "screenshot_caption", None)
+    files = getattr(a, "screenshot_caption_file", None)
+    if not shots:
+        if inline or files:
+            raise Refusal("invalid_presentation", "--screenshot-caption[-file] exige --screenshot")
+        return [], []
+    if inline and files:
+        raise Refusal("field_file_conflict", "pasá --screenshot-caption o --screenshot-caption-file, no ambos; no se escribió nada")
+    if len(shots) > _images.UPLOAD_MAX_FILES:
+        raise Refusal("limit", f"más de {_images.UPLOAD_MAX_FILES} --screenshot por envío; no se guardó nada")
+    from findings_pkg import media
+    raw_captions = list(inline or [])
+    if files:
+        raw_captions = [read_field_file(ledger, p) for p in files]
+    if raw_captions:
+        if len(raw_captions) != len(shots):
+            raise Refusal("invalid_presentation", "hace falta exactamente un pie por --screenshot (o ninguno); no se escribió nada")
+        for caption in raw_captions:
+            if _blank(caption) or len(caption) > media.PIE_MAX or _LINE_BREAKS.search(caption) or not caption.isprintable():
+                raise Refusal("invalid_presentation", f"un pie no es válido (una línea de hasta {media.PIE_MAX} caracteres); no se escribió nada")
+    else:
+        raw_captions = [""] * len(shots)
+    blobs = [_read_screenshot_file(ledger, rel) for rel in shots]
+    prepared = _images.prepare_images(blobs)
+    if len(prepared) != len(blobs):
+        raise Refusal("already_attached", "la misma imagen aparece dos veces en --screenshot; no se escribió nada")
+    return prepared, raw_captions
+
+
 def cmd_add(a) -> None:
     ledger = Path(a.ledger)
     session_info = _resolve_cli_coord(ledger)
     _resolve_field_files(a, ledger, ("command", "output", "quote"))
     tok = _session.set(session_info)
     try:
-        with _cli_intention(a, "add"):
-            fid = add_row(ledger, vars(a), web=False)
+        prepared, captions = _prepare_cli_screenshots(a, ledger)
+        shot_extra = {"screenshot_sha256": [p.sha256 for p in prepared], "screenshot_captions": captions} if prepared else None
+        with _cli_intention(a, "add", extra=shot_extra):
+            fid = add_row(ledger, vars(a), web=False, screenshots=prepared, screenshot_captions=captions)
     except _Replay as saved:
         fid = str(saved)
     except Refusal as error:
@@ -703,7 +768,7 @@ def _check_add_evidence(ledger: Path, fid: str, artifact: str, quote: str) -> No
         raise Refusal("quote_not_found", "quote")
 
 
-def add_row(ledger: Path, fields: dict, *, web: bool) -> str:
+def add_row(ledger: Path, fields: dict, *, web: bool, screenshots=(), screenshot_captions=()) -> str:
     """Append under one lock. Web callers supply only decoded, unique form fields."""
     try:
         a = _web_add_args(fields) if web else SimpleNamespace(**fields)
@@ -745,6 +810,9 @@ def add_row(ledger: Path, fields: dict, *, web: bool) -> str:
                 "updated": _now(),
                 contract.VERSION_KEY: 1,
             }
+            if screenshots:
+                from findings_pkg import media  # media imports this module: resolved late
+                media.attach_row_images(ledger, row, images=screenshots, captions=screenshot_captions, status=row["status"], via="cli")
             contract.validate_v1(row)
             rows.append(row)
             _save(ledger, rows, result=fid)
@@ -959,12 +1027,22 @@ def cmd_set(a) -> None:
     extra = _optional_fields(a)
     tok = _session.set(session_info)
     try:
-        with _cli_intention(a, "set"):
+        prepared, captions = _prepare_cli_screenshots(a, ledger)
+        shot_extra = {"screenshot_sha256": [p.sha256 for p in prepared], "screenshot_captions": captions} if prepared else None
+        cvss_rule = cvss_check(extra)
+
+        def check(r: dict) -> None:
+            cvss_rule(r)
+            if prepared:
+                from findings_pkg import media  # media imports this module: resolved late
+                media.attach_row_images(ledger, r, images=prepared, captions=captions, status=a.status, via="cli")
+
+        with _cli_intention(a, "set", extra=shot_extra):
             _, row = set_row(ledger, a.id, status=a.status, quote=getattr(a, "quote", None),
                              corroboration=getattr(a, "corroboration", None), blocker=getattr(a, "blocker", None),
                              retest=getattr(a, "retest", None), refutation=getattr(a, "refutation", None), extra=extra,
                              artifact=getattr(a, "artifact", None), expect=getattr(a, "expect", None),
-                             check=cvss_check(extra), derived_from=getattr(a, "derived_from", None))
+                             check=check, derived_from=getattr(a, "derived_from", None))
     except _Replay as saved:
         print(_terminal(str(saved)))
         return

@@ -1,17 +1,12 @@
 #!/usr/bin/env bash
 # Pruebas de proceso (P) de la spec 008: sidebar real dentro de tmux anidado, sockets dedicados.
-# Uso:  bash tools/tui-test.sh            # checks deterministas (sin modelo ni red)
+# Uso:  bash tools/tui-test.sh            # sidebar + Pi 1.12.0 con mock SSE en loopback
 #       bash tools/tui-test.sh --live     # + smoke en vivo (opt-in): GEKKO_LLM_URL, GEKKO_LLM_KEY, GEKKO_LIVE_MODEL por entorno
 # Sale 0 solo si todo pasa; una línea FAIL por check fallido y "N passed, M failed" al final.
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 command -v tmux >/dev/null && command -v node >/dev/null || { echo "tui-test: faltan tmux y/o node" >&2; exit 2; }
 LIVE=0; [ "${1:-}" = "--live" ] && LIVE=1
-if [ "$LIVE" = 1 ]; then
-  version="$(python3 -IB "$REPO/tools/setup_compat.py" --pi-version)"
-  [ "$version" = 1.12.0 ] || { echo "Se requiere Pi 1.12.0 en PATH" >&2; exit 2; }
-  echo "Pi de la TUI · $(command -v pi) · $version"
-fi
 
 W="$(mktemp -d)"; IN="gekko-tui-test-$$-in"; OUT="gekko-tui-test-$$-out"; NEG="gekko-tui-test-$$-neg"
 TWO="gekko-tui-test-$$-two"; CLI="gekko-tui-test-$$-cli"
@@ -31,7 +26,7 @@ pcheck() { check "$1" "poll '${2//\'/\'\\\'\'}'"; } # como check, pero sondea ha
 # --- entorno del sidebar (el servidor interno lo hereda) ---
 export GEKKO_PANEL_STATE="$W/panel.json" GEKKO_SCOPE="$W/scope.txt" GEKKO_STALE_MS=600000 GEKKO_SIDEBAR_POLL_MS=100
 UI="$W/panel.ui.json"
-printf '192.0.2.5\n' > "$W/scope.txt"
+printf '10.40.10.5\n' > "$W/scope.txt"
 
 # genera panel.json fresco; $1 = noColor(0|1), $2 = SGR para todos los roles ("" = sin roles)
 gen_state() {
@@ -324,10 +319,17 @@ sleep 3
 check "T14: seis --fit simultáneos para la misma ventana dejan un solo rail" '[ "$(rails_in_a)" = 1 ]'
 t2 kill-server 2>/dev/null; tmux -L "$CLI" kill-server 2>/dev/null
 
+# --- Spec 090: integración con Pi real y proveedor local aislado ---
+if bash "$REPO/tools/tui-onboarding-test.sh"; then
+  PASS=$((PASS+1))
+else
+  FAIL=$((FAIL+1)); echo "FAIL: onboarding 090 con Pi real"
+fi
+
 # --- smoke en vivo (opt-in): endpoint y key solo por entorno, nunca impresos ---
 if [ "$LIVE" = 1 ]; then
-  if [ -z "${GEKKO_LLM_URL:-}" ] || [ -z "${GEKKO_LLM_KEY:-}" ] || [ -z "${GEKKO_LIVE_MODEL:-}" ]; then
-    FAIL=$((FAIL+1)); echo "FAIL: live: faltan GEKKO_LLM_URL / GEKKO_LLM_KEY / GEKKO_LIVE_MODEL"
+  if [ -z "${GEKKO_LLM_URL:-}" ] || [ -z "${GEKKO_LLM_KEY:-}" ] || [ -z "${GEKKO_LIVE_MODEL:-}" ] || ! command -v pi >/dev/null; then
+    FAIL=$((FAIL+1)); echo "FAIL: live: faltan GEKKO_LLM_URL / GEKKO_LLM_KEY / GEKKO_LIVE_MODEL o pi"
   else
     LS="gekko-tui-test-$$-live"; mkdir -p "$W/piagent" "$W/sess"; : > "$W/live-scope.txt"
     node -e 'const fs=require("fs"),e=process.env;fs.writeFileSync(process.argv[1]+"/models.json",JSON.stringify({providers:{live:{baseUrl:e.GEKKO_LLM_URL,apiKey:"$GEKKO_LLM_KEY",api:"openai-completions",models:[{id:e.GEKKO_LIVE_MODEL,reasoning:false}]}}}));fs.writeFileSync(process.argv[1]+"/settings.json",JSON.stringify({theme:"dark"}))' "$W/piagent"

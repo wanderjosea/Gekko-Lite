@@ -36,6 +36,7 @@ the two.
 - **"Pure function"** in a requirement means that only the exported function has a
   case; the wiring of the Pi handler that calls it (or skips it) is not
   proven.
+- **File laundering.** `write`/`edit` are local file operations exempt from the DoS, destructive and scope stages (`LOCAL_TOOLS`): a script naming an out-of-scope host is written without a block and later run with `bash x.sh`. In toolbox mode the egress filter, not the guard, stops the traffic.
 - **`panel.json` is a mirror, not an authority.** The rail draws whatever that
   file says if it has the valid shape and its guard is coherent (REQ-TUI-001):
   nothing authenticates who wrote it (limit of REQ-TUI-020). What the operator sees
@@ -47,6 +48,12 @@ The trust boundary is everything that decides what the model can do, or what the
 operator sees about security state. Files:
 
 - `toolbox/gekko-guard.ts`
+- `toolbox/guard/*`
+- `toolbox/gekko-panel.ts`
+- `toolbox/panel/*`
+- `toolbox/gekko-banner.ts`
+- `toolbox/shell-session.ts`
+- `toolbox/gekko-sidebar.mjs`
 - `toolbox/gekko-notify.ts`
 - `toolbox/gekko-notify.test.ts`
 - `toolbox/gekko-status.ts`
@@ -54,24 +61,25 @@ operator sees about security state. Files:
 - `toolbox/gekko-approval.test.ts`
 - `toolbox/gekko-approval-client.ts`
 - `toolbox/gekko-approval-client.test.ts`
-- `toolbox/gekko-workspace.test.ts`
-- `toolbox/gekko-telegram-ui.test.ts`
-- `toolbox/gekko-telegram-approval.ts`
-- `toolbox/gekko-telegram-approval.test.ts`
-- `toolbox/gekko-telegram-approval-e2e.test.ts`
 - `toolbox/telegram-port-contract.test.ts`
-- `toolbox/gekko-panel.ts`
-- `toolbox/shell-session.ts`
-- `toolbox/gekko-sidebar.mjs`
 - `.claude/tools/sanitize_target_content.py`
 - `.claude/tools/findings.py`
+- `.claude/tools/evidence_shot.py`
 - `.githooks/*`
+- `.githooks/trust-boundary.txt`
+- `.github/*`
 - `tools/pi-hitl.sh`
+- `tools/pi-pending.py`
+- `tools/tui-onboarding-test.sh`
+- `tools/tui-test.sh`
 - `tools/gekko-sidebar.sh`
 - `setup.sh`
 - `tools/setup_profile.py`
 - `tools/setup_compat.py`
 - `tools/setup-capabilities.json`
+- `tools/setup_onboarding.py`
+- `tools/setup_onboarding_selftest.py`
+- `tools/setup-pi-lock.json`
 - `tools/setup_profile_selftest.py`
 - `tools/setup_compat_selftest.py`
 - `.claude/tools/findings_pg_selftest.py`
@@ -79,15 +87,25 @@ operator sees about security state. Files:
 - `.claude/tools/findings_pg_setup_acceptance.py`
 - `toolbox/gekko-panel-selftest.ts`
 - `toolbox/gekko-workspace.ts`
+- `toolbox/workspace/*`
 - `toolbox/gekko-workspace-selftest.ts`
 - `toolbox/pi-core-selftest.ts`
+- `toolbox/gekko-workspace.test.ts`
+- `toolbox/gekko-telegram-ui.test.ts`
+- `toolbox/gekko-telegram-approval.ts`
+- `toolbox/gekko-telegram-approval.test.ts`
+- `toolbox/gekko-telegram-approval-e2e.test.ts`
 - `toolbox/gekko-coord.ts`
 - `.claude/tools/coord.py`
 - `.claude/tools/coord_pg_selftest.py`
 - `.claude/tools/findings_web.py`
 - `tools/report-test.sh`
 - `tools/toolbox-test.sh`
+- `tools/ws-test.sh`
+- `.claude/tools/kb_manifest.py`
+- `.claude/tools/kb_manifest_selftest.py`
 - `toolbox/gekko-harness-selftest.ts`
+- `toolbox/gekko-onboarding-selftest.ts`
 - `tools/pi-config-warnings.sh`
 - `.claude/tools/findings_selftest.py`
 - `.claude/tools/findings_web_selftest.py`
@@ -105,19 +123,112 @@ operator sees about security state. Files:
 - `.claude/tools/findings_pkg/*`
 - `.claude/tools/findings_web_pkg/*`
 - `tools/gekko-op.sh`
-- `tools/gekko-op-socks.py`
-- `tools/gekko-op-socks-selftest.py`
+- `tools/gekko-op-bin.sh`
+- `tools/gekko-op-go/*`
+- `toolbox/gekko-endpoint-cli.ts`
+- `tools/gekko-endpoint.sh`
+- `toolbox/vectors/*`
+- `toolbox/types/*`
+- `tools/check.sh`
 
-The list is mirrored identically in `.githooks/pre-commit` (rule of the living spec).
+The canonical list the hook reads:
+
+```trust-boundary
+toolbox/gekko-guard.ts
+toolbox/guard/*
+toolbox/gekko-panel.ts
+toolbox/panel/*
+toolbox/gekko-banner.ts
+toolbox/shell-session.ts
+toolbox/gekko-sidebar.mjs
+toolbox/gekko-notify.ts
+toolbox/gekko-notify.test.ts
+toolbox/gekko-status.ts
+toolbox/gekko-approval.ts
+toolbox/gekko-approval.test.ts
+toolbox/gekko-approval-client.ts
+toolbox/gekko-approval-client.test.ts
+toolbox/telegram-port-contract.test.ts
+.claude/tools/sanitize_target_content.py
+.claude/tools/findings.py
+.claude/tools/evidence_shot.py
+.githooks/*
+.githooks/trust-boundary.txt
+.github/*
+tools/pi-hitl.sh
+tools/pi-pending.py
+tools/tui-onboarding-test.sh
+tools/tui-test.sh
+tools/gekko-sidebar.sh
+setup.sh
+tools/setup_profile.py
+tools/setup_compat.py
+tools/setup-capabilities.json
+tools/setup_onboarding.py
+tools/setup_onboarding_selftest.py
+tools/setup-pi-lock.json
+tools/setup_profile_selftest.py
+tools/setup_compat_selftest.py
+.claude/tools/findings_pg_selftest.py
+.claude/tools/findings_pg_acceptance.py
+.claude/tools/findings_pg_setup_acceptance.py
+toolbox/gekko-panel-selftest.ts
+toolbox/gekko-workspace.ts
+toolbox/workspace/*
+toolbox/gekko-workspace-selftest.ts
+toolbox/pi-core-selftest.ts
+toolbox/gekko-workspace.test.ts
+toolbox/gekko-telegram-ui.test.ts
+toolbox/gekko-telegram-approval.ts
+toolbox/gekko-telegram-approval.test.ts
+toolbox/gekko-telegram-approval-e2e.test.ts
+toolbox/gekko-coord.ts
+.claude/tools/coord.py
+.claude/tools/coord_pg_selftest.py
+.claude/tools/findings_web.py
+tools/report-test.sh
+tools/toolbox-test.sh
+tools/ws-test.sh
+.claude/tools/kb_manifest.py
+.claude/tools/kb_manifest_selftest.py
+toolbox/gekko-harness-selftest.ts
+toolbox/gekko-onboarding-selftest.ts
+tools/pi-config-warnings.sh
+.claude/tools/findings_selftest.py
+.claude/tools/findings_web_selftest.py
+.claude/tools/findings_web_*_selftest.py
+.claude/tools/findings_web_tests/*
+.claude/tools/findings_fixtures.py
+toolbox/gekko-guard-selftest.ts
+.claude/tools/findings_pdf_double.py
+tools/report-test-serve.py
+tools/pdf-*.py
+tools/pdf-test.sh
+toolbox/Dockerfile.pdf
+toolbox/pdf/*
+toolbox/Makefile
+.claude/tools/findings_pkg/*
+.claude/tools/findings_web_pkg/*
+tools/gekko-op.sh
+tools/gekko-op-bin.sh
+tools/gekko-op-go/*
+toolbox/gekko-endpoint-cli.ts
+tools/gekko-endpoint.sh
+toolbox/vectors/*
+toolbox/types/*
+tools/check.sh
+```
+
+This is the canonical list: `.githooks/trust-boundary.txt`, which `.githooks/pre-commit` reads, holds the same entries and the gate compares both.
 
 ## 2. Rules
 
 a. **A requirement** = stable id `REQ-<AREA>-<NNN>` + a MUST sentence + WHEN/THEN + at
    least one executed selftest case (marked with `req("REQ-…")` in
-   `toolbox/gekko-guard-selftest.ts`, `toolbox/gekko-harness-selftest.ts`, `toolbox/gekko-panel-selftest.ts` or `toolbox/gekko-workspace-selftest.ts`). Spec 008
+   `toolbox/gekko-guard-selftest.ts`, `toolbox/gekko-harness-selftest.ts`, `toolbox/gekko-panel-selftest.ts`, `toolbox/gekko-onboarding-selftest.ts` or `toolbox/gekko-workspace-selftest.ts`). Spec 008
    cases use no marker: an `ok()` whose message starts with `008-AC<n>:` counts
    toward `REQ-TUI-0nn`. Python cases count per line: the gate
-   runs `python3 -I .claude/tools/findings.py selftest`, `python3 -I .claude/tools/findings_web.py selftest`, `python3 -I tools/pdf-install-test.py selftest` and `python3 -I tools/gekko-op-socks.py selftest`
+   runs `python3 -I .claude/tools/findings.py selftest`, `python3 -I .claude/tools/findings_web.py selftest`, `python3 -I tools/pdf-install-test.py selftest` and `bash tools/gekko-op-bin.sh <tmp>/op-bin selftest`
    and adds one case to the id of each `ok REQ-<AREA>-<NNN> <description>` line in its output.
 b. **Reverse reconciliation.** A fix found while exploring may enter the code first
    ONLY if it tightens the boundary (more restrictive), with the failing test
@@ -128,7 +239,7 @@ c. **The gate fails** if this file is missing or unreadable, if a heading
    containing `REQ` is not exactly `### REQ-<UPPERCASE>-<digits> — …`, if an
    id is duplicated, if a requirement has zero executed `ok()` under its marker, if a selftest
    marker names an id that is not here, or if an `ok()` runs before any
-   marker. It also fails if any of the four Python selftests exits ≠ 0, is missing or
+   marker. It also fails if any of the four external selftests exits ≠ 0, is missing or
    cannot be run. It does not fail on an `ok(true)`.
    It also fails if a line of an area file or §4 is longer than 1 200 characters (rule d).
 d. **Shape of a requirement.** Heading, the MUST sentences, `- **WHEN**`, `- **THEN**`,

@@ -50,7 +50,7 @@ def selftest_storage(ok, tmp: Path, ctx3: Ctx, det2: str) -> None:
        "after every route, the update action and POST /tema every ledger sha256 and directory listing is unchanged")
     hrefs = [h for h in re.findall(r'href="([^"]*)"', det2) if not re.fullmatch(r"#i-[a-z-]+", h) and f'href="{h}"' not in FAVICON]  # the module's own inline tab icon
     ok("REQ-RPT-008", 'Artefacto: <code>loot/a.txt</code>' in det2
-       and all(h in ("/", "/w/ws/kb", "/w/ws/biblioteca", "/w/ws/", "/w/ws/reporte", "/w/ws/galeria", "/w/ws/cobertura", "/w/ws/mapa", "/w/ws/grafo", "/w/ws/matriz", "#resumen", "#evidencia", "#registro", "#comentarios", "#asistente", "?salida=1#asistente", "?editar=1") for h in hrefs)
+       and all(h in ("/", "/w/ws/kb", "/w/ws/biblioteca", "/w/ws/", "/w/ws/reporte", "/w/ws/galeria", "/w/ws/mapa", "/w/ws/grafo", "/w/ws/matriz", "#resumen", "#evidencia", "#registro", "#comentarios", "#asistente", "?salida=1#asistente", "?editar=1") for h in hrefs)
        and 'href="loot/a.txt"' not in det2,
        "the artifact path is plain text, never a link")
 

@@ -167,7 +167,7 @@ def check_provider_transport(ok, tmp, servers, base_row, key, write_env, provide
     write_env(provider.url, key, real_root)
     real_port = free_port()
     stderr_path = tmp / "real-serve.err"
-    fixture_env = (*DETACHED_ENV, "GEKKO_JSONL_FIXTURE_ROOT")
+    fixture_env = (*DETACHED_ENV, "GEKKO_JSONL_FIXTURE_ROOT", "GEKKO_APPEARANCE_FILE")
     with stderr_path.open("wb") as err_file:
         real = subprocess.Popen(test_server_command(real_root, real_port),
                                 stdout=subprocess.PIPE, stderr=err_file, env={k: os.environ[k] for k in fixture_env if k in os.environ})

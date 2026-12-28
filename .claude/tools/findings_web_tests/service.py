@@ -50,6 +50,13 @@ def _check_http(ok, root9: Path, httpd) -> None:
         ok("REQ-RPT-009", refused, f"another address of this machine ({other}) refuses the connection")
     else:
         print("skip: REQ-RPT-009 another-address check: this machine has no non-loopback address")
+    migration = "/w/secretws/migrar"
+    origin = f"http://127.0.0.1:{port9}"
+    ok("REQ-RPT-009", all(http_request(port9, "POST", migration, extra=headers)[0] == 403 for headers in
+       ({}, {"Origin": "null"}, {"Origin": "http://foreign.test"}, {"Origin": origin, "Sec-Fetch-Site": "cross-site"}))
+       and http_request(port9, "GET", migration, host="other.test")[0] == 403
+       and view(Ctx(root9, port9, False), migration, method="POST", extra={"Origin": origin})[0] == 403,
+       "migration checks the local peer, Host, exact browser Origin and fetch site")
     wrong = [http_request(port9, "GET", "/", host=h) for h in ("evil.example", f"127.0.0.1:{port9 + 1}", "127.0.0.1", f"LOCALHOST.evil:{port9}")]
     nohost = http_request(port9, "GET", "/w/secretws/", host=None)
     ok("REQ-RPT-009", all(s == 403 and "secretws" not in b and "CANARY9" not in b for s, _, b in wrong + [nohost]),
@@ -152,6 +159,8 @@ def selftest_updates(ok, tmp: Path, servers) -> None:
         dst = code / f.relative_to(HERE)
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(f, dst)
+    retired = code / "findings_web_pkg" / "retired.py"  # a module that the new version deletes
+    retired.write_text("")
     root11 = tmp / "r11"
     make_workspace(root11, "ws", [])
     port11 = free_port()
@@ -163,12 +172,13 @@ def selftest_updates(ok, tmp: Path, servers) -> None:
     v0 = version()
     s, _, b = post()
     ok("REQ-RPT-011", s == 200 and "al día" in b and "Buscar actualizaciones" in b, "POST with no changes says «al día»; every page carries the button")
-    # Spec 049 AC4 / R4: CODE_FILES is the exact set of entrypoints + all *.py in both packages, and 1 byte changes code_hash
+    # Spec 049 AC4 / R4: CODE_FILES is the exact set of entrypoints + all *.py in both packages + every file in findings_web_pkg/static, and 1 byte changes code_hash
     expected_code_files = {
-        HERE / "findings_web.py", HERE / "findings.py", HERE / "sanitize_target_content.py",
+        HERE / "findings_web.py", HERE / "findings.py", HERE / "sanitize_target_content.py", HERE / "kb_manifest.py",
         *(HERE / "findings_pkg").glob("*.py"), *(HERE / "findings_web_pkg").glob("*.py"),
+        *(HERE / "findings_web_pkg" / "static").iterdir(),
     }
-    pkg_files = [f for f in CODE_FILES if f.parent.name in ("findings_pkg", "findings_web_pkg")]
+    pkg_files = [f for f in CODE_FILES if f.parent.name in ("findings_pkg", "findings_web_pkg", "static")]
     hash_base = code_hash(tuple(code / f.relative_to(HERE) for f in CODE_FILES))
     changed_all = []
     for pf in pkg_files:
@@ -178,11 +188,12 @@ def selftest_updates(ok, tmp: Path, servers) -> None:
         changed_all.append(code_hash(tuple(code / f.relative_to(HERE) for f in CODE_FILES)) != hash_base)
         copy_pf.write_bytes(orig_bytes)
     ok("REQ-RPT-011", set(CODE_FILES) == expected_code_files and len(CODE_FILES) == len(expected_code_files)
-       and len(pkg_files) >= 2 and all(changed_all),
-       f"CODE_FILES is the exact set of entrypoints + findings_pkg/*.py + findings_web_pkg/*.py ({len(pkg_files)} pkg files) and 1 byte in any changes code_hash")
+       and len(pkg_files) >= 2 and any(f.parent.name == "static" for f in pkg_files) and all(changed_all),
+       f"CODE_FILES is the exact set of entrypoints + findings_pkg/*.py + findings_web_pkg/*.py + findings_web_pkg/static/* ({len(pkg_files)} pkg files) and 1 byte in any changes code_hash")
 
     web_copy = code / "findings_web.py"
     web_copy.write_text(web_copy.read_text() + "\n# v2\n")
+    retired.unlink()
     time.sleep(1)
     idx = http_request(port11, "GET", "/")
     ok("REQ-RPT-011", version() == v0 and "código nuevo" in idx[2], "changed files + no click: still the old code, and the page warns about new code")
@@ -203,7 +214,7 @@ def selftest_updates(ok, tmp: Path, servers) -> None:
     ok("REQ-RPT-011", s == 200 and "Recarga solicitada" in b and 'content="2;url=/actualizar?' in b and b.rstrip().endswith("</html>")
        and version() == expected and proc.poll() is None and proc.pid == pid_before
        and len([p for p in processes_with(str(root11)) if "serve" in Path(f"/proc/{p}/cmdline").read_text()]) == 1,
-       "a valid POST answers whole, then within 5 s the new code serves on the same port with the same single PID")
+       "a valid POST, with one module deleted by the new version, answers whole, then within 5 s the new code serves on the same port with the same single PID")
     root_tag = root_id(root11)
     serving = http_request(port11, "GET", f"/actualizar?esperada={expected_hash}&raiz={root_tag}")[2]
     stale = http_request(port11, "GET", f"/actualizar?esperada={'0' * 64}&raiz={root_tag}")[2]
@@ -264,13 +275,15 @@ def selftest_ensure(ok, tmp: Path, servers) -> None:
     env_root, env_port = tmp / "r12env", free_port()
     make_workspace(env_root, "ws", [])
     env_run = subprocess.Popen(test_server_command(env_root, env_port, command="ensure"),
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, "GEKKO_LLM_KEY": "CANARY-KEY", "GEKKO_PROVIDER_KEY": "CANARY-KEY"})
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, "GEKKO_LLM_KEY": "CANARY-KEY", "GEKKO_PROVIDER_KEY": "CANARY-KEY",
+                                                                                          "GEKKO_PG_ADMIN_PASSWORD": "CANARY-KEY", "GEKKO_PG_PASSWORD": "OPERATIVA"})
     env_run.communicate(timeout=10)
     env_pids = serving(env_root)
     module_env = b"".join(Path(f"/proc/{p}/environ").read_bytes() for p in env_pids)
-    ok("REQ-RPT-012", env_run.returncode == 0 and len(env_pids) == 1 and b"CANARY-KEY" not in module_env and b"GEKKO_LLM_KEY" not in module_env and b"GEKKO_PROVIDER_KEY" not in module_env
+    ok("REQ-RPT-012", env_run.returncode == 0 and len(env_pids) == 1 and b"CANARY-KEY" not in module_env and b"GEKKO_LLM_KEY" not in module_env and b"GEKKO_PROVIDER_KEY" not in module_env and b"GEKKO_PG_ADMIN" not in module_env
+       and b"GEKKO_PG_PASSWORD=OPERATIVA" in module_env
        and b"PATH=" in module_env and f"XDG_CONFIG_HOME={tmp / 'xdg'}".encode() in module_env,
-       "the detached module does not inherit the caller's secrets: only PATH, HOME, XDG_CONFIG_HOME, LANG, LC_*, TZ")
+       "the detached module does not inherit the caller's secrets: only PATH, HOME, XDG_CONFIG_HOME, LANG, LC_*, TZ and the operational PG key")
     port_b = free_port()
     root_b = tmp / "r12b"
     make_workspace(root_b, "ws", [])

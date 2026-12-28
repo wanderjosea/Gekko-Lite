@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from findings_fixtures import selftest_png
 from findings_pg_acceptance import run_pg_acceptance
-from findings_pg_setup_acceptance import LEGACY_REVISION, setup_acceptance
+from findings_pg_setup_acceptance import setup_acceptance
 from findings_pkg import backup, backup_store, contract, coord, cut, effects, io_safe, ledger, media, postgres
 from findings_web_pkg.core import Ctx, read_ledger
 from findings_web_tests.acceptance import cli, inventory
@@ -108,11 +108,10 @@ def _refused(call, expected):
 
 
 def _legacy_module():
-    base = f"{LEGACY_REVISION}:.claude/tools/findings.py"
+    base = "699648e9db3cc53eb13090c7c65bde16c861411c:.claude/tools/findings_pkg/ledger.py"
     checkout = Path(__file__).resolve().parents[2]
     source = subprocess.check_output(["git", "-C", str(checkout), "show", base])
     module = ModuleType("cut_test_old_ledger")
-    module.__file__ = base
     exec(compile(source, base, "exec"), module.__dict__)
     return module
 
@@ -131,8 +130,7 @@ def _old_write(module, target, waiting=None):
     with patch, module._locked(target):
         try:
             rows = module._load(target)
-        except module.Refusal as error:
-            assert error.kind == "not_regular"
+        except (io_safe.Refusal, IsADirectoryError):
             return False
         rows.append({"id": f"F-{len(rows) + 1:04d}", "status": "hypothesis"})
         module._save(target, rows)
@@ -235,6 +233,107 @@ def _migration_preflight(root, repository, versioned):
         _refused(lambda: cut.check(root, name, provenance), expected)
         _refused(lambda: cut.activate(root, name, token, provenance), expected)
         assert path.read_bytes() == contents and repository.import_receipt(name) is None
+        assert not (path.parent / cut.CUT).exists()
+
+
+def _reviewed_activation(root, repository, fixture):
+    name = "reviewed-new"
+    path = _workspace(root, name)
+    absent = cut.check(root, name, review=True)
+    assert (absent["source"], absent["rows"]) == ("new", 0)
+
+    def rejected(preview, problem="source_changed"):
+        _refused(lambda: cut.activate(root, name, preview["source"], review=preview["review"]), problem)
+        assert not (path.parent / cut.CUT).exists() and repository.import_receipt(name) is None
+
+    scope = path.parent / "scope.txt"
+    scope.rename(scope.with_suffix(".saved"))
+    scope.symlink_to("scope.saved")
+    rejected(absent, "invalid_workspace")
+    assert not read_ledger(root, name).can_migrate
+    scope.unlink()
+    scope.with_suffix(".saved").rename(scope)
+    path.write_bytes(b"")
+    rejected(absent)
+    _refused(lambda: cut.activate(root, name, "new"), "source_changed")
+    assert not (path.parent / cut.CUT).exists()
+    empty = cut.check(root, name, review=True)
+    assert empty["rows"] == 0 and empty["source"].startswith("file:")
+    path.chmod(0o640)
+    rejected(empty)
+    empty = cut.check(root, name, review=True)
+    alternate = path.with_name("replacement")
+    alternate.write_bytes(b"")
+    alternate.chmod(0o640)
+    alternate.replace(path)
+    rejected(empty)
+    os.link(path, alternate)
+    _refused(lambda: cut.check(root, name, review=True), "not_regular")
+    alternate.unlink()
+    path.unlink()
+    path.symlink_to(path.parent / "scope.txt")
+    _refused(lambda: cut.check(root, name, review=True), "not_regular")
+    path.unlink()
+    path.parent.rename(path.parent.with_name("old-directory"))
+    path = _workspace(root, name)
+    rejected(absent)
+    fresh = cut.check(root, name, review=True)
+    generation = root / cut.STATE / "findings-generation.json"
+    ready = cut._read_state(generation)
+    cut._write_state(generation, dict(ready, generation=secrets.token_hex(16)))
+    rejected(fresh)
+    preview = cut.check(root, name, review=True)
+    with mock.patch.object(postgres.Store, "snapshot", return_value=(fixture, 1)):
+        _refused(lambda: cut.activate(root, name, "new", review=preview["review"]), "cut_inconsistent")
+    assert path.is_dir() and repository.snapshot(name) == ([], 1)
+    with mock.patch.object(postgres.Store, "snapshot", side_effect=postgres.StoreError("unavailable")):
+        assert cut.status(root, name)["state"] == "unavailable" and read_ledger(root, name).error
+    assert cut.activate(root, name, "new", review=preview["review"])["state"] == "active"
+    assert read_ledger(root, name).database and read_ledger(root, name).total == 0
+
+    name = "reviewed-legacy"
+    path = _workspace(root, name, fixture)
+    path.chmod(0o640)
+    original = path.read_bytes(), path.stat().st_mode, path.stat().st_ino
+    ctx = Ctx(root, 9999, True)
+    route = f"/w/{name}/migrar"
+    headers = {"Origin": "http://127.0.0.1:9999", "Content-Type": "application/x-www-form-urlencoded"}
+    assert route in request(ctx, "/", query="q=reviewed-legacy")[2]
+
+    def form():
+        page = request(ctx, route)[2]
+        assert "Registros a importar · <strong>1</strong>" in page and "fixture" not in page
+        fields = form_with(page, route)["fields"]
+        return urlencode({**fields, "confirmar": "migrar"}).encode()
+
+    def submit():
+        return request(ctx, route, method="POST", body=body, extra=headers)
+
+    body = form()
+    path.write_bytes(original[0])
+    assert submit()[0] == 409 and not (path.parent / cut.CUT).exists()
+    assert repository.import_receipt(name) is None and path.read_bytes() == original[0]
+    body = form()
+    gate = Barrier(2)
+
+    def confirm(_):
+        gate.wait(timeout=5)
+        status, response, _ = submit()
+        return status, response.get("location")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(confirm, range(2))) == [(303, "/"), (303, "/")]
+    index = request(ctx, "/", query="q=reviewed-legacy")[2]
+    assert route not in index and 'data-k="Confirmados">0/1' in index
+    assert request(ctx, route)[0] == 409
+    archived = path.parent / cut.CUT / "legacy.jsonl"
+    assert original == (archived.read_bytes(), archived.stat().st_mode, archived.stat().st_ino)
+    assert repository.snapshot(name) == (fixture, 1)
+    ledger.set_row(path, "F-0001", extra={"title": "changed"}, expect=_fp(path, "F-0001"))
+    receipt = repository.import_receipt(name)
+    assert submit()[0] == 303
+    assert repository.import_receipt(name) == receipt and repository.snapshot(name)[1] == 2
+    assert read_ledger(root, name).rows[0][1]["title"] == "changed"
 
 
 def _fp(path, fid):
@@ -467,6 +566,9 @@ def _backup_restore(root, source, path):
                     assert (path_copy.parent / "proof.txt").read_bytes() == data
                     assert ledger._load(path_copy) == source_rows
                     _refused(lambda: backup.restore(target, "restored", archive), "destination_already_restored")
+                    other = _workspace(target, "other")
+                    _refused(lambda: backup.restore(target, "other", archive), "destination_occupied")
+                    assert not (other.parent / cut.CUT).exists()
             finally:
                 admin.execute(f'DROP DATABASE "{db}"')
         finally:
@@ -1084,16 +1186,78 @@ def _expect_and_coord_state_073(root, repo):
     print("acceptance OK: _expect_and_coord_state_073")
 
 
+def _screenshots_100(root, repo):
+    """REQ-LED-031 against a real PostgreSQL: `add|set --screenshot` stage the image effect, the replay key binds the bytes."""
+    name = "shots-100"
+    path = _workspace(root, name, [{"id": "F-0001", "title": "base", "status": "hypothesis", "severity": "low"}])
+    cut.activate(root, name, cut.check(root, name)["source"])
+    ws = path.parent
+    first, second = media.prepare_images([selftest_png(11, 11), selftest_png(12, 12)])
+    (ws / "one.png").write_bytes(selftest_png(11, 11))
+    (ws / "two.png").write_bytes(selftest_png(12, 12))
+    (ws / "proof.txt").write_text("HTTP/1.1 200 OK admin panel exposed\n", encoding="utf-8")
+    rid = "shots100-request-0001"
+    added = cli("add", path, "--request-id", rid, "--title", "con captura", "--target", "10.0.0.5", "--severity", "low",
+                "--screenshot", "one.png", "--screenshot-caption", "Panel expuesto")
+    assert added.returncode == 0, added.stderr
+    fid = added.stdout.strip()
+    rows = {row["id"]: row for row in ledger._load(path)[0]}
+    shots = rows[fid]["evidence"]["screenshots"]
+    assert [x["sha256"] for x in shots] == [first.sha256] and shots[0]["via"] == "cli" and shots[0]["pie"] == "Panel expuesto"
+    index = (ws / "evidencia" / "galeria.jsonl").read_text(encoding="utf-8")
+    assert '"via":"cli"' in index and first.sha256 in index
+    # the same request-id with the same intention replays; with another image it fails closed
+    replay = cli("add", path, "--request-id", rid, "--title", "con captura", "--target", "10.0.0.5", "--severity", "low",
+                 "--screenshot", "one.png", "--screenshot-caption", "Panel expuesto")
+    assert replay.returncode == 0 and replay.stdout.strip() == fid
+    swapped = cli("add", path, "--request-id", rid, "--title", "con captura", "--target", "10.0.0.5", "--severity", "low",
+                  "--screenshot", "two.png", "--screenshot-caption", "Panel expuesto")
+    assert swapped.returncode != 0 and "request_key_conflict" in swapped.stderr
+    assert second.sha256 not in (ws / "evidencia" / "galeria.jsonl").read_text(encoding="utf-8")
+    # set --expect --screenshot
+    refused = cli("set", path, "--id", fid, "--expect", _fp(path, fid), "--status", "confirmed", "--screenshot", "two.png")
+    assert refused.returncode != 0 and second.sha256 not in (ws / "evidencia" / "galeria.jsonl").read_text(encoding="utf-8")
+    attached = cli("set", path, "--id", fid, "--expect", _fp(path, fid), "--status", "triaged", "--screenshot", "two.png")
+    assert attached.returncode == 0, attached.stderr
+    shots = {row["id"]: row for row in ledger._load(path)[0]}[fid]["evidence"]["screenshots"]
+    assert [x["sha256"] for x in shots] == [first.sha256, second.sha256] and shots[1]["via"] == "cli"
+    ctx = Ctx(root, 4998, True)
+    page = request(ctx, f"/w/{name}/f/2")[2]
+    gallery = request(ctx, f"/w/{name}/galeria")[2]
+    assert first.sha256[:12] in page and second.sha256[:12] in page and first.sha256[:12] in gallery
+    # the technical report carries the finding only once it is confirmed
+    assert "con captura" not in cli("render", path, "--tipo", "tecnico").stdout
+    done = cli("set", path, "--id", fid, "--expect", _fp(path, fid), "--status", "confirmed", "--artifact", "proof.txt",
+               "--quote", "admin panel exposed", "--corroboration", "captura y respuesta coinciden")
+    assert done.returncode == 0, done.stderr
+    assert "con captura" in cli("render", path, "--tipo", "tecnico").stdout
+    print("acceptance OK: _screenshots_100")
+
+
 def _run(root):
     assert cut.status(root)["state"] == "ready"
     fixture = [{"id": "F-0001", "title": "fixture", "status": "hypothesis"}]
     path = _workspace(root, "legacy", fixture)
+    assert cut.status(root, "legacy").get("pending") == "workspace"
+    assert read_ledger(root, "legacy").can_migrate
+    generation = root / cut.STATE / "findings-generation.json"
+    ready = cut._read_state(generation)
+    try:
+        for intent, cause in (({"initial": "a" * 32}, "installation"), ({"upgrade": True}, "installation"),
+                              ({"cut": "b" * 32}, "cut")):
+            cut._write_state(generation, {"state": "pending", **intent})
+            assert cut.status(root, "legacy").get("pending") == cause
+            pending = read_ledger(root, "legacy")
+            assert not pending.can_migrate and ("--postgres-status" if cause == "installation" else "corte") in pending.error
+    finally:
+        cut._write_state(generation, ready)
     source = cut.check(root, "legacy")
     archived = path.parent / cut.CUT / "legacy.jsonl"
     before = path.read_bytes(), path.stat().st_mode, path.stat().st_ino
     cut.activate(root, "legacy", source["source"])
     assert path.is_dir() and before == (archived.read_bytes(), archived.stat().st_mode, archived.stat().st_ino)
     repository = cut.store(root)
+    _reviewed_activation(root, repository, fixture)
     _unsupported_exchange(root, repository, fixture)
     old = ledger.fingerprint(ledger._load(path)[0])
     start = Barrier(2)
@@ -1256,6 +1420,7 @@ def _run(root):
             admin.execute(f'UPDATE "{active.schema}".meta SET schema_version=%s', (postgres.SCHEMA_VERSION,))
     _schema_upgrade_and_backups_073(root)
     _expect_and_coord_state_073(root, repository)
+    _screenshots_100(root, repository)
     assert ledger._load(path)[0] == current
     print("PostgreSQL selftest OK: cut, interrupted cut, separate roles, receipt replay, history, schema v3, authorship and concurrent edit")
 

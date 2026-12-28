@@ -12,7 +12,7 @@ from findings_web_pkg.core import Ctx, MULTIPART_BODY, body_limit, read_ledger
 from findings_web_pkg.findings_views import state_ticket
 from findings_web_pkg.report_views import report_body_for
 
-from .markup import row_ids
+from .markup import asset_states, row_ids
 from .support import SAME_ORIGIN, make_workspace, request, urlencode_seq
 
 
@@ -166,62 +166,55 @@ def selftest_refutation_coverage_web(ok, tmp: Path) -> None:
        "bare, bracketed-with-port and URL IPv6 targets match their network, a trailing dot does not break a hostname, ::1 stays an orphan")
     ok("REQ-RPT-076", coverage("", rows)[0] == [] and coverage("# a\n  \n", rows)[0] == [] and len(coverage("", rows)[1]) == len(rows), "an empty or comment-only scope has no assets")
 
-    # ---- REQ-RPT-076: the page
+    # ---- REQ-RPT-076: the state of each asset, on «Grafo» and «Mapa»
     make_workspace(root, "C", [
         {"id": "F-1", **base, "title": "hip", "target": "10.0.0.5", "status": "hypothesis"},
         {"id": "F-2", **base, "title": "ref", "target": "http://Acme.com/x", "status": "refuted", "refutation": "NOTE-CANARY"},
-        {"id": "F-3", **base, "title": "fuera", "target": "172.16.0.1", "status": "confirmed"},
-        {"id": "F-4", **base, "title": "refsin", "target": "10.1.0.4", "status": "refuted"}])
-    (root / "engagements" / "C" / "scope.txt").write_text("unused.test\n10.0.0.5 # x\nacme.com\n10.1.0.0/24\n10.9.9.9\n")
-    answer = request(ctx, "/w/C/cobertura", extra=SAME_ORIGIN)
-    text_page = answer[2]
-    ok("REQ-RPT-076", answer[0] == 200 and "En alcance 5 · Con hallazgos 3 · Tocados sin hallazgos 0 · Sin tocar 2" in text_page and "Sin sesiones de Pi en este workspace" in text_page,
-       "the page shows the three-state counter and, with no session directory, says so")
-    order = [text_page.find(x) for x in (*(f'<th scope="row">{asset}</th>' for asset in ("unused.test", "10.9.9.9", "10.0.0.5", "acme.com", "10.1.0.0/24")), "Fuera del alcance declarado", "172.16.0.1")]
-    ok("REQ-RPT-076", all(i >= 0 for i in order) and order == sorted(order), f"untested assets come first, then tested ones, then the findings out of scope ({order})")
-    ok("REQ-RPT-076", 'href="/w/C/f/1"' in text_page and 'href="/w/C/f/2"' in text_page and 'href="/w/C/f/3"' in text_page
-       and '<span class="state st-refuted">Refutado</span>' in text_page and "NOTE-CANARY" in text_page and "sin nota de refutación" in text_page,
-       "findings link to their detail with the status pill; a refuted one shows its note or «sin nota de refutación»; a hypothesis-only and a refuted-only asset are «Con hallazgos»")
-    ok("REQ-RPT-076", re.search(r'<table[^>]*><caption class="sr">[^<]*</caption><thead><tr><th scope="col">', text_page) is not None
-       and set(re.findall(r'<form[^>]*action="([^"]*)"', text_page)) <= {"/barra", "/tema", "/actualizar"} and "<script" not in text_page and 'href="/w/C/cobertura" aria-current="page"' in text_page
-       and not re.search(r'href="/w/C/" aria-current', text_page), "accessible table, no form beyond the bar, theme and update controls, no script, «Cobertura» current in the sidebar and «Hallazgos» not")
-    ok("REQ-RPT-076", 'href="/w/C/cobertura"' in request(ctx, "/w/C/", extra=SAME_ORIGIN)[2], "the sidebar of the other pages links to «Cobertura»")
+        {"id": "F-3", **base, "title": "fuera", "target": "172.16.0.1", "status": "confirmed"}])
+    (root / "engagements" / "C" / "scope.txt").write_text("unused.test\n10.0.0.5 # x\nacme.com\n10.1.0.0/24\n")
+    expected = {"unused.test": "Sin tocar", "10.0.0.5": "Con hallazgos", "acme.com": "Con hallazgos", "10.1.0.0/24": "Sin tocar"}
+    for view in ("grafo", "mapa"):
+        answer = request(ctx, f"/w/C/{view}", extra=SAME_ORIGIN)
+        states = asset_states(answer[2])
+        ok("REQ-RPT-076", answer[0] == 200 and states == expected and "Sin sesiones de Pi en este workspace" in answer[2],
+           f"«{view}»: an asset with a hypothesis or only a refuted finding is «Con hallazgos», the rest «Sin tocar», and with no session directory the page says so ({states})")
     for label, scope_text in (("empty", ""), ("comments", "# a\n\n   # b\n")):
         (root / "engagements" / "C" / "scope.txt").write_text(scope_text)
-        empty = request(ctx, "/w/C/cobertura", extra=SAME_ORIGIN)
-        ok("REQ-RPT-076", empty[0] == 200 and "En alcance 0 · Con hallazgos 0 · Tocados sin hallazgos 0 · Sin tocar 0" in empty[2] and "scope.txt no tiene activos" in empty[2],
-           f"a {label} scope.txt is N = 0 with a message and status 200")
+        empty = request(ctx, "/w/C/mapa", extra=SAME_ORIGIN)
+        ok("REQ-RPT-076", empty[0] == 200 and "En alcance 0 " in empty[2] and "scope.txt no tiene activos" in empty[2],
+           f"a {label} scope.txt is 0 assets with a message and status 200")
+    ok("REQ-RPT-076", request(ctx, "/w/C/cobertura", extra=SAME_ORIGIN)[0] == 404, "the retired «Cobertura» page is a 404")
 
     # ---- REQ-RPT-077: the boundary
     hostile = '<script>alert(1)</script>"\''
     make_workspace(root, "H", [{"id": "F-1", **base, "title": hostile, "target": f"10.0.0.5 {hostile}", "status": "refuted", "refutation": hostile},
                                {"id": "F-2", **base, "title": hostile, "target": hostile}])
     (root / "engagements" / "H" / "scope.txt").write_text(f"10.0.0.5\n{hostile}\n")
-    hostile_page = request(ctx, "/w/H/cobertura", extra=SAME_ORIGIN)[2]
+    hostile_page = request(ctx, "/w/H/grafo", extra=SAME_ORIGIN)[2]
     ok("REQ-RPT-077", "<script>alert(1)" not in hostile_page and "&lt;script&gt;alert(1)&lt;/script&gt;" in hostile_page and "<script" not in hostile_page,
        "a scope line, title, target and note with HTML appear only escaped")
-    ok("REQ-RPT-077", request(ctx, "/w/C/cobertura", method="POST", extra=SAME_ORIGIN)[0] == 405, "a POST to the coverage page is refused with 405")
+    ok("REQ-RPT-077", request(ctx, "/w/C/grafo", method="POST", extra=SAME_ORIGIN)[0] == 405, "a POST to the graph page is refused with 405")
 
     def tree_digest(directory: Path) -> dict[str, str]:
         return {str(f.relative_to(directory)): hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(directory.rglob("*")) if f.is_file()}
     before_tree = tree_digest(root / "engagements" / "H")
-    request(ctx, "/w/H/cobertura", extra=SAME_ORIGIN)
+    request(ctx, "/w/H/grafo", extra=SAME_ORIGIN)
     ok("REQ-RPT-077", tree_digest(root / "engagements" / "H") == before_tree and before_tree, "requesting the page leaves every file of the workspace with the same sha256")
     make_workspace(root, "A", [{"id": "F-1", **base, "title": "TITLE-A-CANARY", "target": "10.0.0.5"}])
     (root / "engagements" / "A" / "scope.txt").write_text("host-a-canary.test\n10.0.0.5\n")
     make_workspace(root, "B", [{"id": "F-1", **base, "title": "TITLE-B-CANARY", "target": "10.0.0.6"}])
     (root / "engagements" / "B" / "scope.txt").write_text("host-b-canary.test\n10.0.0.6\n")
-    page_a = request(ctx, "/w/A/cobertura", extra=SAME_ORIGIN)[2]
+    page_a = request(ctx, "/w/A/grafo", extra=SAME_ORIGIN)[2]
     ok("REQ-RPT-077", "host-a-canary.test" in page_a and "TITLE-A-CANARY" in page_a and not any(c in page_a for c in ("host-b-canary", "TITLE-B-CANARY", "10.0.0.6")),
        "the page of one workspace shows no asset, title or target of another")
     outside = tmp / "outside-scope.txt"
     outside.write_text("OUTSIDE-SCOPE-CANARY.test\n")
     linked = make_workspace(root, "L", [], scope=False)
     (linked / "scope.txt").symlink_to(outside)
-    ok("REQ-RPT-077", request(ctx, "/w/L/cobertura", extra=SAME_ORIGIN)[0] in (200, 404) and "OUTSIDE-SCOPE-CANARY" not in request(ctx, "/w/L/cobertura", extra=SAME_ORIGIN)[2],
+    ok("REQ-RPT-077", request(ctx, "/w/L/grafo", extra=SAME_ORIGIN)[0] in (200, 404) and "OUTSIDE-SCOPE-CANARY" not in request(ctx, "/w/L/grafo", extra=SAME_ORIGIN)[2],
        "a scope.txt that is a symlink is not read")
     gallery_headers = request(ctx, "/w/C/galeria", extra=SAME_ORIGIN)[1]
-    cov_headers = request(ctx, "/w/C/cobertura", extra=SAME_ORIGIN)[1]
+    cov_headers = request(ctx, "/w/C/grafo", extra=SAME_ORIGIN)[1]
     drop_csp = lambda h: {k: v for k, v in h.items() if k not in ("content-security-policy", "content-length")}
     ok("REQ-RPT-077", cov_headers["content-security-policy"] == VIEW_CSP["analysis"] and gallery_headers["content-security-policy"] == VIEW_CSP_JS["base"] and drop_csp(cov_headers) == drop_csp(gallery_headers),
        "the page carries the analysis view's CSP (no script-src, it has no script) and the same other security headers as the gallery page")

@@ -4,13 +4,15 @@ from __future__ import annotations
 import dataclasses, hashlib, os, re, secrets, stat
 from urllib.parse import parse_qs, unquote_plus, urlencode
 
-from findings import Refusal, fingerprint
+from findings_pkg.io_safe import Refusal
+from findings_pkg.ledger import fingerprint
 from findings_pkg import ledger as _ledger, library as _library, sysreptor_import as _sysreptor
 from findings_web_pkg import core as _core, library_guard, library_import as _library_import
 from findings_web_pkg.core import (Ctx, IMPORT_ONE_FILE_NOTICE, LIBRARY_IMPORT_MAX_BODY, MultipartError, Response, _CONTROL, esc,
                                    parse_multipart, present, text, ticket, ticket_ok, utc_now)
 from findings_web_pkg.chrome import fixed, locate_row, page, response_headers, too_big
 from findings_web_pkg.chat import saved_line_of
+from findings_web_pkg.i18n import T
 
 FIELDS = ("title", "severity", "summary", "impact", "remediation", "cwe", "cvss_vector", "references", "remediation_term")
 ID_RE = re.compile(r"[0-9a-f]{16}\Z")
@@ -92,7 +94,16 @@ def _notices(notes: tuple[str, ...], base: str = "/biblioteca") -> str:
     out = []
     for note in notes:
         match = re.fullmatch(r"([0-9a-f]{16}): entrada no válida", note)
-        remove = f' <a href="{base}/{match[1]}/borrar">Borrar entrada no válida</a>' if match else ""
+        skipped = re.fullmatch(r"Se omitieron ([1-9][0-9]{0,9}) archivos con nombre no reconocido\.", note)
+        remove = f' <a href="{base}/{match[1]}/borrar">{T("Borrar entrada no válida")}</a>' if match else ""
+        if match:
+            note = T("{id}: entrada no válida", id=match[1])
+        elif skipped:
+            note = T("Se omitieron {n} archivos con nombre no reconocido.", n=skipped[1])
+        elif note == f"la biblioteca supera {_library.LIBRARY_MAX} entradas":
+            note = T("la biblioteca supera {n} entradas", n=_library.LIBRARY_MAX)
+        elif note == library_guard.TERMS_OMITTED:
+            note = T(note)
         out.append(f'<p class="notice" role="status">{esc(note)}{remove}</p>')
     return "".join(out)
 
@@ -109,44 +120,45 @@ def _closed_notices(*groups) -> tuple[str, ...]:
 
 def _full_notice() -> str:
     folder = _library._root(None) / os.path.join(*_library.LIBRARY_DIR)
-    return (f'<p class="notice" role="status">La biblioteca llegó al máximo de {_library.LIBRARY_MAX} entradas. '
-            f'Para quitar una a mano, revisa <code class="ruta">{esc(str(folder))}</code>.</p>')
+    notice = T('La biblioteca llegó al máximo de {max} entradas. Para quitar una a mano, revisa <code class="ruta">{folder}</code>.',
+               max=_library.LIBRARY_MAX, folder=esc(str(folder)))
+    return f'<p class="notice" role="status">{notice}</p>'
 
 
 def _fields_html(values: dict[str, str], *, creating: bool = False, matches=()) -> str:
     out = []
     errors = {}
     for name, kind, piece in matches:
-        errors.setdefault(name, []).append(f'{piece} — {kind}')
+        errors.setdefault(name, []).append(f'{piece} — {T(kind)}')
     for name in FIELDS:
         value = values.get(name, "")
         shown = text(value)
-        label = "Referencias externas (una por línea)" if name == "references" else LABELS[name]
+        label = T("Referencias externas (una por línea)") if name == "references" else T(LABELS[name])
         error_ids = [f"biblioteca-{name}-error-{index}" for index in range(1, len(errors.get(name, ())) + 1)]
         invalid = (' aria-invalid="true"' if error_ids else "") + (f' aria-describedby="{" ".join(error_ids)}"' if error_ids else "")
         detail = "".join(f'<span id="{error_id}" class="field-error" role="alert">{esc(issue)}</span>'
                          for error_id, issue in zip(error_ids, errors.get(name, ())))
         if name == "severity":
-            from findings import SEVERITIES
-            opts = '<option value="">Sin severidad</option>' + "".join(
-                f'<option value="{s}"{" selected" if value == s else ""}>{_core.SEV_LABEL[s]}</option>' for s in SEVERITIES)
+            from findings_pkg.ledger import SEVERITIES
+            opts = f'<option value="">{T("Sin severidad")}</option>' + "".join(
+                f'<option value="{s}"{" selected" if value == s else ""}>{T(_core.SEV_LABEL[s])}</option>' for s in SEVERITIES)
             out.append(f'<label>{label}<select name="severity"{invalid}{" required" if creating else ""}>{opts}</select>{detail}</label>')
         elif name in ("summary", "impact", "remediation", "references"):
             out.append(f'<label>{label}<textarea name="{name}"{invalid}>{esc(shown)}</textarea>{detail}</label>')
         elif name == "remediation_term":
             from findings_web_pkg.findings_views import REMEDIATION_TERM_LABELS
-            opts = '<option value="">Sin plazo</option>' + "".join(
-                f'<option value="{term}"{" selected" if shown == term else ""}>{esc(label)}</option>'
+            opts = f'<option value="">{T("Sin plazo")}</option>' + "".join(
+                f'<option value="{term}"{" selected" if shown == term else ""}>{esc(T(label))}</option>'
                 for term, label in REMEDIATION_TERM_LABELS.items())
             out.append(f'<label>{label}<select name="remediation_term"{invalid}>{opts}</select>{detail}</label>')
         else:
             attrs = ' required maxlength="200"' if name == "title" else ' maxlength="100"' if name == "cvss_vector" else ""
             out.append(f'<label>{label}<input name="{name}"{invalid}{attrs} value="{esc(shown)}">{detail}</label>')
     if creating:
-        for name, label, value in (("target", "Objetivo", values.get("target", "")),
-                                   ("artifact", "Ruta relativa del artefacto", values.get("artifact", "")),
-                                   ("quote", "Cita literal de una línea", values.get("quote", "")),
-                                   ("cvss_justification", "Justificación CVSS", values.get("cvss_justification", ""))):
+        for name, label, value in (("target", T("Objetivo"), values.get("target", "")),
+                                   ("artifact", T("Ruta relativa del artefacto"), values.get("artifact", "")),
+                                   ("quote", T("Cita literal de una línea"), values.get("quote", "")),
+                                   ("cvss_justification", T("Justificación CVSS"), values.get("cvss_justification", ""))):
             error_ids = [f"biblioteca-{name}-error-{index}" for index in range(1, len(errors.get(name, ())) + 1)]
             help_id = f"biblioteca-{name}-help" if name in ("artifact", "quote") else ""
             described = ([help_id] if help_id else []) + error_ids
@@ -158,8 +170,8 @@ def _fields_html(values: dict[str, str], *, creating: bool = False, matches=()) 
             else:
                 maxlength = ' maxlength="200"' if name == "target" else ""
                 control = f'<input name="{name}" required{maxlength}{attrs} value="{esc(value)}">'
-            help_text = ('<small id="biblioteca-artifact-help">Ruta relativa a un artefacto ya existente del workspace.</small>' if name == "artifact"
-                         else '<small id="biblioteca-quote-help">Cita literal obligatoria de una sola línea que debe aparecer en él.</small>' if name == "quote" else "")
+            help_text = (f'<small id="biblioteca-artifact-help">{T("Ruta relativa a un artefacto ya existente del workspace.")}</small>' if name == "artifact"
+                         else f'<small id="biblioteca-quote-help">{T("Cita literal obligatoria de una sola línea que debe aparecer en él.")}</small>' if name == "quote" else "")
             out.append(f'<label>{label}{control}{help_text}{detail}</label>')
     return '<div class="library-fields">' + "".join(out) + "</div>"
 
@@ -172,16 +184,16 @@ def without_fill_params(ctx: Ctx, *names: str) -> Ctx:
 
 
 def _import_form(ctx: Ctx, base: str, *, full: bool, opened: bool = False) -> str:
-    help_text = 'Exporta con «<code class="clave">reptor template --export json</code>». Se importa todo o nada.'
+    help_text = T('Exporta con «<code class="clave">reptor template --export json</code>». Se importa todo o nada.')
     disabled = ' disabled class="button" aria-disabled="true"' if full else ""
     return (f'<details class="bloque" id="importar-sysreptor"{" open" if opened else ""}>'
-            '<summary>Importar de SysReptor</summary><div class="bloque-inner">'
+            f'<summary>{T("Importar de SysReptor")}</summary><div class="bloque-inner">'
             '<form method="post" action="' + base + '/importar" enctype="multipart/form-data">'
-            '<label>Archivo de plantillas exportado de SysReptor'
+            f'<label>{T("Archivo de plantillas exportado de SysReptor")}'
             '<input type="file" name="archivo" accept=".json,application/json" required></label>'
             f'<p>{help_text}</p>'
             f'<input type="hidden" name="ficha" value="{ticket(ctx, "biblioteca-importar", "ninguno")}">'
-            f'<button type="submit"{disabled}>Importar</button>'
+            f'<button type="submit"{disabled}>{T("Importar")}</button>'
             '</form></div></details>')
 
 
@@ -189,25 +201,24 @@ def _import_result(message: str, rows=()) -> str:
     out = [f'<p role="alert">{esc(message)}</p>']
     if rows:
         out.append('<ul>')
-        out.extend(f'<li>Plantilla {row.index} «{esc(row.title)}»: {esc(row.reason)}</li>' for row in rows)
+        out.extend(f'<li>{T("Plantilla {n} «{title}»: {reason}", n=row.index, title=esc(row.title), reason=esc(T(row.reason)))}</li>' for row in rows)
         out.append('</ul>')
     return "".join(out)
 
 
 def _import_reason(refusal) -> str:
     kind = refusal.kind
-    if kind == "invalid_file": return "No se importó nada. El archivo no tiene el formato esperado."
-    if kind == "capacity": return "No se importó nada. El archivo trae más plantillas que el cupo libre de la biblioteca."
+    if kind == "invalid_file": return T("No se importó nada. El archivo no tiene el formato esperado.")
+    if kind == "capacity": return T("No se importó nada. El archivo trae más plantillas que el cupo libre de la biblioteca.")
     if kind in ("invalid_rows", "duplicate_title"):
-        return (f"No se importó nada: fallaron {refusal.total} plantillas (se muestran las primeras 20)."
-                if refusal.total > 20 else "No se importó nada.")
-    if kind == "library_full": return "No se importó nada. La biblioteca está llena."
-    if kind == "write_failed": return "No se pudo terminar de importar. No se importó nada."
+        return (T("No se importó nada: fallaron {n} plantillas (se muestran las primeras 20).", n=refusal.total)
+                if refusal.total > 20 else T("No se importó nada."))
+    if kind == "library_full": return T("No se importó nada. La biblioteca está llena.")
+    if kind == "write_failed": return T("No se pudo terminar de importar. No se importó nada.")
     if kind == "rollback_incomplete":
-        return f"No se pudo terminar de importar: quedaron {refusal.remaining} entradas de este archivo en la biblioteca; bórralas o vuelve a importar."
-    if kind == "lot_refused": return f"No se importó nada. {str(refusal)}"
-    if kind == "library_in_repo": return f"No se importó nada. {str(refusal)}"
-    return "No se pudo leer o guardar la biblioteca. No se importó nada."
+        return T("No se pudo terminar de importar: quedaron {n} entradas de este archivo en la biblioteca; bórralas o vuelve a importar.", n=refusal.remaining)
+    if kind in ("lot_refused", "library_in_repo"): return T("No se importó nada. {reason}", reason=T(str(refusal)))  # both carry a fixed literal
+    return T("No se pudo leer o guardar la biblioteca. No se importó nada.")
 
 
 def list_page(ctx: Ctx, workspace: str | None, query: dict[str, list[str]], *, import_error: str = "",
@@ -218,7 +229,7 @@ def list_page(ctx: Ctx, workspace: str | None, query: dict[str, list[str]], *, i
         base = "/biblioteca" if workspace is None else f"/w/{esc(workspace)}/biblioteca"
         body = (_notices(_closed_notices(import_notices), base) + _import_result(import_error, import_rows)
                 + _import_form(ctx, base, full=False, opened=True))
-        response = page(ctx, "Biblioteca de hallazgos", [("Workspaces", "/"), ("Biblioteca", None)],
+        response = page(ctx, T("Biblioteca de hallazgos"), [("Workspaces", "/"), (T("Biblioteca"), None)],
                         body, workspace=workspace, nav="kb")
         return import_status, response[1], response[2]
     q = query.get("q", [""])[0][:200]
@@ -237,23 +248,24 @@ def list_page(ctx: Ctx, workspace: str | None, query: dict[str, list[str]], *, i
     if not filling:
         shown_notices = list(_closed_notices(notices, import_notices,
                                              [note for note in query.get("aviso", []) if note == library_guard.TERMS_OMITTED]))
-    body = ['<header class="page-head"><h1>Biblioteca de hallazgos</h1><p>Textos reutilizables para redactar hallazgos. No son evidencia: lo que se crea desde aquí nace como hipótesis.</p></header>', _notices(tuple(shown_notices), base)]
+    body = [f'<p class="kb-lead">{T("Textos reutilizables para redactar hallazgos. No son evidencia: lo que se crea desde aquí nace como hipótesis.")}</p>', _notices(tuple(shown_notices), base)]
     invalid_count = sum(bool(re.fullmatch(r"[0-9a-f]{16}: entrada no válida", note)) for note in notices)
     full = len(rows) + invalid_count >= _library.LIBRARY_MAX or f"la biblioteca supera {_library.LIBRARY_MAX} entradas" in notices
     if full:
         body.append(_full_notice())
     if query.get("borrada") == ["1"]:
-        body.append('<p role="status">Entrada borrada.</p>')
+        body.append(f'<p role="status">{T("Entrada borrada.")}</p>')
     if filling:
         line, row = filling
-        body.append(f'<p role="status">Elige una entrada para rellenar los campos vacíos de «{esc(row.get("title"))}».</p><p><a href="/w/{esc(workspace)}/f/{line}?editar=1">← Volver al hallazgo</a></p>')
-    body.append(f'<form class="kb-search" method="get" action="{base}"><label class="library-search">Buscar<input name="q" type="search" maxlength="200" value="{esc(q)}"></label>{f"<input type=hidden name=para value={esc(para)}>" if filling else ""}<button>Filtrar</button></form>')
+        choose = T("Elige una entrada para rellenar los campos vacíos de «{title}».", title=esc(row.get("title")))
+        body.append(f'<p role="status">{choose}</p><p><a href="/w/{esc(workspace)}/f/{line}?editar=1">{T("← Volver al hallazgo")}</a></p>')
+    body.append(f'<form class="kb-search" method="get" action="{base}"><label class="library-search">{T("Buscar")}<input name="q" type="search" maxlength="200" value="{esc(q)}"></label>{f"<input type=hidden name=para value={esc(para)}>" if filling else ""}<button class="secondary">{T("Filtrar")}</button></form>')
     if not filtered:
         if q:
-            body.append(f'<p class="empty-state">Ninguna entrada coincide con tu búsqueda. <a href="{base}{"?para=" + str(filling[0]) if filling else ""}">Limpiar filtro</a></p>')
+            body.append(f'<p class="empty-state">{T("Ninguna entrada coincide con tu búsqueda.")} <a href="{base}{"?para=" + str(filling[0]) if filling else ""}">{T("Limpiar filtro")}</a></p>')
         else:
-            empty = ("Todavía no hay hallazgos en tu biblioteca. Puedes guardar uno desde el detalle de cualquier hallazgo."
-                     if filling else "Todavía no hay hallazgos en tu biblioteca. Puedes guardar uno desde el detalle de cualquier hallazgo o importar un catálogo de SysReptor abajo.")
+            empty = (T("Todavía no hay hallazgos en tu biblioteca. Puedes guardar uno desde el detalle de cualquier hallazgo.")
+                     if filling else T("Todavía no hay hallazgos en tu biblioteca. Puedes guardar uno desde el detalle de cualquier hallazgo o importar un catálogo de SysReptor abajo."))
             body.append(f'<p class="empty-state">{empty}</p>')
     else:
         body.append('<ul class="library-list">')
@@ -261,26 +273,27 @@ def list_page(ctx: Ctx, workspace: str | None, query: dict[str, list[str]], *, i
             ident = entry["id"]
             title = esc(entry.get("title", ""))
             if filling:
-                actions = f'<a href="/w/{esc(workspace)}/f/{filling[0]}?editar=1&amp;biblioteca={ident}">Rellenar</a>'
+                actions = f'<a href="/w/{esc(workspace)}/f/{filling[0]}?editar=1&amp;biblioteca={ident}">{T("Rellenar")}</a>'
             else:
-                actions = f'<a href="{base}/{ident}/editar">Editar</a> <a href="{base}/{ident}/borrar">Borrar</a>'
+                actions = f'<a href="{base}/{ident}/editar">{T("Editar")}</a> <a href="{base}/{ident}/borrar">{T("Borrar")}</a>'
                 if workspace:
-                    actions += f' <a href="/w/{esc(workspace)}/biblioteca/{ident}/hipotesis">Crear hipótesis en {esc(workspace)}</a>'
-            body.append(f'<li><strong>{title}</strong> {_core.SEV_LABEL.get(entry.get("severity"), "")} {actions}</li>')
+                    actions += f' <a href="/w/{esc(workspace)}/biblioteca/{ident}/hipotesis">{T("Crear hipótesis en {workspace}", workspace=esc(workspace))}</a>'
+            body.append(f'<li><strong>{title}</strong> {T(_core.SEV_LABEL.get(entry.get("severity"), ""))} {actions}</li>')
         body.append('</ul>')
     if not filling:
         imported = query.get("importadas", [])
         if len(imported) == 1 and re.fullmatch(r"(?:0|[1-9][0-9]{0,2})", imported[0], re.ASCII):
             count = int(imported[0])
             if count <= _library.LIBRARY_MAX:
-                body.append(f'<p class="notice" role="status">Se importaron {count} entradas.</p>')
+                body.append(f'<p class="notice" role="status">{T("Se importaron {n} entradas.", n=count)}</p>')
         body.append(_import_result(import_error, import_rows) if import_error else "")
         body.append(_import_form(ctx, base, full=full, opened=import_open or bool(import_error)))
     crumbs = [("Workspaces", "/")]
     if workspace:
         crumbs.append((workspace, f"/w/{esc(workspace)}/"))
-    crumbs.append(("Biblioteca", None))
-    return page(ctx, "Biblioteca de hallazgos", crumbs, "".join(body), workspace=workspace, nav="kb")
+    crumbs.append((T("Biblioteca"), None))
+    return page(ctx, T("Biblioteca de hallazgos"), crumbs, "".join(body), workspace=workspace, nav="kb",
+                head=(f'<h1>{T("Biblioteca de hallazgos")} <span class="result-count">{len(rows)}</span></h1><p class="top-meta">{T("Plantillas para redactar")}</p>', ""))
 
 
 def post_import(ctx: Ctx, workspace: str | None, body: bytes, content_type: str) -> Response:
@@ -295,7 +308,7 @@ def post_import(ctx: Ctx, workspace: str | None, body: bytes, content_type: str)
     if not ticket_ok(ctx, form["ficha"][0], "biblioteca-importar", "ninguno"):
         return fixed(403, ctx)
     if len(files) != 1:
-        response = list_page(ctx, workspace, {}, import_error=IMPORT_ONE_FILE_NOTICE, import_open=True)
+        response = list_page(ctx, workspace, {}, import_error=T(IMPORT_ONE_FILE_NOTICE), import_open=True)
         return 422, response[1], response[2]
     if len(files[0]) > _sysreptor.IMPORT_MAX_BYTES:
         return too_big(ctx, LIBRARY_IMPORT_MAX_BODY)
@@ -317,29 +330,31 @@ def post_import(ctx: Ctx, workspace: str | None, body: bytes, content_type: str)
 def _entry_form(ctx: Ctx, workspace: str | None, entry: dict, message: str = "", *, deleting: bool = False, matches=(), warnings=(), values=None) -> Response:
     ident = entry["id"]
     base = "/biblioteca" if workspace is None else f"/w/{esc(workspace)}/biblioteca"
-    title = "Borrar entrada" if deleting else "Editar entrada de la biblioteca"
+    title = T("Borrar entrada") if deleting else T("Editar entrada de la biblioteca")
     if deleting:
-        inner = (f'<p>Vas a borrar «{esc(entry.get("title", ""))}».</p><label><input type="checkbox" name="confirmar" value="si">Borrar esta entrada de la biblioteca</label>'
-                 f'<input type="hidden" name="visto" value="{entry["_expect"]}"><button>Borrar</button>')
+        going = T("Vas a borrar «{title}».", title=esc(entry.get("title", "")))
+        inner = (f'<p>{going}</p><label><input type="checkbox" name="confirmar" value="si">{T("Borrar esta entrada de la biblioteca")}</label>'
+                 f'<input type="hidden" name="visto" value="{entry["_expect"]}"><button>{T("Borrar")}</button>')
         action = f"{base}/{ident}/borrar"
     else:
-        inner = _fields_html(values if values is not None else entry, matches=matches) + f'<input type="hidden" name="visto" value="{entry["_expect"]}"><label><input type="checkbox" name="confirmar" value="si">Confirmo que no contiene datos de un cliente ni de un objetivo</label><button>Guardar cambios</button>'
+        inner = _fields_html(values if values is not None else entry, matches=matches) + f'<input type="hidden" name="visto" value="{entry["_expect"]}"><label><input type="checkbox" name="confirmar" value="si">{T("Confirmo que no contiene datos de un cliente ni de un objetivo")}</label><button>{T("Guardar cambios")}</button>'
         action = f"{base}/{ident}/editar"
     ticket_kind = "biblioteca-borrar" if deleting else "biblioteca"
     body = f'<h1>{title}</h1>{_notices(tuple(warnings))}{f"<p role=alert>{esc(message)}</p>" if message else ""}<form method="post" action="{action}"><input type="hidden" name="ficha" value="{ticket(ctx, ticket_kind, ident, entry["_expect"])}">{inner}</form>'
-    return page(ctx, title, [("Workspaces", "/"), ("Biblioteca", base), (title, None)], body, workspace=workspace, nav="kb")
+    return page(ctx, title, [("Workspaces", "/"), (T("Biblioteca"), base), (title, None)], body, workspace=workspace, nav="kb")
 
 
 def _save_finding_page(ctx: Ctx, workspace: str, line: str, row: dict, values: dict[str, str] | None = None, message: str = "", matches=(), warnings=(), full=False) -> Response:
     values = values or {k: text(row.get(k, "")) for k in FIELDS}
     fields = _fields_html(values, matches=matches)
-    errors = "".join(f'<li>{esc(LABELS.get(name, name))}: {esc(piece)} — {esc(kind)}</li>' for name, kind, piece in matches)
-    body = (f'<h1>Revisar antes de guardar en la biblioteca</h1><p>La biblioteca se comparte entre todos los workspaces. Quita direcciones, nombres de equipos y de personas, usuarios, credenciales, rutas y el nombre del cliente antes de guardar.</p>'
+    errors = "".join(f'<li>{esc(T(LABELS.get(name, name)))}: {esc(piece)} — {esc(T(kind))}</li>' for name, kind, piece in matches)
+    heading = T("Revisar antes de guardar en la biblioteca")
+    body = (f'<h1>{heading}</h1><p>{T("La biblioteca se comparte entre todos los workspaces. Quita direcciones, nombres de equipos y de personas, usuarios, credenciales, rutas y el nombre del cliente antes de guardar.")}</p>'
             f'{_notices(tuple(warnings))}{_full_notice() if full else ""}{f"<p role=alert>{esc(message)}</p>" if message else ""}{f"<ul>{errors}</ul>" if errors else ""}'
             f'<form method="post" action="/w/{esc(workspace)}/f/{line}/biblioteca" data-guard>{fields}'
             f'<input type="hidden" name="ficha" value="{ticket(ctx, "guardar-biblioteca", workspace, line, fingerprint(row))}">'
-            '<label><input type="checkbox" name="confirmar" value="si" required>Confirmo que no contiene datos de un cliente ni de un objetivo</label><button>Guardar en la biblioteca</button></form>')
-    return page(ctx, "Revisar antes de guardar en la biblioteca", [("Workspaces", "/"), (workspace, f"/w/{esc(workspace)}/"), ("Hallazgo", f"/w/{esc(workspace)}/f/{line}"), ("Biblioteca", None)], body, workspace=workspace, nav="kb")
+            f'<label><input type="checkbox" name="confirmar" value="si" required>{T("Confirmo que no contiene datos de un cliente ni de un objetivo")}</label><button>{T("Guardar en la biblioteca")}</button></form>')
+    return page(ctx, heading, [("Workspaces", "/"), (workspace, f"/w/{esc(workspace)}/"), (T("Hallazgo"), f"/w/{esc(workspace)}/f/{line}"), (T("Biblioteca"), None)], body, workspace=workspace, nav="kb")
 
 
 def save_finding_page(ctx: Ctx, workspace: str, line: str) -> Response:
@@ -358,14 +373,14 @@ def post_save_finding(ctx: Ctx, workspace: str, line: str, body: bytes) -> Respo
     if not ticket_ok(ctx, values.get("ficha", ""), "guardar-biblioteca", workspace, line, fingerprint(row)): return fixed(403, ctx)
     if _core.editable_reason(ledger_path, row, ledger.bad): return fixed(409, ctx)
     if values.get("confirmar") != "si":
-        _, headers, answer = _save_finding_page(ctx, workspace, line, row, values, "Marca la casilla «Confirmo que no contiene datos de un cliente ni de un objetivo». No se guardó nada.")
+        _, headers, answer = _save_finding_page(ctx, workspace, line, row, values, T("Marca la casilla «Confirmo que no contiene datos de un cliente ni de un objetivo». No se guardó nada."))
         return 422, headers, answer
     entry = {k: values[k] for k in FIELDS if k in values and (k == "title" or values[k] != "")}
     targets = [text(r.get("target")) for _, r in ledger.rows if present(r.get("target"))]
     matches, warnings = _guard(ctx, workspace, entry, targets)
     if matches:
         _, headers, answer = _save_finding_page(ctx, workspace, line, row, values,
-            "No se guardó nada: el texto tiene datos que parecen de un cliente o de un objetivo. Cámbialos por un marcador, como <IP> o <host>, y vuelve a guardar.", matches, warnings)
+            T("No se guardó nada: el texto tiene datos que parecen de un cliente o de un objetivo. Cámbialos por un marcador, como <IP> o <host>, y vuelve a guardar."), matches, warnings)
         return 422, headers, answer
     try:
         entry = _references(entry)
@@ -374,13 +389,13 @@ def post_save_finding(ctx: Ctx, workspace: str, line: str, body: bytes) -> Respo
         ident = _library.save_library_many([values], before_first_write=lambda entry_id: _library.append_retention(
             ctx.root, workspace, {"entry_id": entry_id, "line": int(line), "finding_id": fid, "date": utc_now()}))[0]
     except Refusal as refusal:
-        if refusal.kind == "retention_orphan": return 409, response_headers(ctx), _library.RETENTION_ORPHAN.encode()
-        if refusal.kind in ("retention_unwritable", "invalid_retention"): return 409, response_headers(ctx), _library.RETENTION_REFUSED.encode()
+        if refusal.kind == "retention_orphan": return 409, response_headers(ctx), T(_library.RETENTION_ORPHAN).encode()
+        if refusal.kind in ("retention_unwritable", "invalid_retention"): return 409, response_headers(ctx), T(_library.RETENTION_REFUSED).encode()
         if refusal.kind == "library_full":
             _, headers, answer = _save_finding_page(ctx, workspace, line, row, values,
-                "No se guardó nada: la biblioteca está llena.", full=True)
+                T("No se guardó nada: la biblioteca está llena."), full=True)
             return 422, headers, answer
-        _, headers, answer = _save_finding_page(ctx, workspace, line, row, values, "No se guardó nada: revisa los campos.")
+        _, headers, answer = _save_finding_page(ctx, workspace, line, row, values, T("No se guardó nada: revisa los campos."))
         return 422, headers, answer
     return 303, response_headers(ctx) + [("Location", f"/w/{esc(workspace)}/biblioteca/{ident}?guardado=1")], b""
 
@@ -389,9 +404,9 @@ def _hypothesis_guard(ctx: Ctx, workspace: str, entry: dict):
     ident = entry["id"]
     matches, warnings = _guard(ctx, workspace, {k: text(v) for k, v in entry.items() if k in FIELDS})
     if matches:
-        body = (f'<h1>No se puede crear la hipótesis</h1><p role="alert">Esta entrada tiene datos que parecen de un cliente o de un objetivo. Edítala en la biblioteca antes de usarla.</p>'
-                f'{_notices(warnings)}<p><a href="/w/{esc(workspace)}/biblioteca/{ident}/editar">Editar esta entrada</a></p>')
-        refusal = 409, *page(ctx, "Biblioteca", [("Workspaces", "/"), (workspace, f"/w/{esc(workspace)}/"), ("Biblioteca", None)], body,
+        body = (f'<h1>{T("No se puede crear la hipótesis")}</h1><p role="alert">{T("Esta entrada tiene datos que parecen de un cliente o de un objetivo. Edítala en la biblioteca antes de usarla.")}</p>'
+                f'{_notices(warnings)}<p><a href="/w/{esc(workspace)}/biblioteca/{ident}/editar">{T("Editar esta entrada")}</a></p>')
+        refusal = 409, *page(ctx, T("Biblioteca"), [("Workspaces", "/"), (workspace, f"/w/{esc(workspace)}/"), (T("Biblioteca"), None)], body,
                           workspace=workspace, nav="kb")[1:]
         return refusal, warnings
     return None, warnings
@@ -422,8 +437,8 @@ def post_hypothesis(ctx: Ctx, workspace: str, ident: str, body: bytes) -> Respon
                  "needs_justification": "cvss_justification"}.get(refusal.kind)
         if refusal.kind == "invalid" and str(refusal) in values:
             field = str(refusal)
-        invalid_field = [(field, "Revisa este campo", "El valor no cumple los requisitos.")] if field else []
-        return status, *(_hypothesis_page(ctx, workspace, entry, values, REFUSAL_TEXT.get(refusal.kind, REFUSAL_TEXT["invalid"]), invalid_field, warnings)[1:])
+        invalid_field = [(field, "Revisa este campo", T("El valor no cumple los requisitos."))] if field else []
+        return status, *(_hypothesis_page(ctx, workspace, entry, values, T(REFUSAL_TEXT.get(refusal.kind, REFUSAL_TEXT["invalid"])), invalid_field, warnings)[1:])
     line = saved_line_of(ctx, workspace, {"id": fid})
     if line is None:
         # add_row returns the ID; the line lookup must use that exact ID under concurrent writes.
@@ -437,13 +452,14 @@ def _hypothesis_page(ctx: Ctx, workspace: str, entry: dict, values: dict[str, st
     if not re.fullmatch(r"[a-f0-9]{32}", request_key):
         request_key = secrets.token_hex(16)
     values.setdefault("artifact", ""); values.setdefault("quote", ""); values.setdefault("target", "")
-    body = (f'<h1>Nueva hipótesis en «{esc(workspace)}»</h1><p>Nace como hipótesis. Para confirmarla hace falta la corroboración de siempre.</p>{_notices(tuple(warnings))}'
+    heading = T("Nueva hipótesis en «{workspace}»", workspace=esc(workspace))
+    body = (f'<h1>{heading}</h1><p>{T("Nace como hipótesis. Para confirmarla hace falta la corroboración de siempre.")}</p>{_notices(tuple(warnings))}'
             f'{f"<p role=alert>{esc(message)}</p>" if message else ""}'
-            f'<ul>{"".join(f"<li>{esc(name)}: {esc(piece)} — {esc(kind)}</li>" for name, kind, piece in matches)}</ul>'
+            f'<ul>{"".join(f"<li>{esc(name)}: {esc(piece)} — {esc(T(kind))}</li>" for name, kind, piece in matches)}</ul>'
             f'<form method="post" action="/w/{esc(workspace)}/biblioteca/{entry["id"]}/hipotesis" data-guard{" data-sin-guardar" if any(values.get(k) for k in FIELDS) else ""}>{_fields_html(values, creating=True, matches=matches)}'
             f'<input type="hidden" name="solicitud" value="{request_key}">'
-            f'<input type="hidden" name="ficha" value="{ticket(ctx, "hipotesis-biblioteca", workspace, entry["id"])}"><button>Crear hipótesis</button></form>')
-    return page(ctx, f"Nueva hipótesis en {workspace}", [("Workspaces", "/"), (workspace, f"/w/{esc(workspace)}/"), ("Biblioteca", f"/w/{esc(workspace)}/biblioteca"), ("Nueva hipótesis", None)], body, workspace=workspace, nav="kb")
+            f'<input type="hidden" name="ficha" value="{ticket(ctx, "hipotesis-biblioteca", workspace, entry["id"])}"><button>{T("Crear hipótesis")}</button></form>')
+    return page(ctx, T("Nueva hipótesis en {workspace}", workspace=workspace), [("Workspaces", "/"), (workspace, f"/w/{esc(workspace)}/"), (T("Biblioteca"), f"/w/{esc(workspace)}/biblioteca"), (T("Nueva hipótesis"), None)], body, workspace=workspace, nav="kb")
 
 
 def hypothesis_page(ctx: Ctx, workspace: str, ident: str) -> Response:
@@ -468,8 +484,8 @@ def fill_values(ctx: Ctx, workspace: str, line: str, row: dict, ident: str):
         return without_fill_params(ctx, "biblioteca")
     matches, warnings = _guard(ctx, workspace, {k: text(v) for k, v in entry.items() if k in FIELDS})
     if matches:
-        return (409, *page(ctx, "Biblioteca", [("Workspaces", "/"), (workspace, f"/w/{esc(workspace)}/"), ("Biblioteca", None)],
-            f'<h1>No se puede rellenar este hallazgo</h1><p role="alert">Esta entrada tiene datos que parecen de un cliente o de un objetivo. Edítala en la biblioteca antes de usarla.</p><p><a href="/w/{esc(workspace)}/biblioteca/{ident}/editar">Editar esta entrada</a></p>{_notices(warnings)}', workspace=workspace, nav="kb")[1:])
+        return (409, *page(ctx, T("Biblioteca"), [("Workspaces", "/"), (workspace, f"/w/{esc(workspace)}/"), (T("Biblioteca"), None)],
+            f'<h1>{T("No se puede rellenar este hallazgo")}</h1><p role="alert">{T("Esta entrada tiene datos que parecen de un cliente o de un objetivo. Edítala en la biblioteca antes de usarla.")}</p><p><a href="/w/{esc(workspace)}/biblioteca/{ident}/editar">{T("Editar esta entrada")}</a></p>{_notices(warnings)}', workspace=workspace, nav="kb")[1:])
     mapping = {"summary": "resumen", "impact": "impacto", "remediation": "remediacion", "cwe": "cwe",
                "references": "referencias", "remediation_term": "plazo", "cvss_vector": "vector"}
     values, unchanged = {}, []
@@ -481,7 +497,7 @@ def fill_values(ctx: Ctx, workspace: str, line: str, row: dict, ident: str):
         current_key = {"summary": "summary", "impact": "impact", "remediation": "remediation", "references": "references",
                        "remediation_term": "remediation_term", "cvss_vector": "cvss_vector"}.get(source, source)
         if present(row.get(current_key)):
-            unchanged.append(LABELS.get(source, source))
+            unchanged.append(T(LABELS.get(source, source)))
             continue
         if source == "references":
             value = "\n".join(value) if isinstance(value, list) else text(value)
@@ -493,13 +509,13 @@ def fill_values(ctx: Ctx, workspace: str, line: str, row: dict, ident: str):
         if vector:
             values["vector_mostrado"] = vector
             values.update(vector_form(vector))
-        notice = f'Se rellenaron los campos vacíos con «{text(entry.get("title", ""))}». Todavía no se guardó nada: revisa y guarda.'
+        notice = T("Se rellenaron los campos vacíos con «{title}». Todavía no se guardó nada: revisa y guarda.", title=text(entry.get("title", "")))
         if unchanged:
-            notice += " Quedaron como estaban: " + ", ".join(unchanged) + "."
+            notice += " " + T("Quedaron como estaban: {fields}.", fields=", ".join(unchanged))
     else:
-        notice = "No se rellenó ningún campo porque todos los de esta entrada ya tenían texto."
+        notice = T("No se rellenó ningún campo porque todos los de esta entrada ya tenían texto.")
     if warnings:
-        notice += " " + " ".join(warnings)
+        notice += " " + " ".join(T(warning) for warning in warnings)
     return dataclasses.replace(ctx, edit_open=True, edit_values=values, edit_message=notice)
 
 
@@ -508,13 +524,13 @@ def entry_page(ctx: Ctx, ident: str, query: dict[str, list[str]], workspace: str
     except (OSError, Refusal): return fixed(409, ctx)
     entry = next((e for e in entries if e["id"] == ident), None)
     if entry is None: return fixed(404, ctx)
-    message = "Guardado en la biblioteca." if query.get("guardado") == ["1"] else ""
+    message = T("Guardado en la biblioteca.") if query.get("guardado") == ["1"] else ""
     base = "/biblioteca" if workspace is None else f"/w/{esc(workspace)}/biblioteca"
-    body = f'<h1>{esc(entry.get("title", ""))}</h1>{f"<p role=status>{message}</p>" if message else ""}{_fields_html(entry)}<p><a href="{base}/{ident}/editar">Editar</a> <a href="{base}">Volver a la biblioteca</a></p>'
+    body = f'<h1>{esc(entry.get("title", ""))}</h1>{f"<p role=status>{message}</p>" if message else ""}{_fields_html(entry)}<p><a href="{base}/{ident}/editar">{T("Editar")}</a> <a href="{base}">{T("Volver a la biblioteca")}</a></p>'
     crumbs = [("Workspaces", "/")]
     if workspace: crumbs.append((workspace, f"/w/{esc(workspace)}/"))
-    crumbs.extend((("Biblioteca", base), (entry.get("title", "Entrada"), None)))
-    return page(ctx, entry.get("title", "Biblioteca"), crumbs, body, workspace=workspace, nav="kb")
+    crumbs.extend(((T("Biblioteca"), base), (entry.get("title", T("Entrada")), None)))
+    return page(ctx, entry.get("title", T("Biblioteca")), crumbs, body, workspace=workspace, nav="kb")
 
 
 def edit_page(ctx: Ctx, ident: str, workspace: str | None, message="") -> Response:
@@ -547,13 +563,13 @@ def _delete_entry(ident: str) -> dict:
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if not (stat.S_ISLNK(info.st_mode) or stat.S_ISFIFO(info.st_mode)): raise
             token = f"special:{info.st_dev}:{info.st_ino}:{info.st_mode}"
-            return {"id": ident, "_expect": token, "title": "Entrada no válida"}
+            return {"id": ident, "_expect": token, "title": T("Entrada no válida")}
         finally:
             os.close(fd)
     try:
-        title = _library._entry_from_bytes(raw).get("title", "Entrada no válida")
+        title = _library._entry_from_bytes(raw).get("title", T("Entrada no válida"))
     except Refusal:
-        title = "Entrada no válida"
+        title = T("Entrada no válida")
     return {"id": ident, "_expect": hashlib.sha256(raw).hexdigest(), "title": title}
 
 
@@ -596,18 +612,18 @@ def post_entry(ctx: Ctx, ident: str, workspace: str | None, body: bytes, *, dele
     if old is None: return fixed(404, ctx)
     if "ficha" not in values or "visto" not in values: return fixed(400, ctx)
     if old["_expect"] != values.get("visto"):
-        _, headers, answer = _entry_form(ctx, workspace, old, "Otra pestaña cambió esta entrada. No se guardó nada.", values=values)
+        _, headers, answer = _entry_form(ctx, workspace, old, T("Otra pestaña cambió esta entrada. No se guardó nada."), values=values)
         return 409, headers, answer
     entry = {k: values[k] for k in FIELDS if k in values and values[k] != ""}
     targets = _targets(ctx, workspace) if workspace else ()
     matches, warnings = _guard(ctx, workspace, entry, targets)
     if matches:
-        _, headers, answer = _entry_form(ctx, workspace, old, "No se guardó nada: el texto tiene datos que parecen de un cliente o de un objetivo.", matches=matches, warnings=warnings, values=values)
+        _, headers, answer = _entry_form(ctx, workspace, old, T("No se guardó nada: el texto tiene datos que parecen de un cliente o de un objetivo."), matches=matches, warnings=warnings, values=values)
         return 422, headers, answer
     entry = _references(entry)
     try: _library.save_library_entry(entry, ident, values["visto"])
     except Refusal as refusal:
-        if refusal.kind in ("invalid_library", "duplicate_title", "library_full"): return 422, *(_entry_form(ctx, workspace, old, "No se guardó nada: revisa los campos.", values=values)[1:])
+        if refusal.kind in ("invalid_library", "duplicate_title", "library_full"): return 422, *(_entry_form(ctx, workspace, old, T("No se guardó nada: revisa los campos."), values=values)[1:])
         return fixed(409, ctx)
     base = "/biblioteca" if workspace is None else f"/w/{workspace}/biblioteca"
     return 303, response_headers(ctx) + [("Location", base)], b""

@@ -25,7 +25,9 @@ here is safe to apply to labs too.
   Use `engagements/<codename>/` + generic descriptors.
 - **One client per session.** Never mix or cross-reference client A's data, creds,
   or notes with client B. Do not load another engagement's context alongside.
-- **Client data never leaves this repo/host.** Reinforces `scope.md`: no client
+- **Client data never leaves this repo/host,** except to the model provider the
+  operator chose and confirmed once for this workspace (the exception in `scope.md`;
+  Gekko does not judge it). Reinforces `scope.md`: no client
   IP/host/cred/hash/dump/PII to WebFetch, WebSearch, published Artifacts, Notion or
   any external MCP, cloud/remote subagents, or telemetry. A URL lifted from client
   output is the same leak path — resolve it only inside the toolbox.

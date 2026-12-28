@@ -216,7 +216,7 @@ def check_report_controls(ok, tmp, ctx, rows, request, post, state_of) -> None:
     left28, right28 = fresh.split('class="report-col report-right"', 1)
     panels = re.findall(r'<details class="bloque" id="([a-z-]+)"( open)?><summary><svg class="ico" aria-hidden="true"><use href="#i-([a-z-]+)"/></svg><span>([^<]+)</span><span class="chip">([^<]+)</span></summary>', left28)
     label28 = templates28["tecnico"].datos["etiqueta"]
-    ok("REQ-RPT-021", panels == [("config", " open", "file", "Configuración del reporte", f"{label28} · EN"), ("identidad-p", "", "image", "Identidad del reporte", "Logo por defecto"),
+    ok("REQ-RPT-021", panels == [("config", " open", "file", "Configuración del reporte", f"{label28} · EN"), ("identidad-p", "", "image", "Identidad del reporte", "Gekko"),
                                  ("contenido", "", "pencil", "Contenido editorial", "0/5"), ("incluidos", "", "shield", "Hallazgos incluidos", "2 de 3")],
        f"the editor column has four foldable panels in order (spec 029 D9: the provenance left it), each with its icon, title and state chip; only Configuración is open on a plain GET: {panels}")
     ok("REQ-RPT-021", "<h2" not in left28 and 'id="identidad"' in left28 and 'class="panel identidad"' not in fresh
@@ -315,7 +315,7 @@ def check_report_controls(ok, tmp, ctx, rows, request, post, state_of) -> None:
     panel_re = r'<details class="bloque" id="([a-z-]+)"( open)?><summary><svg class="ico" aria-hidden="true"><use href="#i-([a-z-]+)"/></svg><span>([^<]+)</span><span class="chip">([^<]+)</span></summary>'
     ex_prose = len(dict.fromkeys(sec["prosa"] for sec in templates28["ejecutivo"].datos["secciones"] if sec.get("prosa")))
     ex_panels = re.findall(panel_re, page28("ejecutivo").split('class="report-col report-right"', 1)[0])
-    ok("REQ-RPT-021", ex_panels == [("config", " open", "file", "Configuración del reporte", f'{templates28["ejecutivo"].datos["etiqueta"]} · EN'), ("identidad-p", "", "image", "Identidad del reporte", "Logo por defecto"),
+    ok("REQ-RPT-021", ex_panels == [("config", " open", "file", "Configuración del reporte", f'{templates28["ejecutivo"].datos["etiqueta"]} · EN'), ("identidad-p", "", "image", "Identidad del reporte", "Gekko"),
                                     ("contenido", "", "pencil", "Contenido editorial", f"0/{ex_prose}"), ("incluidos", "", "shield", "Hallazgos incluidos", "2 de 3")] and ex_prose > 0,
        f"the Executive page has the same four panels in order (spec 029 D9) with its own format label and its prose count: {ex_panels}")
     multi_dir = tmp / "web-028-multi"

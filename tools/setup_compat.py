@@ -15,12 +15,15 @@ from typing import Iterable, Mapping
 
 MATRIX = "tools/setup-capabilities.json"
 CODE_FILES = (
-    "setup.sh", "tools/setup_profile.py", "tools/setup_compat.py", MATRIX,
+    "setup.sh", "tools/setup_profile.py", "tools/setup_compat.py", "tools/setup_onboarding.py",
+    "tools/setup-pi-lock.json", MATRIX,
     "tools/pi-hitl.sh", "toolbox/models.json", "toolbox/gekko-panel.ts",
     "toolbox/gekko-coord.ts",
     ".claude/tools/findings.py", ".claude/tools/findings_web.py", ".claude/tools/coord.py",
 )
 CODE_PACKAGES = (".claude/tools/findings_pkg", ".claude/tools/findings_web_pkg")
+PANEL_DIR = "toolbox/panel"
+ASSET_DIR = ".claude/tools/findings_web_pkg/static"  # served code too: every file counts
 CASES = frozenset({"synthetic:unknown-versions", "synthetic:write-permissions", "synthetic:active-backend"})
 CAP_KEYS = frozenset({"backend", "row_read", "row_write", "schema", "history"})
 CAP = 8 * 2**20
@@ -80,14 +83,14 @@ def candidate(tree: Path) -> tuple[str, dict | None]:
     """Fingerprint fixed code locations only. Do not load code or inspect candidate data."""
     root = tree.resolve(strict=True)
     names = set(CODE_FILES)
-    for directory in CODE_PACKAGES:
+    for directory, pattern in (*((package, r"[a-zA-Z_][a-zA-Z_0-9]*\.py") for package in CODE_PACKAGES), (PANEL_DIR, r"[a-z-]+\.ts"), (ASSET_DIR, r".+")):
         try:
             fd = _open(root, Path(directory).parts, DIRECTORY)
         except FileNotFoundError:
             continue
         try:
             names.update(f"{directory}/{name}" for name in os.listdir(fd)
-                         if re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*\.py", name))
+                         if re.fullmatch(pattern, name))
         finally:
             os.close(fd)
     snapshot = {}

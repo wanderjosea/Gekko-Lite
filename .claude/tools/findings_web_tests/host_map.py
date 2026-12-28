@@ -39,23 +39,23 @@ def selftest_host_map(ok, tmp: Path) -> None:
     # ---- REQ-RPT-080: which strings are an address, and which addresses are hosts
     seen_in = lambda text, **kw: [str(ip) for ip in text_ipv4(text, **kw)]
     positives = {"10.0.0.5": ["10.0.0.5"], "10.0.0.5:22": ["10.0.0.5"], "http://10.0.0.5/x": ["10.0.0.5"], "(10.0.0.5)": ["10.0.0.5"], "hacia 10.0.0.5.": ["10.0.0.5"],
-                 "inet 10.10.14.5/23 brd 10.10.15.255": ["10.10.14.5", "10.10.15.255"], "a 10.0.0.5, b 10.0.0.6;10.0.0.7": ["10.0.0.5", "10.0.0.6", "10.0.0.7"], "ip=8.8.8.8\n": ["8.8.8.8"]}
+                 "inet 10.40.14.5/23 brd 10.40.15.255": ["10.40.14.5", "10.40.15.255"], "a 10.0.0.5, b 10.0.0.6;10.0.0.7": ["10.0.0.5", "10.0.0.6", "10.0.0.7"], "ip=8.8.8.8\n": ["8.8.8.8"]}
     negatives = ["010.0.0.5", "10.0.0.256", "1.2.3.4.5", "v1.2.3.4", "Chrome/120.0.0.0", "host_10.0.0.5", "10.0.0.5a", "10.0.0.0/24", "nginx/1.2.3.4", "1.2.3", "10.0.0.5.6", "256.1.1.1", "1.2.3.04"]
     wrong = [text for text, expected in positives.items() if seen_in(text) != expected] + [text for text in negatives if seen_in(text)]
     ok("REQ-RPT-080", not wrong, f"the extractor reads an IPv4 with a port, in a URL, in brackets, with a final dot and with an interface prefix, and nothing that is part of a longer dotted number, a version or a name ({wrong})")
     ok("REQ-RPT-080", seen_in("nmap 10.0.0.0/24") == [] and seen_in("nmap 10.0.0.0/24", network_ok=True) == ["10.0.0.0"] and seen_in("10.0.0.0/31 10.0.0.1/32") == ["10.0.0.0", "10.0.0.1"],
        "a network address written with its mask is not a host unless the command was blocked (network_ok), and /31 and /32 are hosts")
-    real_text = {"ip a": "2: eth0: <BROADCAST> mtu 1500\n    inet 192.168.1.20/24 brd 192.168.1.255 scope global eth0\n    inet 127.0.0.1/8 scope host lo\n    inet6 fe80::1/64\n",
-                 "ip route": "default via 192.168.1.1 dev eth0\n192.168.1.0/24 dev eth0 proto kernel src 192.168.1.20\n169.254.0.0/16 dev eth0 scope link\n",
-                 "nmap": "Nmap scan report for 10.10.10.5\nHost is up (0.020s latency).\nNmap scan report for 10.10.10.6\nNmap done: 256 IP addresses (2 hosts up) scanned in 2.43 seconds\n",
+    real_text = {"ip a": "2: eth0: <BROADCAST> mtu 1500\n    inet 192.0.2.20/24 brd 192.0.2.255 scope global eth0\n    inet 127.0.0.1/8 scope host lo\n    inet6 fe80::1/64\n",
+                 "ip route": "default via 192.0.2.1 dev eth0\n192.0.2.0/24 dev eth0 proto kernel src 192.0.2.20\n169.254.0.0/16 dev eth0 scope link\n",
+                 "nmap": "Nmap scan report for 10.40.10.5\nHost is up (0.020s latency).\nNmap scan report for 10.40.10.6\nNmap done: 256 IP addresses (2 hosts up) scanned in 2.43 seconds\n",
                  "headers": "User-Agent: Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36\nServer: Apache/2.4.41 (Ubuntu)\n"}
-    ok("REQ-RPT-080", {k: seen_in(v) for k, v in real_text.items()} == {"ip a": ["192.168.1.20", "192.168.1.255"], "ip route": ["192.168.1.1", "192.168.1.20"], "nmap": ["10.10.10.5", "10.10.10.6"], "headers": []},
+    ok("REQ-RPT-080", {k: seen_in(v) for k, v in real_text.items()} == {"ip a": ["192.0.2.20", "192.0.2.255"], "ip route": ["192.0.2.1", "192.0.2.20"], "nmap": ["10.40.10.5", "10.40.10.6"], "headers": []},
        "real output of ip a, ip route, nmap and an HTTP header gives the host addresses and not the loopback, the link-local network, the mask forms or the browser and server versions")
     never = ["127.0.0.1", "0.0.0.0", "0.1.2.3", "224.0.0.251", "239.255.255.250", "255.255.255.255", "255.255.255.0", "240.0.0.1", "169.254.1.1", "128.0.0.0", "192.0.0.0", "255.255.0.0", "248.0.0.0"]
     ok("REQ-RPT-080", not [a for a in never if is_host_number(int(ipaddress.IPv4Address(a)))] and not seen_in(" ".join(never)) and all(is_host_number(int(ipaddress.IPv4Address(a))) for a in ("8.8.8.8", "10.0.0.0", "64.0.0.1", "192.0.2.1")),
        "loopback, 0/8, multicast, reserved, broadcast, link-local and netmask forms are never hosts; ordinary addresses are")
     ok("REQ-RPT-080", [ipaddress.IPv4Address(a).is_global for a in ("8.8.8.8", "1.1.1.1")] == [True, True]
-       and not any(ipaddress.IPv4Address(a).is_global for a in ("10.1.2.3", "172.16.4.4", "192.168.0.9", "100.64.3.3")), "8.8.8.8 and 1.1.1.1 are public; 10.x, 172.16.x, 192.168.x and 100.64.x are private")
+       and not any(ipaddress.IPv4Address(a).is_global for a in ("10.1.2.3", "172.16.4.4", "10.0.0.9", "100.64.3.3")), "8.8.8.8 and 1.1.1.1 are public; RFC 1918 and 100.64/10 addresses are private")
     # ---- REQ-RPT-080: the text of a result, and only that
     text_block = lambda text: {"type": "text", "text": text}
     toolish = {"role": "toolResult", "toolCallId": "c", "content": [text_block("OUT-A 10.0.0.1"), {"type": "image", "data": "IMG-CANARY 10.0.0.2"}, {"type": "text"}, "10.0.0.3", text_block("OUT-B")],
@@ -99,9 +99,9 @@ def selftest_host_map(ok, tmp: Path) -> None:
     def blocked(entry_id: str, call_id: str, command: str, reason: str = "GEKKO: bloqueado", when: str = stamp) -> list[str]:
         return [call_entry(entry_id, call_id, command, when=when), result_entry(entry_id + "r", call_id, reason, details={}, isError=True)]
 
-    scope = ["10.0.0.0/24", "192.0.2.10", "shop.acme.test", "203.0.113.5"]
+    scope = ["10.0.0.0/24", "192.0.2.10", "shop.example.test", "203.0.113.5"]
     first_session = [*ran("a1", "c1", "nmap -sn 10.0.0.0/24", "Nmap scan report for 10.0.0.7\nNmap scan report for 10.0.0.8\nvia 8.8.8.8 8.8.8.8 8.8.8.8 8.8.8.8 8.8.8.8 8.8.8.8 8.8.8.8 8.8.8.8 8.8.8.8 8.8.8.8 and 192.0.2.10", when="2026-12-09T08:00:00Z"),
-                     *ran("a2", "c2", "curl http://192.0.2.10/ https://shop.acme.test/", "shop.acme.test is 203.0.113.77, mirror 198.51.100.9 and again 8.8.8.8", when="2026-12-10T09:30:00Z"),
+                     *ran("a2", "c2", "curl http://192.0.2.10/ https://shop.example.test/", "shop.example.test is 203.0.113.77, mirror 198.51.100.9 and again 8.8.8.8", when="2026-12-10T09:30:00Z"),
                      *ran("a3", "c3", "echo hi", "gateway 172.16.0.9", when="2026-12-08T07:00:00Z")]
     workspace_with("M", {"s1.jsonl": "\n".join(first_session) + "\n", "fork.jsonl": "\n".join(first_session) + "\n"}, scope)
     cov, found_map = host_map(root, "M", scope)
@@ -112,7 +112,7 @@ def selftest_host_map(ok, tmp: Path) -> None:
        f"an address seen in a result is «seen from» the scope assets its command named (two assets give two edges, none gives -1), counted once per command however many times it repeats, "
        f"once for a session copied into a fork, with the date of the last command; a host name in scope catches no address ({summary})")
     ok("REQ-RPT-080", found_map.inside == {0: (("10.0.0.7", "10.0.0.8"), False)} and not found_map.capped and cov.commands == 3 and cov.touched["10.0.0.0/24"][0] == 1,
-       f"an address inside a scope CIDR is listed under that line and is no node of its own; a single scope IP lists nothing; the command count of Cobertura comes out of the same walk ({found_map.inside})")
+       f"an address inside a scope CIDR is listed under that line and is no node of its own; a single scope IP lists nothing; the command count of each asset comes out of the same walk ({found_map.inside})")
     lines = [*ran("b1", "c1", "nmap 172.20.0.0/16", "\n".join(f"host 172.20.0.{n}" for n in range(1, 26)))]
     workspace_with("MI", {"s.jsonl": "\n".join(lines) + "\n"}, ["172.20.0.0/16", "172.20.0.5"])
     inside_found = host_map(root, "MI", ["172.20.0.0/16", "172.20.0.5"])[1].inside
@@ -154,7 +154,7 @@ def selftest_host_map(ok, tmp: Path) -> None:
         cov, tried = host_map(root, "MB", ["10.0.0.0/24"])
         outputs_only = [k for k, h in tried.hosts.items() if h.seen]
         ok("REQ-RPT-080", tried.capped and len(outputs_only) == 3 and tried.hosts["8.8.8.8"].blocked == 2 and tried.hosts["8.8.8.8"].seen == 1 and cov.commands == 4 and not cov.partial,
-           f"past the match budget the outputs stop being mined and the page says so, the blocked commands have their own budget, and the command count of Cobertura is untouched ({cov.commands})")
+           f"past the match budget the outputs stop being mined and the page says so, the blocked commands have their own budget, and the command count of each asset is untouched ({cov.commands})")
         _adata.MAP_SCAN_MAX = saved[0]
         _adata.MAP_TEXT_MAX = 60
         cov, tried = host_map(root, "MB", ["10.0.0.0/24"])
@@ -226,23 +226,32 @@ def selftest_host_map(ok, tmp: Path) -> None:
     ok("REQ-RPT-081", set(MAP_GROUPS) == (set(NET_TAGS) - OWN_TAGS - {"Target Network (scope)"}) | {""} and len(MAP_GROUPS) == len(set(MAP_GROUPS)) and MAP_GROUPS[0] == "",
        "spec 050: every tag an address outside the scope can get is a group of the drawing, once, and the untagged ones come first: a new tag cannot vanish from the drawing")
     seen_host = lambda blocked=0, sources=None: Host(1, blocked, None, False, sources or {})
-    U, K = "Unclassified (out of scope)", "KB Reference"  # Gekko-Lite: no network record, so these are the only tags outside the scope
-    unit_tags = {"9.9.9.9": U, "10.0.0.10": U, "10.0.0.9": U, "172.17.0.1": U, "203.0.113.1": K, "192.168.9.9": U, "172.17.0.77": U}
+    unit_tags = {"9.9.9.9": "Public (out of scope)", "10.0.0.10": "Target Network (out of scope)", "10.0.0.9": "Target Network (out of scope)", "172.17.0.1": "Toolbox Gateway", "203.0.113.1": "KB Reference",
+                 "10.30.9.9": "Internal Network (out of scope)", "172.17.0.77": "Toolbox Network"}
     unit_hosts = {"9.9.9.9": seen_host(2, {0: 1}), "10.0.0.10": seen_host(0, {-1: 1}), "10.0.0.9": seen_host(0, {0: 1, 1: 1}), "172.17.0.1": seen_host(0, {1: 1}), "203.0.113.1": seen_host(),
-                  "192.168.9.9": seen_host(), "172.17.0.77": seen_host()}
+                  "10.30.9.9": seen_host(), "172.17.0.77": seen_host()}
     unit_svg, unit_assets, unit_drawn = map_drawing(["a.test", "b.test", "c.test"], [2, 1, 0], list(unit_hosts.items()), unit_tags, "Fuera del alcance")
     unit_columns = map_columns(unit_svg)
-    ok("REQ-RPT-081", unit_columns == {"Alcance": [("", "a.test"), ("", "b.test"), ("", "c.test")],
-                                       "Fuera del alcance": [(U, "9.9.9.9 · blocked ×2"), (U, "10.0.0.9"), (U, "10.0.0.10"), (U, "172.17.0.1"), (U, "172.17.0.77"), (U, "192.168.9.9"), (K, "203.0.113.1")]}
+    ok("REQ-RPT-081", unit_columns == {"Operator side": [("", "172.17.0.1 — Toolbox Gateway")], "Scope": [("", "a.test"), ("", "b.test"), ("", "c.test")],
+                                       "Fuera del alcance": [("Target Network (out of scope)", "10.0.0.9"), ("Target Network (out of scope)", "10.0.0.10"), ("Toolbox Network", "172.17.0.77"),
+                                                             ("Internal Network (out of scope)", "10.30.9.9"), ("Public (out of scope)", "9.9.9.9 · blocked ×2"), ("KB Reference", "203.0.113.1")]}
        and (unit_assets, unit_drawn) == (3, 7) and len(re.findall(r'<path d="M[^"]*"/>', unit_svg)) == 4 and "sin activo nombrado" not in unit_svg,
        f"spec 050 (AC3, AC4, AC5): map_drawing groups the addresses outside by tag, in the fixed order and by number, labels them by their address alone, and draws one curve per named asset: none for source -1 ({unit_columns})")
-    many_hosts = {**{f"7.7.7.{n}": seen_host(1 if n == 40 else 0) for n in range(1, 41)}, **{f"172.17.1.{n}": seen_host() for n in range(1, 41)}}
-    many_tags = {ip: U for ip in many_hosts}
+    many_hosts = {**{f"172.17.1.{n}": seen_host() for n in range(1, 41)}, **{f"7.7.7.{n}": seen_host(1 if n == 40 else 0) for n in range(1, 41)}, "172.17.2.9": seen_host(3)}
+    many_tags = {ip: "Toolbox" if ip.startswith("172.") else "Unclassified (out of scope)" for ip in many_hosts}
     many_svg, _, many_drawn = map_drawing(["a.test"], [0], map_ordered(many_hosts), many_tags, "Fuera del alcance")
     many_columns = map_columns(many_svg)
-    ok("REQ-RPT-081", "Operator side" not in many_columns and len(many_columns["Fuera del alcance"]) == MAP_DRAW_MAX and many_drawn == MAP_DRAW_MAX and many_svg.count("<rect ") == MAP_DRAW_MAX + 1
-       and map_headings(many_svg)[1] == [U] and (U, "7.7.7.40 · blocked ×1") in many_columns["Fuera del alcance"],
+    ok("REQ-RPT-081", len(many_columns["Operator side"]) == len(many_columns["Fuera del alcance"]) == MAP_DRAW_MAX and many_drawn == 2 * MAP_DRAW_MAX and many_svg.count("<rect ") == 2 * MAP_DRAW_MAX + 1
+       and map_headings(many_svg)[1] == ["Unclassified (out of scope)"] and ("Unclassified (out of scope)", "7.7.7.40 · blocked ×1") in many_columns["Fuera del alcance"]
+       and ("", "172.17.2.9 — Toolbox · blocked ×3") in many_columns["Operator side"],
        "spec 050 (AC8): at most MAP_DRAW_MAX boxes per column, a group heading not counted, and the addresses with attempts are the ones kept (the table's order)")
+    shot_tags = {**{ip: tag for ip, tag in (("172.17.0.1", "Toolbox Gateway"), ("172.17.0.3", "Toolbox"), ("172.17.255.255", "Toolbox Broadcast"), ("10.40.16.1", "VPN Gateway"), ("2.17.0.1", "Public (out of scope)"), ("172.17.0.0", "Toolbox Network"))},
+                 **{ip: "Target Network (out of scope)" for ip in ("10.40.17.255", "10.40.8.0", "10.40.16.0", "10.40.110.0", "10.13.37.0", "10.13.38.0", "10.42.0.0", "10.42.147.145")},
+                 **{ip: "Internal Network (out of scope)" for ip in ("172.18.0.1", "172.19.0.1", "172.20.0.1", "172.21.0.1", "192.0.2.1", "10.30.1.9", "10.30.122.1")}}
+    shot_svg = map_drawing(["10.42.248.191", "10.40.17.217"], [1, 2], [(ip, seen_host(1 if ip == "172.17.0.1" else 0, {-1: 1})) for ip in shot_tags], shot_tags, "Fuera del alcance")[0]
+    shot_width = int(re.search(r'viewBox="0 0 (\d+) ', shot_svg)[1])
+    ok("REQ-RPT-081", shot_width <= 1100 and "<path" not in shot_svg and len(map_labels(shot_svg)) == 2 + 4 + 17 and len(map_headings(shot_svg)[1]) == 4,
+       f"spec 050 (AC11): the map of the operator's screenshot (2 assets, 4 own addresses, 17 outside in 4 tags, all seen from a shell) fits in 1 100 px and has no curve ({shot_width} px)")
 
     # ---- REQ-RPT-081: the page
     ctx = Ctx(root, 4993, True)
@@ -250,7 +259,7 @@ def selftest_host_map(ok, tmp: Path) -> None:
     outside_dir = tmp / "map-outside"
     outside_dir.mkdir()
     (outside_dir / "x.jsonl").write_text("\n".join(ran("o1", "c1", "echo outside", "OUTSIDE 198.51.100.77")) + "\n")
-    page_scope = ["10.0.0.0/24", "192.0.2.10", "shop.acme.test", "203.0.113.5"]
+    page_scope = ["10.0.0.0/24", "192.0.2.10", "shop.example.test", "203.0.113.5"]
     page_session = [*first_session, *blocked("p1", "k1", "curl -s http://8.8.4.4/", when="2026-12-10T10:00:00Z"),
                     *ran("p2", "k2", "echo MARK-CMD-CANARY", "MARK-OUT-CANARY evil.example /home/x/secreto 5.5.5.5", when="<script>alert(1)</script>"),
                     json.dumps({"type": "session", "version": 3, "id": "s", "cwd": "/w", "parentSession": str(outside_dir / "x.jsonl")}),
@@ -268,14 +277,14 @@ def selftest_host_map(ok, tmp: Path) -> None:
     started = time.monotonic()
     answer = request(ctx, "/w/MP/mapa", extra=SAME_ORIGIN)
     page_text, took = answer[2], time.monotonic() - started
-    ok("REQ-RPT-081", answer[0] == 200 and took < load_scaled(3) and "En alcance 4 · Fuera del alcance 6 · Intentos no ejecutados 1" in page_text and "<h1>Mapa</h1>" in page_text,
-       f"GET /w/<ws>/mapa answers 200 with «En alcance N · Fuera del alcance V · Intentos no ejecutados K» ({took:.2f} s)")
+    ok("REQ-RPT-081", answer[0] == 200 and took < load_scaled(3) and "En alcance 4 · Fuera del alcance 6 · Operator side 0 · Intentos no ejecutados 1" in page_text and "<h1>Mapa</h1>" in page_text,
+       f"GET /w/<ws>/mapa answers 200 with «En alcance N · Fuera del alcance V · Operator side T · Intentos no ejecutados K» ({took:.2f} s)")
     addresses = ["8.8.8.8", "8.8.4.4", "198.51.100.9", "203.0.113.77", "172.16.0.9", "5.5.5.5"]
     row_of = lambda ip: re.search(rf'<tr><th scope="row"><code>{re.escape(ip)}</code>(.*?)</tr>', page_text, re.S)
     rows = {ip: (re.sub(r"<[^>]+>", " ", row_of(ip)[1]).split() if row_of(ip) else None) for ip in addresses}
     ok("REQ-RPT-081", all(rows.values()) and "Intento no ejecutado" in " ".join(rows["8.8.4.4"]) and "Visto, fuera del alcance" in " ".join(rows["8.8.8.8"]) and "Unclassified" in " ".join(rows["8.8.8.8"])
        and "pública" not in " ".join(rows["8.8.8.8"]) and "privada" not in " ".join(rows["172.16.0.9"]) and "blocked ×1" in " ".join(rows["8.8.4.4"]) and "2 salidas" in " ".join(rows["8.8.8.8"]) and "1 intento no ejecutado" in " ".join(rows["8.8.4.4"]) and "2026-12-10 09:30 UTC" in " ".join(rows["8.8.8.8"])
-       and "10.0.0.0/24, 192.0.2.10, shop.acme.test" in " ".join(rows["8.8.8.8"]) and "sin activo nombrado" in " ".join(rows["172.16.0.9"]),
+       and "10.0.0.0/24, 192.0.2.10, shop.example.test" in " ".join(rows["8.8.8.8"]) and "sin activo nombrado" in " ".join(rows["172.16.0.9"]),
        f"each address outside the scope is a row with its canonical form in <code> and its tag (spec 039, no «pública»/«privada»), its state, «visto desde», counts and date ({rows['8.8.8.8']})")
     order = [page_text.find(f"<code>{ip}</code> — ") for ip in ("8.8.4.4", "8.8.8.8", "5.5.5.5", "172.16.0.9", "198.51.100.9", "203.0.113.77")]
     ok("REQ-RPT-081", all(i > 0 for i in order) and order == sorted(order), f"rows come attempts first, then public by commands seen, then private ({order})")
@@ -308,7 +317,7 @@ def selftest_host_map(ok, tmp: Path) -> None:
        "under a CIDR line the table lists the addresses seen inside, each in <code> with its tag")
 
     ok("REQ-RPT-081", {str(f.relative_to(root / "engagements" / "MP")): hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted((root / "engagements" / "MP").rglob("*")) if f.is_file() and not f.is_symlink() and f.name != "x.jsonl"} == page_before
-       and request(ctx, "/w/MP/mapa", method="POST", extra=SAME_ORIGIN)[0] == 405 and set(re.findall(r'<form[^>]*action="([^"]*)"', page_text)) <= {"/barra", "/tema", "/actualizar"},
+       and request(ctx, "/w/MP/mapa", method="POST", extra=SAME_ORIGIN)[0] == 405 and set(re.findall(r'<form[^>]*action="([^"]*)"', page_text)) <= {"/barra", "/tema", "/idioma", "/actualizar"},
        "the page never writes: every file of the workspace (scope.txt and the sessions included) keeps its sha256, POST is 405 and there is no form but the bar, theme and update ones")
     ok("REQ-RPT-081", "198.51.100.77" not in request(ctx, "/w/MQ/mapa", extra=SAME_ORIGIN)[2] and "Sin sesiones de Pi" in request(ctx, "/w/MQ/mapa", extra=SAME_ORIGIN)[2]
        and "B-ONLY" not in page_text and "203.0.113.50" not in page_text and "203.0.113.50" in "".join(str(h) for h in host_map(root, "MOTHER", ["10.0.0.5"])[1].hosts),
@@ -353,7 +362,7 @@ def selftest_host_map(ok, tmp: Path) -> None:
         workspace_with(f"GP{label}", {"s.jsonl": "\n".join(probe_session) + "\n"}, [])
         (root / "engagements" / f"GP{label}" / "scope.txt").write_text(scope_text)
         guard_map = request(ctx, f"/w/GP{label}/mapa", extra=SAME_ORIGIN)[2]
-        expected = f"En alcance {assets_n} · Fuera del alcance {outside_n} · Intentos no ejecutados {outside_n}"
+        expected = f"En alcance {assets_n} · Fuera del alcance {outside_n} · Operator side 0 · Intentos no ejecutados {outside_n}"
         if expected not in guard_map or (f'<th scope="row"><code>198.51.100.9</code> — ' in guard_map) != bool(outside_n):
             wrong_pages.append((label, re.search(r'class="top-meta">([^<]*)', guard_map)[1]))
     ok("REQ-RPT-081", not wrong_pages, f"an address is outside the scope exactly when the guard would not admit it: a line cut by \\x1c, a control character, a final dot, a space or /33 catches nothing; a BOM, leading zeros and CRLF still do ({wrong_pages})")
@@ -403,8 +412,8 @@ def selftest_host_map(ok, tmp: Path) -> None:
     many_scope = [f"10.20.0.{n}" for n in range(1, 8)] + [long_name]
     workspace_with("BIG", {"s.jsonl": "\n".join(ran("z1", "k1", "nmap " + " ".join(many_scope), "found 198.51.100.60")) + "\n"}, many_scope)
     big_page = request(ctx, "/w/BIG/mapa", extra=SAME_ORIGIN)[2]
-    big_cobertura = request(ctx, "/w/BIG/cobertura", extra=SAME_ORIGIN)[2]
-    ok("REQ-RPT-081", "y 3 más" in big_page and big_page.count("10.20.0.5,") == 0 and "a" * 200 not in big_page and "a" * 200 not in big_cobertura and "…" in big_page,
+    big_grafo = request(ctx, "/w/BIG/grafo", extra=SAME_ORIGIN)[2]
+    ok("REQ-RPT-081", "y 3 más" in big_page and big_page.count("10.20.0.5,") == 0 and "a" * 200 not in big_page and "a" * 200 not in big_grafo and "…" in big_page,
        "a «Visto desde» cell holds at most five scope lines and says how many more, and a scope line is cut to 120 characters in every table that lists it")
     hostile_cell = sources_cell_html(Host(1, 0, None, False, {0: 1, -1: 1}), ['<script>x</script>"&'])
     ok("REQ-RPT-081", hostile_cell == "&lt;script&gt;x&lt;/script&gt;&quot;&amp;, sin activo nombrado" and sources_cell_html(Host(1, 0, None, False, {}), []) == "—",
@@ -440,28 +449,28 @@ def selftest_host_map(ok, tmp: Path) -> None:
     ok("REQ-RPT-007", esc("a\u061cb\U000e0041c\U000e007fd") == "a\ufffdb\ufffdc\ufffdd" and esc("á b") == "á b", "U+061C and U+E0000-E007F are replaced like the other invisible formatting characters; accents stay")
 
     # F12 (M8): «pública» comes out of the product, not of the test
-    workspace_with("PUB", {"s.jsonl": "\n".join(ran("u1", "k1", "echo", "8.8.8.8 100.64.3.3 10.1.2.3 172.16.4.4 192.168.0.9 198.18.0.5 203.0.113.7")) + "\n"}, [])
+    workspace_with("PUB", {"s.jsonl": "\n".join(ran("u1", "k1", "echo", "8.8.8.8 100.64.3.3 10.1.2.3 172.16.4.4 10.0.0.9 198.18.0.5 203.0.113.7")) + "\n"}, [])
     pub_hosts = host_map(root, "PUB", [])[1].hosts
     pub_page = request(ctx, "/w/PUB/mapa", extra=SAME_ORIGIN)[2]
-    ok("REQ-RPT-080", {ip: h.public for ip, h in pub_hosts.items()} == {"8.8.8.8": True, "100.64.3.3": False, "10.1.2.3": False, "172.16.4.4": False, "192.168.0.9": False, "198.18.0.5": False, "203.0.113.7": False}
+    ok("REQ-RPT-080", {ip: h.public for ip, h in pub_hosts.items()} == {"8.8.8.8": True, "100.64.3.3": False, "10.1.2.3": False, "172.16.4.4": False, "10.0.0.9": False, "198.18.0.5": False, "203.0.113.7": False}
        and pub_page.count('<g class="sev-high">') == 0 and pub_page.count("</code> — Unclassified (out of scope)</th>") == 7,
        "only globally routable addresses are public (shared 100.64/10, benchmarking and documentation ranges are not), for the row order; with no network record no node is orange: "
        "the colour follows the tag (operator decision O4); every row is tagged, none says «pública» (spec 039)")
 
     # F12 (M9): any <form> of the pages, with or without an action, is one of the bar's
     form_tags = lambda text: re.findall(r"<form\b[^>]*>", text)
-    bar_forms = lambda text: all(re.search(r'\saction="(/barra|/tema|/actualizar)"', tag) for tag in form_tags(text))
-    ok("REQ-RPT-077", all(form_tags(t) and bar_forms(t) for t in (request(ctx, "/w/MP/mapa", extra=SAME_ORIGIN)[2], request(ctx, "/w/MP/cobertura", extra=SAME_ORIGIN)[2])) and not bar_forms('<form method="post"><button>x</button></form>')
+    bar_forms = lambda text: all(re.search(r'\saction="(/barra|/tema|/idioma|/actualizar)"', tag) for tag in form_tags(text))
+    ok("REQ-RPT-077", all(form_tags(t) and bar_forms(t) for t in (request(ctx, "/w/MP/mapa", extra=SAME_ORIGIN)[2], request(ctx, "/w/MP/matriz", extra=SAME_ORIGIN)[2])) and not bar_forms('<form method="post"><button>x</button></form>')
        and not bar_forms('<form action="/w/MP/agregar">') and bar_forms('<form action="/tema" method="post">'),
-       "no <form> on «Mapa» or «Cobertura» but the bar's (barra, tema, actualizar), also one written without an action; the check itself refuses a form with none")
+       "no <form> on «Mapa» or «Matriz» but the bar's (barra, tema, actualizar), also one written without an action; the check itself refuses a form with none")
 
     # ---- REQ-RPT-081: the bar, the headers and the style
-    bars = {path: request(ctx, path, extra=SAME_ORIGIN)[2] for path in ("/w/MP/", "/w/MP/reporte", "/w/MP/galeria", "/w/MP/cobertura", "/w/MP/mapa")}
-    ok("REQ-RPT-081", all(b.find('href="/w/MP/cobertura"') > 0 and b.find('href="/w/MP/mapa"') > b.find('href="/w/MP/cobertura"') for b in bars.values())
+    bars = {path: request(ctx, path, extra=SAME_ORIGIN)[2] for path in ("/w/MP/", "/w/MP/reporte", "/w/MP/galeria", "/w/MP/mapa")}
+    ok("REQ-RPT-081", all('href="/w/MP/mapa"' in b and "/cobertura" not in b for b in bars.values())
        and 'href="/w/MP/mapa" aria-current="page"' in bars["/w/MP/mapa"] and 'href="/w/MP/" aria-current="page"' not in bars["/w/MP/mapa"] and "aria-current=\"page\"><span class=\"ni\"" in bars["/w/MP/mapa"]
        and all('href="/w/MP/mapa" aria-current' not in b for path, b in bars.items() if path != "/w/MP/mapa"),
-       "every page of the workspace links «Mapa» right after «Cobertura»; on /mapa it is the current section and «Hallazgos» is not")
-    map_headers, coverage_headers = request(ctx, "/w/MP/mapa", extra=SAME_ORIGIN)[1], request(ctx, "/w/MP/cobertura", extra=SAME_ORIGIN)[1]
-    ok("REQ-RPT-081", map_headers == coverage_headers and "script-src" not in map_headers["content-security-policy"], "the map has the base CSP without script-src and the same headers as «Cobertura»")
+       "every page of the workspace links «Mapa» and none links the retired «Cobertura»; on /mapa it is the current section and «Hallazgos» is not")
+    map_headers, matrix_headers = request(ctx, "/w/MP/mapa", extra=SAME_ORIGIN)[1], request(ctx, "/w/MP/matriz", extra=SAME_ORIGIN)[1]
+    ok("REQ-RPT-081", map_headers == matrix_headers and "script-src" not in map_headers["content-security-policy"], "the map has the base CSP without script-src and the same headers as «Matriz»")
     ok("REQ-RPT-054", ".map-box{overflow-x:auto}" in CSS,
        "the map box scrolls sideways")

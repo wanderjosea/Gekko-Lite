@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -21,7 +23,7 @@ from findings_web_tests import (
     addresses, audit, brand_choice, captures, chat, edit_comments, editor, evidence, gallery,
     graph, host_map, identity, kb, library, library_import, library_storage, live_preview, matrix,
     page_script, pages, pdf, pdf_controls, pdf_delivery, report_layout, report_options, reports, service,
-    session_history, shortcuts, state, status, storage, style, template_files, template_versions, templates,
+    session_history, shortcuts, stale_drafts, state, status, storage, style, template_files, template_versions, templates,
     theme, views,
 )
 from findings_web_tests.processes import kill_matching
@@ -35,7 +37,6 @@ def _pages(check, tmp: Path) -> None:
     theme.selftest_theme(check, ctx)
 
 
-# Keep the order of the full trace consumed by the requirements gate.
 FAMILIES = {
     "library-import": (library_import.selftest_library_import,),
     "state": (state.selftest_state,),
@@ -51,7 +52,7 @@ FAMILIES = {
     "map": (host_map.selftest_host_map, addresses.selftest_address_tags, addresses.selftest_network_record),
     "graph": (graph.selftest_exploration_graph,),
     "matrix": (matrix.selftest_technique_matrix,),
-    "views": (views.selftest_four_views,),
+    "views": (views.selftest_analysis_views,),
     "kb": (kb.selftest_kb_web,),
     "library-guard": (selftest_library_guard,),
     "script": (page_script.selftest_page_script, page_script.selftest_no_js_fixes),
@@ -66,7 +67,7 @@ FAMILIES = {
     "report-options": (report_options.selftest_spec060_web, report_options.selftest_spec061_web),
     "styles": (style.selftest_view_css,),
     "editor": (editor.selftest_spec062b_web,),
-    "templates": (template_versions.selftest_spec063a_web, templates.selftest_spec063b_web),
+    "templates": (template_versions.selftest_spec063a_web, templates.selftest_template_loader, stale_drafts.selftest_stale_drafts),
     "preview": (editor.selftest_spec062a_local, shortcuts.selftest_spec064a, live_preview.selftest_spec064b),
     "library": (library_storage.selftest_library_storage, library_storage.selftest_library_batch,
                 library_storage.selftest_library_writers, library.selftest_library_web),
@@ -75,28 +76,48 @@ FAMILIES = {
 }
 
 
+# These bound the time of large inputs: they run first and one at a time, or the other families would make them fail.
+TIMED = ("map", "graph", "matrix", "views", "kb")
+
+
+def run_family(family: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-I", __file__, family], capture_output=True, text=True, timeout=170)
+
+
 def cmd_selftest(family: str | None = None) -> None:
-    groups = FAMILIES if family is None else {family: FAMILIES[family]}
+    """One family in this process, or all of them, each in its own process and tmp: TIMED alone, the rest a few at a time, printed in FAMILIES order."""
+    if family is None:
+        with ThreadPoolExecutor(min(6, max(1, (os.cpu_count() or 2) // 2))) as pool:
+            runs = {name: run_family(name) for name in TIMED}
+            rest = [name for name in FAMILIES if name not in TIMED]
+            runs.update(zip(rest, pool.map(run_family, rest)))
+        for name in FAMILIES:
+            print(runs[name].stdout, end="")
+        failed = [f"{name}: {(run.stderr.strip().splitlines() or ['no output'])[-1]}" for name, run in runs.items()
+                  if run.returncode or f"selftest {name} OK" not in run.stdout]
+        if failed:
+            sys.exit(" | ".join(failed))
+        print("selftest OK")
+        return
     with forbid_host_pdf(), tempfile.TemporaryDirectory(prefix="gekko-report-") as tmp_name:
         root = Path(tmp_name).resolve()
         try:
-            for name, cases in groups.items():
-                tmp = root / name
-                (tmp / "xdg").mkdir(parents=True)
-                (tmp / "home").mkdir()
-                with mock.patch.dict(os.environ, XDG_CONFIG_HOME=str(tmp / "xdg"), HOME=str(tmp / "home"),
-                                          GEKKO_JSONL_FIXTURE_ROOT=str(root)):
-                    assert tmp in brand_root().parents and brand_root() == tmp / "xdg", "the brand library must be inside the selftest tmp"
-                    for case in cases:
-                        case(ok, tmp)
+            tmp = root / family
+            (tmp / "xdg").mkdir(parents=True)
+            (tmp / "home").mkdir()
+            appearance = tmp / "appearance.json"
+            appearance.write_text('{"language":"Español","theme":"Oscuro","position":"Derecha","width":"Normal","greeting":"Visible","separator":"Línea","footer":"Completo"}')
+            with mock.patch.dict(os.environ, XDG_CONFIG_HOME=str(tmp / "xdg"), HOME=str(tmp / "home"), GEKKO_APPEARANCE_FILE=str(appearance),
+                                      GEKKO_JSONL_FIXTURE_ROOT=str(root)):
+                assert tmp in brand_root().parents and brand_root() == tmp / "xdg", "the brand library must be inside the selftest tmp"
+                for case in FAMILIES[family]:
+                    case(ok, tmp)
             failures = list(root.glob("*/pdf-server-*/failures.jsonl"))
-            # Only the full trace includes the cross-family check. An isolated run must still fail on a bad call.
-            if family is None or failures:
-                ok("REQ-RPT-110", not failures,
-                   "spec 066 W8: todos los servidores secundarios usaron el doble sin llamadas inesperadas")
+            ok("REQ-RPT-110", not failures,
+               f"spec 066 W8: todos los servidores secundarios de {family} usaron el doble sin llamadas inesperadas")
         finally:
             kill_matching(str(root))
-    print(f"selftest {family} OK" if family else "selftest OK")
+    print(f"selftest {family} OK")
 
 
 if __name__ == "__main__":

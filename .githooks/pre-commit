@@ -11,23 +11,30 @@ set -euo pipefail
 
 fail() { echo "✗ pre-commit blocked: $1" >&2; exit 1; }
 
+boundary_file="$(dirname "${BASH_SOURCE[0]}")/trust-boundary.txt"
+[ -f "$boundary_file" ] && [ ! -L "$boundary_file" ] || fail "falta trust-boundary.txt o no es un archivo regular."
+mapfile -t boundary_patterns < <(sed -e 's/[[:space:]]*$//' -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$boundary_file")
+[ "${#boundary_patterns[@]}" -gt 0 ] || fail "trust-boundary.txt no contiene patrones."
+# shellcheck disable=SC2053 # el RHS es deliberadamente un patrón glob cargado del archivo canónico
+is_boundary() { local f="$1" pat; for pat in "${boundary_patterns[@]}"; do [[ "$f" == $pat ]] && return 0; done; return 1; }
+
 # Staged changes NUL-separated and unquoted (non-ASCII paths match the case patterns).
 # staged = paths that gain content (A/M/T, new side of R/C); touched = every path involved
 # (also deletions and the old side of R/C) — used by the spec rule. Deleting under
 # engagements/ stays allowed because only `staged` goes through the leak patterns.
-staged=(); touched=(); spec_gone=""
+staged=(); touched=(); protected_gone=""
 spec=specs/SECURITY-GUARDRAILS-SPEC.md
 # La spec viva es ese índice más un archivo por área.
 is_spec() { case "$1" in "$spec"|specs/guardrails/*.md) return 0 ;; *) return 1 ;; esac; }
 while IFS= read -r -d '' st; do
   case "$st" in
     R*|C*) IFS= read -r -d '' old; IFS= read -r -d '' new
-           touched+=("$old" "$new"); staged+=("$new"); if [ "${st:0:1}" = R ] && is_spec "$old"; then spec_gone="$old"; fi ;;
-    D)     IFS= read -r -d '' old; touched+=("$old"); if is_spec "$old"; then spec_gone="$old"; fi ;;
+           touched+=("$old" "$new"); staged+=("$new"); if [ "${st:0:1}" = R ] && { is_spec "$old" || [ "$old" = .githooks/trust-boundary.txt ]; }; then protected_gone="$old"; fi ;;
+    D)     IFS= read -r -d '' old; touched+=("$old"); if is_spec "$old" || [ "$old" = .githooks/trust-boundary.txt ]; then protected_gone="$old"; fi ;;
     *)     IFS= read -r -d '' new; touched+=("$new"); staged+=("$new") ;;
   esac
 done < <(git -c core.quotePath=false diff --cached --name-status -z -M -C)
-[ -n "$spec_gone" ] && fail "borrar o renombrar $spec_gone no tiene override. La spec viva se queda."
+[ -n "$protected_gone" ] && fail "borrar o renombrar $protected_gone no tiene override. La fuente protegida se queda."
 
 for f in "${staged[@]}"; do
   case "$f" in
@@ -52,31 +59,28 @@ for f in "${staged[@]}"; do
   esac
 done
 
+# La spec viva y la lista de frontera se validan desde el índice, incluso con override.
+for f in "${staged[@]}"; do
+  if is_spec "$f" || [ "$f" = .githooks/trust-boundary.txt ]; then
+    stage_line="$(git ls-files --stage -- "$f")"
+    [ "${stage_line%% *}" = 100644 ] || fail "$f debe ser un archivo regular staged con modo 100644."
+    spec_blob="$(git cat-file -p ":$f")" || fail "no se pudo leer el blob staged de $f."
+    [ -n "$spec_blob" ] || fail "$f staged está vacío."
+    case "$f" in
+      specs/SECURITY-GUARDRAILS-SPEC.md)
+        for heading in '^# SECURITY-GUARDRAILS-SPEC' '^## 1\.' '^## 3\.' '^## 4\.'; do grep -Eq "$heading" <<<"$spec_blob" || fail "$f staged no contiene $heading"; done ;;
+      specs/guardrails/*.md) grep -Eq '^### REQ-[A-Z]+-[0-9]+ — ' <<<"$spec_blob" || fail "$f staged no contiene un requisito válido." ;;
+      .githooks/trust-boundary.txt) grep -Eq '^[^#[:space:]]' <<<"$spec_blob" || fail "$f staged no contiene patrones." ;;
+    esac
+  fi
+done
+
 # Spec viva: tocar la frontera de confianza exige actualizar la spec en el mismo commit.
 # La lista espeja specs/SECURITY-GUARDRAILS-SPEC.md §1 — mantener ambas en sync.
 spec_staged=0; boundary=""
 for f in "${touched[@]}"; do
   if is_spec "$f"; then spec_staged=1; fi
-  case "$f" in
-    toolbox/gekko-notify.ts|toolbox/gekko-notify.test.ts|toolbox/gekko-status.ts|toolbox/gekko-approval.ts|toolbox/gekko-approval.test.ts|toolbox/gekko-approval-client.ts|toolbox/gekko-approval-client.test.ts|toolbox/telegram-port-contract.test.ts|\
-    toolbox/gekko-guard.ts|toolbox/gekko-panel.ts|toolbox/shell-session.ts|toolbox/gekko-sidebar.mjs|\
-    .claude/tools/sanitize_target_content.py|.claude/tools/findings.py|.githooks/*|\
-    tools/pi-hitl.sh|tools/gekko-sidebar.sh|setup.sh|tools/setup_profile.py|tools/setup_compat.py|tools/setup-capabilities.json|\
-    tools/setup_profile_selftest.py|tools/setup_compat_selftest.py|.claude/tools/findings_pg_selftest.py|\
-    .claude/tools/findings_pg_acceptance.py|.claude/tools/findings_pg_setup_acceptance.py|\
-    toolbox/gekko-panel-selftest.ts|\
-    toolbox/gekko-workspace.ts|toolbox/gekko-workspace-selftest.ts|toolbox/pi-core-selftest.ts|toolbox/gekko-workspace.test.ts|toolbox/gekko-telegram-ui.test.ts|toolbox/gekko-telegram-approval.ts|toolbox/gekko-telegram-approval.test.ts|toolbox/gekko-telegram-approval-e2e.test.ts|\
-    toolbox/gekko-coord.ts|.claude/tools/coord.py|.claude/tools/coord_pg_selftest.py|\
-    .claude/tools/findings_web.py|tools/report-test.sh|tools/toolbox-test.sh|\
-    toolbox/gekko-harness-selftest.ts|tools/pi-config-warnings.sh|\
-    .claude/tools/findings_selftest.py|.claude/tools/findings_web_selftest.py|\
-    .claude/tools/findings_web_*_selftest.py|.claude/tools/findings_web_tests/*|\
-    .claude/tools/findings_fixtures.py|toolbox/gekko-guard-selftest.ts|\
-    .claude/tools/findings_pdf_double.py|tools/report-test-serve.py|tools/pdf-*.py|tools/pdf-test.sh|\
-    toolbox/Dockerfile.pdf|toolbox/pdf/*|toolbox/Makefile|\
-    .claude/tools/findings_pkg/*|.claude/tools/findings_web_pkg/*|\
-    tools/gekko-op.sh|tools/gekko-op-socks.py|tools/gekko-op-socks-selftest.py) boundary="${boundary:-$f}" ;;
-  esac
+  if is_boundary "$f"; then boundary="${boundary:-$f}"; fi
 done
 if [ -n "$boundary" ] && [ "$spec_staged" -eq 0 ] && [ "${GEKKO_SPEC_UNCHANGED:-}" != 1 ]; then
   fail "frontera de confianza tocada ($boundary) sin $spec ni specs/guardrails/*.md. Actualiza la spec en el MISMO commit; si el cambio no altera comportamiento, repite con GEKKO_SPEC_UNCHANGED=1."
@@ -85,7 +89,12 @@ fi
 # Secret scan on staged content — regex ALWAYS (catches gitleaks blind spots like
 # some key headers), gitleaks additionally when available (entropy + hundreds of rules).
 pat='gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|xox[baprs]-[0-9A-Za-z-]{10,}|sk-[A-Za-z0-9]{20,}'
-if git diff --cached --no-color -U0 | grep -E "^\+" | grep -Eq "$pat"; then
+if git diff --cached --no-color -U0 | {
+  rc=1
+  if grep -E '^\+' | grep -E "$pat" >/dev/null; then rc=0; fi
+  cat >/dev/null
+  exit "$rc"
+}; then
   fail "possible secret in staged changes (pattern match). Remove it, then re-commit."
 fi
 

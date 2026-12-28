@@ -1,0 +1,74 @@
+# Gekko toolbox + Pi coding agent — for autonomous HTB/lab experiments.
+# Extends gekko-toolbox with nodejs, pi, tmux, and session tool support.
+# Build: `make build-pi` — it stages the repo KB into the context as ./_kb,
+# which `COPY _kb` below requires. A bare `docker build -f Dockerfile.pi .`
+# fails without that staging step.
+ARG BASE=gekko-toolbox:latest
+FROM ${BASE}
+
+RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+ && apt-get install -y --no-install-recommends \
+      nodejs sshpass openssh-client iptables nftables tmux git unzip \
+ && rm -rf /var/lib/apt/lists/*
+
+# Deliberate version: update only with the harness smoke checklist.
+ARG PI_VERSION=1.12.0
+RUN npm install -g @earendil-works/pi-coding-agent@${PI_VERSION}
+
+# Subagent orchestration (pi-subagents) + per-subagent context caps (modealias).
+# Third-party extensions, version-pinned — REVIEW before trusting in autonomous runs
+# (they execute with pi's privileges). pi install registers them in
+# /root/.pi/agent/settings.json "packages"; pi 1.2.0 auto-loads them (no -e needed).
+RUN PI_TELEMETRY=0 pi install npm:@tintinweb/pi-subagents \
+ && PI_TELEMETRY=0 pi install git:github.com/GoodDingo/pi-modealias@v0.1.0
+
+# AD endgame tooling missing from the base image:
+#  - krbrelayx: dnstool.py (add DNS record for WebClient/HTTP coercion) + addspn.py (SPN jacking)
+#  - gMSADumper: gMSA password dump (nxc ldap --gmsa also works; kept as a fallback)
+#  - ligolo-ng v0.9.1 PINNED: base ships a broken interactive "dev" proxy build; this replaces it
+#    and stages the matching Windows agent for upload to a pivot host (Hyper-V isolated segment).
+#  - chisel.exe: alternative Windows pivot binary.
+# Windows binaries live in /opt/windows-agents/ for the agent to upload to the target.
+RUN git clone --depth 1 https://github.com/dirkjanm/krbrelayx.git /opt/krbrelayx \
+ && git clone --depth 1 https://github.com/micahvandeusen/gMSADumper.git /opt/gMSADumper \
+ && mkdir -p /opt/windows-agents \
+ && curl -fsSL https://github.com/nicocha30/ligolo-ng/releases/download/v0.9.1/ligolo-ng_proxy_0.9.1_linux_amd64.tar.gz -o /tmp/lp.tgz \
+ && tar xzf /tmp/lp.tgz -C /tmp proxy && mv /tmp/proxy /usr/local/bin/ligolo-proxy && chmod +x /usr/local/bin/ligolo-proxy \
+ && curl -fsSL https://github.com/nicocha30/ligolo-ng/releases/download/v0.9.1/ligolo-ng_agent_0.9.1_windows_amd64.zip -o /tmp/la.zip \
+ && unzip -o /tmp/la.zip agent.exe -d /opt/windows-agents && mv /opt/windows-agents/agent.exe /opt/windows-agents/ligolo-agent.exe \
+ && curl -fsSL https://github.com/jpillora/chisel/releases/download/v1.12.0/chisel_1.12.0_windows_amd64.zip -o /tmp/ch.zip \
+ && unzip -o /tmp/ch.zip chisel.exe -d /opt/windows-agents \
+ && rm -f /tmp/lp.tgz /tmp/la.zip /tmp/ch.zip
+
+# Pi agent config: operator-provided Pi profile + session tools
+RUN mkdir -p /root/.pi/agent /opt/pi-ext
+COPY models.json /root/.pi/agent/models.json
+COPY shell-session.ts /opt/pi-ext/shell-session.ts
+COPY gekko-guard.ts /opt/pi-ext/gekko-guard.ts
+COPY guard /opt/pi-ext/guard
+# gekko-panel.ts = lógica pura del panel/modo que importan guard y shell-session (spec 001).
+# El archivo de tests (gekko-panel-selftest.ts) NO se copia: sólo lo usa el gate en el repo.
+COPY gekko-panel.ts /opt/pi-ext/gekko-panel.ts
+COPY panel /opt/pi-ext/panel
+
+# modealias cap: every subagent receives 128k via the stable sub-128k alias.
+COPY modealias.json /root/.pi/agent/modealias.json
+COPY subagents.json /root/.pi/agent/subagents.json
+
+# Specialist subagent roster (mirror of .claude/agents/), baked global-scope so it is
+# discoverable regardless of cwd/mount. Staged into the build context as ./_agents by
+# `make build-pi`. prompt_mode: append makes each inherit the baked operator profile
+# (APPEND_SYSTEM.md) so the ROE travels with every subagent.
+COPY _agents /root/.pi/agent/agents
+
+# Operator profile: appended to pi's system prompt in EVERY toolbox session
+# (environment + pentest context + KB playbook + ROE). pi auto-loads it from
+# the agent dir. The KB it points to is baked at /opt/gekko/kb below.
+COPY APPEND_SYSTEM.md /root/.pi/agent/APPEND_SYSTEM.md
+
+# Baked KB playbook (staged into the build context as ./_kb by `make build-pi`).
+# Self-contained arsenal: the toolbox ships its own knowledge base. Rebuild to
+# refresh. Placed last so KB edits don't bust earlier layers' cache.
+COPY _kb /opt/gekko/kb
+
+WORKDIR /work

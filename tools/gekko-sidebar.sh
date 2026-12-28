@@ -120,6 +120,7 @@ release_legacy_fn_keys() {
 }
 
 if [ "$mode" = "--keys-restore" ]; then
+  rc=0
   trap 'rc=$?; [ "$rc" -eq 0 ] || echo "gekko-sidebar: $mode falló (código $rc)" >&2' EXIT
   release_legacy_fn_keys
   clear_dead_pi_marks || echo "gekko-sidebar: no se pudieron limpiar marcas @gekko_pi muertas" >&2

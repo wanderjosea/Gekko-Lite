@@ -311,7 +311,7 @@ def _test_isolation_and_provider(store_a: postgres.Store, store_b: postgres.Stor
         assert [t["task_id"] for t in coord.list_tasks(store_a, ws, sa1["session_id"])] == [ta["task_id"]]
         assert coord.list_tasks(store_b, ws, sb1["session_id"]) == []
 
-        # Transition Provider -> remote -> Provider clears stale contention
+        # Transition provider -> remote -> provider clears stale contention
         assert coord.update_model(store_a, "third-ws", sa3["session_id"], server_fingerprint=None, model_tag="claude") == []
         assert coord.update_model(store_a, "other-ws", sa2["session_id"], server_fingerprint=fp1, model_tag="model-coder") == []
         assert coord.update_model(store_a, "third-ws", sa3["session_id"], server_fingerprint=fp1, model_tag="mistral") == ["model-coder"]
@@ -322,7 +322,22 @@ def _test_cli_wire_protocol(root: Path, schema: str) -> None:
     base_env = {**os.environ, "GEKKO_PG_SCHEMA": schema}
     ws = "cli-ws"
     _workspace(root, ws, [{"id": "F-0001", "title": "f1", "status": "hypothesis"}])
-    cut.activate(root, ws, cut.check(root, ws)["source"])
+    # A migration makes the ledger available, never adopts a degraded session.
+    waiting = root / cut.STATE / "waiting.json"
+    args = ("--root", str(root), "--state-file", str(waiting))
+    _, blocked = _cli(base_env, "session-start", *args, "--workspace", ws, "--name", "waiting")
+    assert blocked["state"] == "degraded" and blocked["reason"] == "migration_pending"
+    original = waiting.read_bytes()
+    preview = cut.check(root, ws, review=True)
+    cut.activate(root, ws, preview["source"], review=preview["review"])
+    _, status = _cli(base_env, "admin-status", *args)
+    assert status["session_state"]["state"] == "degraded" and not status["live_sessions"]
+    assert waiting.read_bytes() == original
+    _, replaced = _cli(base_env, "session-replace", *args)
+    _, status = _cli(base_env, "admin-status", *args)
+    assert status["session_state"]["state"] == "active" and replaced["session_name"] == "waiting"
+    assert status["session_state"]["session_id"] == replaced["session_id"]
+    assert _cli(base_env, "session-close", *args)[1]["ok"]
     sf1 = root / cut.STATE / "c1.json"
     sf2 = root / cut.STATE / "c2.json"
 
@@ -351,7 +366,7 @@ def _test_cli_wire_protocol(root: Path, schema: str) -> None:
     _, dup = _cli(base_env, "session-start", "--root", str(root), "--workspace", ws, "--name", "pi-a", "--state-file", str(sf2))
     assert dup == {"ok": False, "code": "name_taken"} and not sf2.exists()
 
-    # Start session 2 (auto name, different model on same Provider)
+    # Start session 2 (auto name, different model on same provider)
     _, res2 = _cli(base_env, "session-start", "--root", str(root), "--workspace", ws,
                    "--provider", "provider", "--model", "m2", "--llm-url", "http://127.0.0.1:8081/v1", "--state-file", str(sf2))
     assert res2["ok"] and res2["session_name"] == "s1" and res2["other_provider_models"] == ["m1"]
@@ -426,6 +441,7 @@ def _test_node_pi_extension_end_to_end(root: Path, store: postgres.Store, schema
     }), encoding="utf-8")
 
     missing_sock = root / "no-such-pg-sock"
+    missing_sock.mkdir(mode=0o700)  # Valid directory, no running server.
     # Prepare a degraded root copy whose findings-installation.json points to missing_sock
     deg_root = root.parent / f"{root.name}-deg"
     deg_root.mkdir(mode=0o700, exist_ok=True)
@@ -434,7 +450,7 @@ def _test_node_pi_extension_end_to_end(root: Path, store: postgres.Store, schema
     inst_data = json.loads((root / cut.STATE / "findings-installation.json").read_text(encoding="utf-8"))
     inst_data["root"] = cut._root_key(deg_root)
     inst_data["connection"]["socket_dir"] = str(missing_sock)
-    (deg_state / "findings-installation.json").write_text(json.dumps(inst_data), encoding="utf-8")
+    cut._write_state(deg_state / "findings-installation.json", inst_data)
     shutil.copy2(root / cut.STATE / "findings-generation.json", deg_state / "findings-generation.json")
     deg_ws = deg_root / "engagements" / ws1
     (deg_ws / cut.LEDGER).mkdir(parents=True, exist_ok=True)
@@ -493,7 +509,7 @@ assert.equal(lDup.status, 1);
 assert.match(lDup.stderr, /ya hay una sesión viva/);
 assert.equal(existsSync(sfDup), false);
 
-// 3. coord-launch session 2 on another workspace with different Provider model -> contention warning without leaking names
+// 3. coord-launch session 2 on another workspace with different provider model -> contention warning without leaking names
 const l2 = runWs(["coord-launch", "--root", root, "--workspace", ws2, "--name", "beta",
   "--provider", "provider", "--model", "model-b", "--llm-url", "http://127.0.0.1:8085/v1",
   "--models-file", modelsFile, "--state-file", sf2]);
@@ -657,7 +673,7 @@ assert.ok(cTui.notices.some((n) => n.msg.includes(`tarea ${tid3} cancelada`)));
 await dbl.commands.get("gekko-coord").handler("purge", cTui.ctx);
 assert.ok(cTui.notices.some((n) => n.msg.includes("purgados 2 tarea(s) terminal(es)")));
 
-// 10. model_select updates Provider -> remote -> Provider in PostgreSQL
+// 10. model_select updates provider -> remote -> provider in PostgreSQL
 const msHandler = dbl.events.get("model_select")[0];
 await msHandler({ model: { provider: "provider", id: "model-a" } }, cTui.ctx);
 assert.ok((cTui.statuses.get("gekko-coord") ?? "").includes("model-b"));
@@ -1526,7 +1542,7 @@ def _real_server_outage_and_recovery() -> None:
     container_started = False
     try:
         subprocess.run([
-            "docker", "run", "-d", "--name", cname,
+            "docker", "run", "-d", "--name", cname, "--network", "none",
             "--user", f"{uid}:{gid}",
             "-e", "POSTGRES_USER=pgsuper",
             "-e", "POSTGRES_HOST_AUTH_METHOD=trust",

@@ -6,3 +6,15 @@ a5f3a13ab6414810ce8e886ea236931804ecec5c:.claude/kb/techniques/web-app-attacks.m
 a5f3a13ab6414810ce8e886ea236931804ecec5c:.claude/kb/tools/service-enumeration.md:curl-auth-user:128
 a5f3a13ab6414810ce8e886ea236931804ecec5c:.claude/kb/tools/service-enumeration.md:curl-auth-user:130
 a5f3a13ab6414810ce8e886ea236931804ecec5c:.claude/kb/tools/service-enumeration.md:curl-auth-user:54
+# Synthetic fixtures and placeholder examples in files that are already published.
+d7197d22c3bc6f863da125191a3c7287eab8cb28:kb/techniques/sql-injection.md:curl-auth-user:25
+d7197d22c3bc6f863da125191a3c7287eab8cb28:toolbox/gekko-panel-selftest.ts:curl-auth-user:439
+d7197d22c3bc6f863da125191a3c7287eab8cb28:toolbox/gekko-panel-selftest.ts:curl-auth-user:468
+d7197d22c3bc6f863da125191a3c7287eab8cb28:toolbox/gekko-panel-selftest.ts:slack-bot-token:739
+# The same lines in the current tree, plus the demo token of the evidence cards (file:rule:line).
+kb/techniques/sql-injection.md:curl-auth-user:25
+toolbox/gekko-panel-selftest.ts:curl-auth-user:447
+toolbox/gekko-panel-selftest.ts:curl-auth-user:476
+toolbox/gekko-panel-selftest.ts:slack-bot-token:747
+.claude/tools/evidence_shot.py:jwt:296
+.claude/tools/findings_selftest.py:jwt:456

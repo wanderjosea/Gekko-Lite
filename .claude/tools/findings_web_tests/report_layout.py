@@ -31,6 +31,14 @@ def selftest_spec029(ok, tmp: Path) -> None:
        "spec 074 T2/T4: the .top of the index, the list, the detail and «Adjuntos» matches its spec 074 pin (downloads stay byte-identical to spec 028)")
     ok("REQ-RPT-050", all(shas[k] == SPEC029_BASELINE.get(k) for k in ("md", "html", "imprimir")),
        "spec 029 T0: the .md, .html and .imprimir of a fixed workspace with a saved draft are byte for byte those of the 028")
+    root = tmp / "base029"
+    ctx = Ctx(root, 4996, True)
+    pins = urlencode_seq({"tipo": "tecnico", "idioma": "es", "ledger": read_ledger(root, "ws029").digest,
+                          "borrador": read_draft(root / "engagements" / "ws029", "tecnico")[1]})
+    both = lambda path, query="": [respond("GET", path, query, {"Host": "127.0.0.1:4996", "Cookie": f"gekko_idioma={lang}"}, ctx, b"")[2] for lang in ("es", "en")]
+    ok("REQ-RPT-115", all(es == en for es, en in (both(f"/w/ws029/reporte.{ext}", pins) for ext in ("md", "html", "imprimir")))
+       and len(set(both("/w/ws029/reporte"))) == 2,
+       "spec 102: the downloads have the same bytes with the interface in Spanish or English, while the editor page changes")
     selftest_spec029_bar(ok, tmp)
     selftest_spec029_editor(ok, tmp)
     selftest_spec029_preview(ok, tmp)
@@ -259,25 +267,25 @@ def selftest_spec029_editor(ok, tmp: Path) -> None:
 
         # AC10: four panels, Configuración open, fixed chips; no provenance in the editor
         panels = re.findall(panel_re, left(shown["get"]))
-        ok("REQ-RPT-021", panels == [("config", " open", "file", "Configuración del reporte", "Técnico · ES"), ("identidad-p", "", "image", "Identidad del reporte", "Logo por defecto"),
+        ok("REQ-RPT-021", panels == [("config", " open", "file", "Configuración del reporte", "Técnico · ES"), ("identidad-p", "", "image", "Identidad del reporte", "Gekko"),
                                      ("contenido", "", "pencil", "Contenido editorial", "0/5"), ("incluidos", "", "shield", "Hallazgos incluidos", "3 de 9")]
            and 'id="procedencia"' not in left(shown["get"]) and 'id="procedencia"' in shown["get"].split('id="vista-previa"', 1)[1]
            and re.findall(panel_re, left(page(lang="en")[1]))[0][4] == "Técnico · EN" and re.findall(panel_re, left(page(tipo="ejecutivo")[1]))[0][4] == "Ejecutivo · ES",
-           f"spec 029 AC10: four panels in order (Configuración open only), chips «Técnico · ES|EN» / «Ejecutivo · ES», «Logo por defecto», «0/5», «3 de 9»; provenance sits outside the editor: {panels}")
+           f"spec 029 AC10: four panels in order (Configuración open only), chips «Técnico · ES|EN» / «Ejecutivo · ES», «Gekko», «0/5», «3 de 9»; provenance sits outside the editor: {panels}")
         found = left(shown["get"]).split('id="incluidos"', 1)[1]
         ok("REQ-RPT-021", '<p class="fila-ayuda">3 incluidos · 2 fuera del reporte · 4 en otros estados</p>' in found and "Estados del ledger: confirmed: 4 · hypothesis: 4 · remediated: 1" in found
            and found.count("<li>") == 3,
            "spec 029 AC10: Hallazgos says «3 de 9» and inside «3 incluidos · 2 fuera del reporte · 4 en otros estados» (f = rows left out, k + f + o = n) and «Estados del ledger»")
         chip = lambda body: next(((o, c) for i, o, _, _, c in re.findall(panel_re, left(body)) if i == "identidad-p"), None)
         chips = {ws: chip(page(ws)[1]) for ws in ("wa", "wb", "wc", "wd", "we", "wf")}
-        ok("REQ-RPT-021", chips == {"wa": ("", "Logo por defecto"), "wb": ("", "Marca propia"), "wc": ("", "Logo por defecto + cliente"), "wd": ("", "Marca propia + cliente"),
+        ok("REQ-RPT-021", chips == {"wa": ("", "Gekko"), "wb": ("", "Marca propia"), "wc": ("", "Gekko + cliente"), "wd": ("", "Marca propia + cliente"),
                                     "we": (" open", "Revisar"), "wf": (" open", "Revisar")}
            and "Marca &lt;A&gt;" in page("wb")[1] and "Marca <A>" not in page("wb")[1],
            f"spec 029 AC10: the Identidad chip has fixed words (never «0 logos» with Gekko's logo shown) and «Revisar» opens it only on a real block (a chosen brand gone, an invalid client logo): {chips}")
         (brand_root() / "gekko" / "marcas" / "00000000000000aa.json").write_text("{roto")
         broken = page("wa")[1]
         issuer = broken.split('id="id-emisor"', 1)[1].split('id="id-cliente"', 1)[0]
-        ok("REQ-RPT-021", chip(broken) == ("", "Logo por defecto") and re.search(r'<details class="id-change"><summary>.*?</summary>.*La marca 00000000000000aa no es válida.*?</details>', issuer, re.S)
+        ok("REQ-RPT-021", chip(broken) == ("", "Gekko") and re.search(r'<details class="id-change"><summary>.*?</summary>.*La marca 00000000000000aa no es válida.*?</details>', issuer, re.S)
            and "no es válida" not in issuer.rsplit("</details>", 1)[1] and chip(page("we")[1]) == (" open", "Revisar"),
            "spec 029 AC10: an invalid library file that is not the chosen one leaves Identidad closed and its notice inside «Cambiar»; a chosen brand that is gone still opens it with «Revisar»")
 

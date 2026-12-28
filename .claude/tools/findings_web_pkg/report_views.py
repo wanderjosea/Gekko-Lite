@@ -1,6 +1,6 @@
 """Report preview/downloads, draft editor, gallery and brand/client identity views."""
 from __future__ import annotations
-import base64, contextlib, dataclasses, errno, fcntl, hashlib, html, json, os, re, secrets, stat, time
+import base64, contextlib, dataclasses, hashlib, json, os, re, secrets, time
 from datetime import datetime, timezone
 from typing import NamedTuple
 from pathlib import Path
@@ -9,15 +9,21 @@ from urllib.parse import parse_qs, urlencode
 from findings_pkg import cut, io_safe, ledger as _local_ledger
 from findings_pkg.markdown_safe import citations, ledger_markdown, parse
 from findings_pkg.report import report_cvss
-from findings import (
-    ACCENTS, DOC, DRAFT_MAX_BYTES, GALLERY_IMAGE_MAX_BYTES, GALLERY_MAX_LIVE, GALLERY_MAX_PIXELS, GALLERY_MAX_SIDE, IMAGE_EXT, IMAGE_MAX_BYTES, LABELS, MARCAS_MAX, MARCA_ID, ONE_LINE, PAPELES, Plantilla, REPORT_IMAGES_MAX_BYTES, PINNED_DIR, PIN_KEY, RUNNING_DEFAULT, Refusal, SHA_RE, _CUSTOM_KEY, _SLUG, DRAFT_KEYS, _template_map, draft_object, draft_template, pin_template, pinned_path, read_pinned, SIZE_DEFAULT, STATUSES, TAMANOS, _blank, _oneline, brand_file_sha, delete_stamp, effective_brand, figure_size, gallery_delete, gallery_upload, has_tables, included, included_captures, is_dark_template, lists_captures, load_brands, load_templates, loc, prepare_images, read_brand_choice, read_client_logo, read_comments_state, read_gallery, read_image, render_report, replace_file, report_fields, report_figures, report_model, row_shots, save_brand, save_brand_choice, save_client_logo, section_keys, size_class, uses_grid_card, uses_markdown, validate_draft, validate_image,
-)
+from findings_pkg.io_safe import IMAGE_EXT, Refusal, SHA_RE, _blank, _oneline, replace_file
+from findings_pkg.ledger import STATUSES
+from findings_pkg.media import delete_stamp, gallery_delete, gallery_upload, read_comments_state, read_gallery, read_image, row_shots
+from findings_pkg.branding import ACCENTS, DOC, DRAFT_KEYS, DRAFT_MAX_BYTES, MARCAS_MAX, MARCA_ID, ONE_LINE, PAPELES, PIN_KEY, Plantilla, REPORT_IMAGES_MAX_BYTES, RUNNING_DEFAULT, SIZE_DEFAULT, TAMANOS, _CUSTOM_KEY, _SLUG, _template_map, brand_file_sha, draft_object, draft_template, effective_brand, has_tables, is_dark_template, lists_captures, load_brands, load_templates, loc, pin_template, pinned_path, read_brand_choice, read_client_logo, save_brand, save_brand_choice, save_client_logo, section_keys, uses_grid_card, uses_markdown, validate_draft
+from findings_pkg.images import GALLERY_IMAGE_MAX_BYTES, GALLERY_MAX_PIXELS, GALLERY_MAX_SIDE, IMAGE_MAX_BYTES, prepare_images, validate_image
+from findings_pkg.report import LABELS, figure_size, included, included_captures, render_report, report_fields, report_figures, report_model, size_class
 from findings_web_pkg import core as _core, chrome as _chrome, pdf as _pdf, pdf_release as _release
+from findings_web_pkg.i18n import T
 from findings_web_pkg.core import (
     BRAND_LINE, BRAND_MAX_BODY, CAPTURE_MAX_BODY, PAUSA_MAX_BYTES, PDF_POST_MAX_BODY, Ctx, DRAFT_DIR, DRAFT_LABELS, DRAFT_LOCK_SECONDS, FILE_LIMITS, MAX_BODY, MultipartError, Response, SIZE_FIELD, UNREADABLE, _class_of, dash, esc, ico, items, parse_multipart, parse_pdf_form, present, report_gap, sev_pill, text, ticket, ticket_ok, valid_name,
 )
 from findings_web_pkg.chrome import (
-    ACCENT_CLASS, ACCENT_CSS, BRAND_PNG, CLIENT_CSS, DARK_DOC_CSS, DARK_PRINT_CSS, DOC_CSS, ED_TABLE_CSS, FICHA_TBL_CSS, FIGURE_CSS, MD_CSS, PN_CSS, PAPER_CLASS, SEV_CARD_CLASS, TEMA_CLASS, _DARK_DOC_BASE, bad_line_notice, bare, fixed, fmt_time, locate_workspace, page, response_headers, RUNNING_CSS, shot_img, too_big,
+    ACCENT_CLASS, ACCENT_CSS, BRAND_PNG, CLIENT_CSS, DARK_PRINT_CSS, DOC_CSS, ED_TABLE_CSS, FICHA_TBL_CSS,
+    FIGURE_CSS, MD_CSS, PAPER_CLASS, PN_CSS, RUNNING_CSS, SEV_CARD_CLASS, TEMA_CLASS, _DARK_DOC_BASE, _DOCUMENT_CSS,
+    bad_line_notice, bare, fixed, fmt_time, locate_workspace, page, response_headers, shot_img, too_big,
 )
 
 MARCO_CANONICO = ("hoja", "huella", "valores", "estado", "filas", "volver", "capturas")
@@ -48,20 +54,20 @@ def read_draft(workspace: Path, tipo: str, plantillas=None) -> Draft:
     except FileNotFoundError:
         return Draft(None, "ninguno", "", base, "", {})
     except (Refusal, OSError):
-        return Draft(None, "ninguno", "No se pudo leer el borrador.", base, "", {})
+        return Draft(None, "ninguno", T("No se pudo leer el borrador."), base, "", {})
     try:
         data = os.pread(fd, DRAFT_MAX_BYTES + 1, 0)
     finally:
         os.close(fd)
     digest = hashlib.sha256(data).hexdigest()
     if len(data) > DRAFT_MAX_BYTES:  # CA16: over the cap nothing is parsed, `guardado` stays {} (same message as before)
-        return Draft(None, digest, f"El borrador no es válido: el borrador supera {DRAFT_MAX_BYTES} bytes", base, "", {})
+        return Draft(None, digest, T("El borrador no es válido: el borrador supera {n} bytes", n=DRAFT_MAX_BYTES), base, "", {})
     guardado = draft_object(data)
     if base is None:  # llamador sin foto (CLI y viejos sitios de test): se valida como hoy, sin flujo de copia
         try:
             return Draft(validate_draft(tipo, data, plantillas), digest, "", None, "", guardado)
         except Refusal as refusal:
-            return Draft(None, digest, f"El borrador no es válido: {refusal}", None, "", guardado)
+            return Draft(None, digest, T("El borrador no es válido: {why}", why=T(str(refusal))), None, "", guardado)
     try:
         entry, _obj = draft_template(tipo, data, templates)
     except Refusal as refusal:
@@ -81,18 +87,18 @@ def read_draft(workspace: Path, tipo: str, plantillas=None) -> Draft:
             except Refusal:
                 fields = None
             return Draft(fields, digest, "", base, "ausente" if refusal.kind == "pinned_missing" else "mala", guardado, orden_descartado63)
-        return Draft(None, digest, f"El borrador no es válido: {refusal}", base, "", guardado)  # CA1: guardado is the parsed object anyway
+        return Draft(None, digest, T("El borrador no es válido: {why}", why=T(str(refusal))), base, "", guardado)  # CA1: guardado is the parsed object anyway
     if entry is base:  # sin PIN_KEY: todo como hoy
         try:
             fields = validate_draft(tipo, data, templates)
         except Refusal as refusal:
-            return Draft(None, digest, f"El borrador no es válido: {refusal}", base, "", guardado)
+            return Draft(None, digest, T("El borrador no es válido: {why}", why=T(str(refusal))), base, "", guardado)
         return Draft(fields, digest, "", base, "", guardado)
     fijada = "anterior" if entry.sha256 != base.sha256 else ""
     try:
         fields = validate_draft(tipo, data, {**templates, tipo: entry})
     except Refusal as refusal:
-        return Draft(None, digest, f"El borrador no es válido: {refusal}", entry, fijada, guardado)
+        return Draft(None, digest, T("El borrador no es válido: {why}", why=T(str(refusal))), entry, fijada, guardado)
     return Draft(fields, digest, "", entry, fijada, guardado)
 
 
@@ -114,7 +120,7 @@ def save_draft(workspace: Path, tipo: str, data: bytes, expect: str, plantillas=
     try:
         dir_fd = io_safe.web_open(workspace, DRAFT_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_CREAT)
     except OSError as error:
-        raise Refusal("not_regular", f"no se pudo abrir la carpeta de borradores: {error.strerror}") from error
+        raise Refusal("not_regular", T("no se pudo abrir la carpeta de borradores: {error}", error=error.strerror)) from error
     try:
         replace_file(dir_fd, f"{tipo}.json", data, expect, DRAFT_MAX_BYTES, lock_seconds=DRAFT_LOCK_SECONDS, what="el borrador")
     finally:
@@ -148,12 +154,12 @@ MD_BAR_CAPTURA = ("\n![Captura 1](captura:", ")\n")
 
 def md_bar_html(title: str, live_shas: list[str], opciones: bool = True) -> str:
     """Keep the picker outside the draft form and in the frame even before the first upload."""
-    botones = "".join(f'<button type="button" class="secondary" data-antes="{esc(antes)}" data-despues="{esc(despues)}">{label}</button>'
+    botones = "".join(f'<button type="button" class="secondary" data-antes="{esc(antes)}" data-despues="{esc(despues)}">{T(label)}</button>'
                       for label, antes, despues in MD_BAR_BUTTONS)
-    opts = "".join(f'<option value="{sha}">Captura {n}</option>' for n, sha in enumerate(live_shas, 1)) if opciones else ""
-    captura = (f'<span class="md-cap"{"" if opts else " hidden"}><select aria-label="Captura a citar">{opts}</select>'
-               f'<button type="button" class="secondary" data-usa-select data-antes="{esc(MD_BAR_CAPTURA[0])}" data-despues="{esc(MD_BAR_CAPTURA[1])}">Captura</button></span>')
-    return f'<div class="md-bar" role="toolbar" aria-label="Formato de {esc(title)}" data-md-bar hidden>{botones}{captura}</div>'
+    opts = "".join(f'<option value="{sha}">{T("Captura {n}", n=n)}</option>' for n, sha in enumerate(live_shas, 1)) if opciones else ""
+    captura = (f'<span class="md-cap"{"" if opts else " hidden"}><select aria-label="{T("Captura a citar")}">{opts}</select>'
+               f'<button type="button" class="secondary" data-usa-select data-antes="{esc(MD_BAR_CAPTURA[0])}" data-despues="{esc(MD_BAR_CAPTURA[1])}">{T("Captura")}</button></span>')
+    return f'<div class="md-bar" role="toolbar" aria-label="{T("Formato de {title}", title=esc(title))}" data-md-bar hidden>{botones}{captura}</div>'
 
 
 def rating_html(row: dict, lang: str) -> str:
@@ -458,18 +464,7 @@ def report_body_for(rows: list[dict], lang: str, tipo: str = "tecnico", draft: d
     return "".join(parts)
 
 
-PRINT_CSS = """
-.print-hint{max-width:60rem;margin:0 auto 1rem;padding:10px 14px;background:#fbf4e6;border-left:3px solid #d9b45f;color:#6b5311;font:13px/1.5 Inter,system-ui,sans-serif}
-.print-wrap{width:100%;border-collapse:collapse;table-layout:fixed}.doc td,.doc th{overflow-wrap:anywhere}.print-wrap>tbody>tr>td,.print-wrap>.print-foot>tr>td{padding:0}.print-foot{display:none}
-@page{size:A4;margin:14mm 14mm 18mm;@bottom-right{content:counter(page) " / " counter(pages);font:9px Inter,system-ui,sans-serif;color:#4a554f}}
-@media print{
-*{-webkit-print-color-adjust:exact;print-color-adjust:exact}
-html,body{background:#fff}body{padding:0}.print-hint{display:none}.doc{max-width:none;margin:0}
-.print-foot{display:table-footer-group}.print-foot td{padding-top:5mm;color:#4a554f;font:9px Inter,system-ui,sans-serif;letter-spacing:.1em;text-transform:uppercase}
-.cover{grid-template-columns:repeat(2,minmax(0,1fr))}.tiles{grid-template-columns:repeat(4,minmax(0,1fr))}
-.doc h2,.doc h3{break-after:avoid}.doc-head,.cover,.tiles,.doc article,.doc tr{break-inside:avoid}.doc pre{break-inside:auto}
-}
-"""
+PRINT_CSS = _DOCUMENT_CSS["PRINT_CSS"]
 
 
 PRINT_HINT = {"es": "Para guardar como PDF: Ctrl+P → Guardar como PDF. Desmarca «Encabezados y pies de página» del navegador.",
@@ -482,8 +477,7 @@ PRINT_HINT = {"es": "Para guardar como PDF: Ctrl+P → Guardar como PDF. Desmarc
 # no alcanza a thead/tfoot (fuera de <main>) y `.pp{color:#4a554f}` ganaría al color heredado del `td`.
 PAGE_PREVIEW = "N / M"
 PAGE_BOX = {("encabezado", 0): "top-left", ("encabezado", 1): "top-right", ("pie", 0): "bottom-left", ("pie", 1): "bottom-right"}
-RUNNING_PRINT_CSS = (".print-head{display:none}.print-wrap>.print-head>tr>td{padding:0}"
-                     "@media print{.print-head{display:table-header-group}.print-head td{padding-bottom:5mm;color:#4a554f;font:9px Inter,system-ui,sans-serif;letter-spacing:.1em;text-transform:uppercase}}")
+RUNNING_PRINT_CSS = _DOCUMENT_CSS["RUNNING_PRINT_CSS"]
 DARK_RUNNING_PRINT_CSS = ".print-wrap .pp{color:#A4B1CD}"
 PN_PRINT_CSS = "@media print{.doc .pn{break-before:page;border-top:0;padding-top:0;margin-top:0}}"
 
@@ -508,7 +502,7 @@ def download_css(template: Plantilla, figures: bool = False, papel: str | None =
     declares a `cuadro` section, FICHA_TBL_CSS only when it uses `grilla` or `remediacion_plazo`, and dark theme rules only when
     `tema` is `oscuro`, so a built-in page without captures is the one of before.
     `papel` "carta" (spec 028 D6) swaps the one `@page` size: that CSS is never the precomputed one, so its hash is computed.
-    `ocultar_logo` (spec 061) swaps the default logo's `url(...)` for `none` BEFORE the mark and dark swaps and skips both: no byte of the
+    `ocultar_logo` (spec 061) swaps the Gekko `url(...)` for `none` BEFORE the mark and dark swaps and skips both: no byte of the
     issuer logo (horizontal-claro, horizontal-oscuro or the brand's clean image) rides in the download's <style>; that CSS is never
     the precomputed one, so its hash is always computed."""
     mark = template.marca
@@ -563,23 +557,7 @@ def print_csp(digest: str) -> str:
 PRINT_CSP = f"default-src 'none'; style-src 'sha256-{DOWNLOAD_CSS_HASH}'; img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
 
 
-PDF_STYLE = """<style data-pdf>
-.print-wrap,.print-wrap>tbody,.print-wrap>tbody>tr,.print-wrap>tbody>tr>td{display:block}
-.print-wrap>.print-head{position:running(pdf-head)}.print-wrap>.print-foot{position:running(pdf-foot)}
-.print-head,.print-foot,.print-head>tr,.print-foot>tr,.print-head td,.print-foot td{display:block;width:100%}
-.doc .num{flex:none;white-space:nowrap}
-@page{@top-center{content:element(pdf-head);width:82%}@bottom-center{content:element(pdf-foot);width:82%}
-@top-left{white-space:nowrap}@top-right{white-space:nowrap}
-@bottom-left{white-space:nowrap}@bottom-right{white-space:nowrap}}
-@page :first{@top-left{content:none}@top-center{content:none}@top-right{content:none}
-@bottom-left{content:none}@bottom-center{content:none}@bottom-right{content:none}}
-.doc nav{break-before:page;break-after:page}
-.doc nav strong{display:block;font-size:1.5em;break-after:avoid}
-.doc nav a{display:block;position:relative;padding:0.3em 4em 0.3em 0;color:inherit;text-decoration:none;break-inside:avoid}
-.doc nav a[href^="#h-"]{margin-left:2em}
-.doc nav a::after{content:target-counter(attr(href), page);position:absolute;right:0;width:4em;text-align:right}
-.doc h2,.doc h3{break-after:avoid}
-</style>"""
+PDF_STYLE = "<style data-pdf>\n" + _DOCUMENT_CSS["PDF_STYLE"] + "\n</style>"
 
 
 def report_html(rows: list[dict], lang: str, tipo: str = "tecnico", draft: dict | None = None, workspace: str = "", plantillas=None, figures=None, *, pdf: bool = False) -> str:
@@ -605,7 +583,7 @@ def report_html(rows: list[dict], lang: str, tipo: str = "tecnico", draft: dict 
 
 def report_page(ctx: Ctx, name: str, body: str, head: tuple[str, str], colores: dict | None = None,
                conecta: tuple[str, ...] = ()) -> Response:  # spec 064b T5: `conecta` son las rutas de `connect-src` de esta página
-    return page(ctx, "Reporte", [("Workspaces", "/"), (name, f"/w/{name}/"), ("Reporte", None)],
+    return page(ctx, T("Reporte"), [("Workspaces", "/"), (name, f"/w/{name}/"), (T("Reporte"), None)],
                 f'<div class="report">{body}</div>', workspace=name, nav="reporte", script=True, head=head, colores=colores, conecta=conecta)
 
 
@@ -633,10 +611,8 @@ LOCAL_CHIP = '<span class="chip">local</span>'  # spec 062a (REQ-RPT-099/AC3): t
 VERSION_CHIP = '<span class="chip">versión anterior</span>'  # spec 063a (REQ-RPT-105): the draft is drawn by an older pinned copy; only the open format carries it (P-2)
 ACTUALIZAR_BOTON = '<button form="borrador" type="submit" name="accion" value="actualizar" class="secondary">Usar la versión actual</button>'
 AVISO_AYUDA = '<p class="fila-ayuda">Actualiza solo el diseño a la versión vigente de la biblioteca; tus textos del borrador se conservan.</p>'
-AVISO_ANTERIOR = ('<div class="notice" role="status"><p>Este reporte usa una versión anterior de «{etiqueta}» para mantener intacto lo ya guardado.</p>'
-                  + ACTUALIZAR_BOTON + AVISO_AYUDA + "</div>")
-AVISO_AUSENTE = ('<div class="notice" role="alert"><p>La copia de la plantilla con la que se guardó este reporte no está en este equipo.</p>'
-                 + ACTUALIZAR_BOTON + AVISO_AYUDA + "</div>")
+AVISO_ANTERIOR = ('<div class="notice" role="status"><p>Este reporte usa una versión anterior de «{etiqueta}» para mantener intacto lo ya guardado.</p>')
+AVISO_AUSENTE = ('<div class="notice" role="alert"><p>La copia de la plantilla con la que se guardó este reporte no está en este equipo.</p>')
 AVISO_MALA = ('<div class="notice" role="alert"><p>La copia de la plantilla con la que se guardó este reporte no es válida: <code class="ruta">{ruta}</code>. '
               'Quita ese archivo y recarga la página para poder pasar a la versión actual sin perder tu borrador.</p></div>')
 AVISO_ORDEN = ('<div class="notice" role="status"><p>El orden guardado de las secciones no coincide con la plantilla actual: se muestra el orden de la plantilla.</p></div>')  # spec 063b (IA2): sale sólo cuando la regla de `read_draft` quitó el orden guardado
@@ -650,7 +626,7 @@ def pick_links(options, current: str, make) -> str:
 def ficha(kind: str, spare: bool = False) -> str:
     """The state chip of a row. The spare one (hidden, `data-ficha-viva`) is the «En edición» the script shows while the operator types."""
     label, icon = FICHAS["edicion" if spare else kind]
-    return f'<span class="chip chip-{"edicion" if spare else kind}" {"data-ficha-viva hidden" if spare else "data-ficha"}>{ico(icon) if icon else ""}{label}</span>'
+    return f'<span class="chip chip-{"edicion" if spare else kind}" {"data-ficha-viva hidden" if spare else "data-ficha"}>{ico(icon) if icon else ""}{T(label)}</span>'
 
 
 def ordered_sections(template: dict, draft: dict | None) -> list[tuple[str, dict]]:
@@ -690,11 +666,11 @@ def draft_form(ctx: Ctx, name: str, tipo: str, lang: str, saved: dict | None, se
     ones = []
     for key in (k for k in ONE_LINE if k in template["borrador"]):
         default = chosen_mark.nombre if key == "autor" and chosen_mark else template["textos"][lang][key]
-        ones.append(f'<label>{DRAFT_LABELS[key]}<input type="text" form="borrador" name="{key}" value="{"" if canon else esc(text(shown.get(key, "")))}" placeholder="{esc(default)}" title="{esc(default)}"'
+        ones.append(f'<label>{T(DRAFT_LABELS[key])}<input type="text" form="borrador" name="{key}" value="{"" if canon else esc(text(shown.get(key, "")))}" placeholder="{esc(default)}" title="{esc(default)}"'
                     f'{" list=" + chr(34) + "clasificaciones" + chr(34) if key == "clasificacion" else ""}></label>')
     first = template["textos"][lang]["clasificacion"]
     datalist = '<datalist id="clasificaciones">' + "".join(f'<option value="{esc(o)}">' for o in (first, *(c for c in CLASSIFICATIONS[lang] if c != first))) + "</datalist>"
-    huer_html = "".join('<div class="notice"><label class="edit-field">' + esc(DRAFT_LABELS[k] if k in DRAFT_KEYS else "Campo propio")
+    huer_html = "".join('<div class="notice"><label class="edit-field">' + esc(T(DRAFT_LABELS[k]) if k in DRAFT_KEYS else T("Campo propio"))
                         + '<textarea readonly rows="4">' + esc(texto) + "</textarea></label></div>" for k, texto in (() if canon else ctx.draft_huerfanos))  # spec 063b (P-10): fuera del formulario y sin `form`, el texto que la plantilla ya no admite; D-T13-3: la grilla `.edit-field` va en el <label>, que sí tiene el rótulo y el <textarea> como hijos directos (P063B-I-07)
     form = (f'{notice}{huer_html}<form id="borrador" class="edit-form draft-form" data-guard{" data-sin-guardar" if ctx.draft_values or canon else ""} method="post" action="{action}">'
             f'<input type="hidden" name="tipo" value="{tipo}"><input type="hidden" name="idioma" value="{lang}"><input type="hidden" name="vista" value="{view}"><input type="hidden" name="visto" value="{seen}">'
@@ -704,13 +680,12 @@ def draft_form(ctx: Ctx, name: str, tipo: str, lang: str, saved: dict | None, se
             + (f'<input type="hidden" name="ocultar_artefactos" value="{1 if artifacts_hidden else 0}" autocomplete="off">' if shows_artifact else "")  # spec 060: the shown state, like `papel`
             + f'<input type="hidden" name="ficha" value="{ticket(ctx, "borrador", name, tipo, seen, choice_seen)}">'
             + (f'<input type="hidden" name="marco" value="{marco}">' if marco is not None else "") + '</form>')
-    config = bloque("config", "file", "Configuración del reporte", f'{esc(template["etiqueta"])}{(LOCAL_CHIP if plantillas[tipo].local else "")}{(VERSION_CHIP if anterior else "")} · {lang.upper()}',
+    config = bloque("config", "file", T("Configuración del reporte"), f'{esc(template["etiqueta"])}{(LOCAL_CHIP if plantillas[tipo].local else "")}{(VERSION_CHIP if anterior else "")} · {lang.upper()}',
                     '<div class="cfg-grid">'
-                    f'<div class="cfg-field"><span>Formato</span><div class="segmented">{pick_links(types, tipo, lambda v: link(tipo=v))}</div></div>'
-                    f'<div class="cfg-field"><span>Plantillas</span><a href="/w/{esc(name)}/plantillas">Gestionar plantillas</a></div>'  # spec 063b T2: the only entry to the library; its exact markup is what the T0 zero-diff script strips
-                    f'<div class="cfg-field"><span>Idioma</span><div class="segmented">{pick_links((("en", "English"), ("es", "Español")), lang, lambda v: link(idioma=v))}</div></div>'
-                    + (f'<div class="cfg-field"><span>Artefactos</span><div class="segmented" role="group" aria-label="Artefactos en el reporte">' + "".join(
-                        f'<button type="submit" form="borrador" name="usar_artefactos" value="{value}" formaction="/w/{esc(name)}/reporte/borrador#vista-previa" aria-pressed="{"true" if (value == "ocultar") == artifacts_hidden else "false"}">{label}</button>'
+                    f'<div class="cfg-field"><span>{T("Formato")}</span><div class="segmented">{pick_links(types, tipo, lambda v: link(tipo=v))}</div></div>'
+                    f'<div class="cfg-field"><span>{T("Idioma")}</span><div class="segmented">{pick_links((("en", "English"), ("es", "Español")), lang, lambda v: link(idioma=v))}</div></div>'
+                    + (f'<div class="cfg-field"><span>{T("Artefactos")}</span><div class="segmented" role="group" aria-label="{T("Artefactos en el reporte")}">' + "".join(
+                        f'<button type="submit" form="borrador" name="usar_artefactos" value="{value}" formaction="/w/{esc(name)}/reporte/borrador#vista-previa" aria-pressed="{"true" if (value == "ocultar") == artifacts_hidden else "false"}">{T(label)}</button>'
                         for value, label in (("mostrar", "Mostrar"), ("ocultar", "Ocultar"))) + '</div></div>' if shows_artifact else "")  # spec 060: preview-only like the paper; a save decides what downloads carry
                     + f'{"".join(ones)}</div>{datalist}', True)
     sections = ordered_sections(template, shown)
@@ -724,9 +699,9 @@ def draft_form(ctx: Ctx, name: str, tipo: str, lang: str, saved: dict | None, se
         title = esc(spec["titulo"][lang])
         up, down = ("" if position else " disabled"), ("" if position < len(sections) - 1 else " disabled")
         row_action = f"{action}#fila-{key}"
-        mover = (f'<span class="mover"><button type="submit" form="borrador" name="mover" value="{key}:arriba" formaction="{row_action}"{up} aria-label="Subir {title}">↑</button>'
-                 f'<button type="submit" form="borrador" name="mover" value="{key}:abajo" formaction="{row_action}"{down} aria-label="Bajar {title}">↓</button></span>'
-                 f'<button type="submit" form="borrador" name="accion" value="previsualizar" formaction="{row_action}" hidden data-soltar tabindex="-1">Vista previa</button>'
+        mover = (f'<span class="mover"><button type="submit" form="borrador" name="mover" value="{key}:arriba" formaction="{row_action}"{up} aria-label="{T("Subir {title}", title=title)}">↑</button>'
+                 f'<button type="submit" form="borrador" name="mover" value="{key}:abajo" formaction="{row_action}"{down} aria-label="{T("Bajar {title}", title=title)}">↓</button></span>'
+                 f'<button type="submit" form="borrador" name="accion" value="previsualizar" formaction="{row_action}" hidden data-soltar tabindex="-1">{T("Vista previa")}</button>'
                  f'<input type="hidden" form="borrador" name="orden" value="{key}" autocomplete="off">')
         is_table = "cuadro" in spec
         field = spec["cuadro"] if is_table else spec.get("prosa")
@@ -739,15 +714,15 @@ def draft_form(ctx: Ctx, name: str, tipo: str, lang: str, saved: dict | None, se
         editable += 1
         written += not _blank(now)
         editing = editing or (state == "edicion" and not canon)
-        placeholder = ("Columna 1 | Columna 2 | Columna 3" if lang == "es" else "Column 1 | Column 2 | Column 3") if is_table else f'Editar {esc(spec["titulo"][lang].lower())}…'
+        placeholder = ("Columna 1 | Columna 2 | Columna 3" if lang == "es" else "Column 1 | Column 2 | Column 3") if is_table else T("Editar {title}…", title=esc(spec["titulo"][lang].lower()))
         rows.append(f'<li class="fila" id="fila-{key}" data-fila><details{" open" if state == "edicion" and not canon else ""}{group}><summary>{ico("file")}<span id="sec-{key}">{title}</span>'
                     f'{ficha(state)}{ficha(state, True) if state != "edicion" else ""}</summary>'
                     + (md_bar_html(spec["titulo"][lang], live_shas, opciones=not canon) if md and not is_table else "")
                     + f'<textarea form="borrador" name="{field}" rows="6" aria-labelledby="sec-{key}" placeholder="{placeholder}">{"" if canon else esc(now)}</textarea>'
-                    f'{"<p class=" + chr(34) + "fila-nota" + chr(34) + ">Vacío: no sale en el reporte.</p>" if _blank(now) else ""}</details>{mover}</li>')
-    content = bloque("contenido", "pencil", "Contenido editorial", f"{written}/{editable}",
+                    f'{"<p class=" + chr(34) + "fila-nota" + chr(34) + ">" + T("Vacío: no sale en el reporte.") + "</p>" if _blank(now) else ""}</details>{mover}</li>')
+    content = bloque("contenido", "pencil", T("Contenido editorial"), f"{written}/{editable}",
                      f'<ul class="filas">{"".join(rows)}</ul>'
-                     '<p class="fila-ayuda">El borrador es texto de presentación del operador: no es evidencia. Se guarda dentro del workspace y la retención del engagement lo alcanza.</p>',
+                     f'<p class="fila-ayuda">{T("El borrador es texto de presentación del operador: no es evidencia. Se guarda dentro del workspace y la retención del engagement lo alcanza.")}</p>',
                      False if canon else editing or bool(ctx.draft_message))
     # spec 064b T4: el formulario de captura pegada, sólo con plantilla `markdown`, después de `#borrador`, con sus avisos ocultos
     captura = ""
@@ -756,10 +731,10 @@ def draft_form(ctx: Ctx, name: str, tipo: str, lang: str, saved: dict | None, se
                    f' data-max-bytes="{GALLERY_IMAGE_MAX_BYTES}" data-antes="{esc(MD_BAR_CAPTURA[0])}" data-despues="{esc(MD_BAR_CAPTURA[1])}">'
                    f'<input type="hidden" name="ficha" value="{ticket(ctx, "captura", name)}"></form>'
                    '<div data-captura-avisos>'
-                   '<p class="notice" role="status" data-captura="subiendo" hidden>Subiendo captura…</p>'
-                   '<p class="notice" role="status" data-captura="hecho" hidden>Imagen guardada en Adjuntos y citada en el texto.</p>'
-                   '<p class="notice" role="alert" data-captura="fallo" hidden>No se pudo guardar la imagen. Prueba de nuevo o súbela en «Adjuntos».</p>'
-                   + "".join(f'<p class="notice" role="alert" data-captura="f{n}" hidden>{esc(frase)}</p>' for n, frase in enumerate(FRASES_CAPTURA, 1))
+                   '<p class="notice" role="status" data-captura="subiendo" hidden>' + T("Subiendo captura…") + '</p>'
+                   '<p class="notice" role="status" data-captura="hecho" hidden>' + T("Imagen guardada en Adjuntos y citada en el texto.") + '</p>'
+                   '<p class="notice" role="alert" data-captura="fallo" hidden>' + T("No se pudo guardar la imagen. Prueba de nuevo o súbela en «Adjuntos».") + '</p>'
+                   + "".join(f'<p class="notice" role="alert" data-captura="f{n}" hidden>{esc(T(frase))}</p>' for n, frase in enumerate(FRASES_CAPTURA, 1))
                    + '</div>')
     return form + captura, config, content
 
@@ -794,9 +769,9 @@ def assemble_saved_download(
         return 404, fixed(404, ctx)
     tipo = requested_tipo if (explicit_tipo or require_all_pins) else "tecnico"
     if ledger.error:
-        return 409, (409, response_headers(ctx), UNREADABLE.encode())
+        return 409, (409, response_headers(ctx), T(UNREADABLE).encode())
     if ledger.bad:
-        return 409, (409, response_headers(ctx), b"ledger roto")
+        return 409, (409, response_headers(ctx), T("ledger roto").encode())
     rows = [r for _, r in ledger.rows]
     saved_d = read_draft(ctx.root / "engagements" / name, tipo, plantillas) if tipo in plantillas else None
     saved, draft_digest, draft_error = (saved_d.fields, saved_d.digest, saved_d.error) if saved_d is not None else (None, "ninguno", "")
@@ -812,35 +787,35 @@ def assemble_saved_download(
 
     supplied_template = params.get("plantilla", [""])[0]
     if tipo not in plantillas or ((require_all_pins or supplied_template) and supplied_template != plantillas[tipo].sha256):
-        return 409, (409, response_headers(ctx), b"La plantilla cambi\xc3\xb3")
+        return 409, (409, response_headers(ctx), T("La plantilla cambió").encode())
     if saved_missing:
-        return 409, (409, response_headers(ctx), "La marca elegida ya no existe".encode())
+        return 409, (409, response_headers(ctx), T("La marca elegida ya no existe").encode())
     mark = saved_templates[tipo].marca
     supplied_logo = params.get("logo", [""])[0]
     if (require_all_pins or supplied_logo) and supplied_logo != (mark.sha256 if mark else "ninguno"):
-        return 409, (409, response_headers(ctx), "La marca cambió".encode())
+        return 409, (409, response_headers(ctx), T("La marca cambió").encode())
     if client_note:
-        return 409, (409, response_headers(ctx), "El logo del cliente no es válido".encode())
+        return 409, (409, response_headers(ctx), T("El logo del cliente no es válido").encode())
     supplied_client = params.get("logo_cliente", [""])[0]
     if (require_all_pins or supplied_client) and supplied_client != (client_seen if client_logo else "ninguno"):
-        return 409, (409, response_headers(ctx), "El logo del cliente cambió".encode())
+        return 409, (409, response_headers(ctx), T("El logo del cliente cambió").encode())
     supplied = params.get("ledger", [""])[0]
     if not re.fullmatch(r"[0-9a-f]{64}", supplied) or supplied != ledger.digest:
-        return 409, (409, response_headers(ctx), f'<p>El reporte cambió. <a href="/w/{esc(name)}/reporte">Abrir reporte</a></p>'.encode())
+        return 409, (409, response_headers(ctx), T('<p>El reporte cambió. <a href="/w/{name}/reporte">Abrir reporte</a></p>', name=esc(name)).encode())
     if saved_d is not None and saved_d.fijada in ("ausente", "mala"):
-        return 409, (409, response_headers(ctx), f'<p>La copia de la plantilla no está disponible. <a href="/w/{esc(name)}/reporte">Abrir reporte</a></p>'.encode())
+        return 409, (409, response_headers(ctx), T('<p>La copia de la plantilla no está disponible. <a href="/w/{name}/reporte">Abrir reporte</a></p>', name=esc(name)).encode())
     if draft_error or params.get("borrador", ["ninguno"])[0] != draft_digest:
-        return 409, (409, response_headers(ctx), f'<p>El borrador cambió. <a href="/w/{esc(name)}/reporte">Abrir reporte</a></p>'.encode())
+        return 409, (409, response_headers(ctx), T('<p>El borrador cambió. <a href="/w/{name}/reporte">Abrir reporte</a></p>', name=esc(name)).encode())
     try:
         figs, fig_total = report_figures(ctx.root / "engagements" / name, rows, plantillas[tipo], saved)
         fig_error = ""
     except Refusal as error:
         figs, fig_total, fig_error = {}, 0, str(error)
-    open_report = f'. <a href="/w/{esc(name)}/reporte">Abrir reporte</a></p>'
+    open_report = T('. <a href="/w/{name}/reporte">Abrir reporte</a></p>', name=esc(name))
     if fig_error:
         return 409, (409, response_headers(ctx), f"<p>{esc(fig_error)}{open_report}".encode())
     if ext != "md" and fig_total > REPORT_IMAGES_MAX_BYTES:
-        return 409, (409, response_headers(ctx), (f"<p>Las capturas suman {fmt(fig_total)} bytes; el tope por descarga es {fmt(REPORT_IMAGES_MAX_BYTES)}{open_report}").encode())
+        return 409, (409, response_headers(ctx), (T("<p>Las capturas suman {total} bytes; el tope por descarga es {cap}", total=fmt(fig_total), cap=fmt(REPORT_IMAGES_MAX_BYTES)) + open_report).encode())
     try:
         content, mime = ((render_report(rows, lang, tipo, saved, name, saved_templates, figs).encode(), "text/markdown; charset=utf-8") if ext == "md" else
                          (report_html(rows, lang, tipo, saved, name, saved_templates, figs, pdf=(ext == "pdf")).encode(), "text/html; charset=utf-8"))
@@ -875,10 +850,10 @@ def pdf_notice_page(ctx: Ctx, name: str, status: int, notice_html: str) -> Respo
     """Short new-tab notice page for PDF errors (spec 066 §4, P066-03/04, AC10)."""
     body = (
         f'<p class="notice" role="alert">{notice_html}</p>'
-        f'<p>Puedes cerrar esta pestaña o volver al reporte. '
-        f'<a class="button secondary" href="/w/{esc(name)}/reporte">Volver al reporte</a></p>'
+        f'<p>{T("Puedes cerrar esta pestaña o volver al reporte.")} '
+        f'<a class="button secondary" href="/w/{esc(name)}/reporte">{T("Volver al reporte")}</a></p>'
     )
-    _ok, headers, raw = page(ctx, "PDF", [("Workspaces", "/"), (name, f"/w/{name}/"), ("Reporte", f"/w/{name}/reporte"), ("PDF", None)], body, workspace=name)
+    _ok, headers, raw = page(ctx, "PDF", [("Workspaces", "/"), (name, f"/w/{name}/"), (T("Reporte"), f"/w/{name}/reporte"), ("PDF", None)], body, workspace=name)
     return status, headers, raw
 
 
@@ -953,27 +928,27 @@ def post_pdf(ctx: Ctx, name: str, query: str, body: bytes, content_type: str) ->
             params = {k: [v] for k, v in fields.items() if k != "ficha"}
             status, payload = assemble_saved_download(ctx, name, params, "pdf", require_all_pins=True)
             if status == 500:
-                return pdf_notice_page(ctx, name, 500, esc(PDF_AVISO_FALLO))
+                return pdf_notice_page(ctx, name, 500, esc(T(PDF_AVISO_FALLO)))
             if status != 200:
                 return payload
             return pdf_execute(ctx, name, payload, turn_handle)
     except _pdf.TurnBusy:
-        return pdf_notice_page(ctx, name, 409, esc(PDF_AVISO_OCUPADO))
+        return pdf_notice_page(ctx, name, 409, esc(T(PDF_AVISO_OCUPADO)))
     except _pdf.ManualRecovery:
-        return pdf_notice_page(ctx, name, 409, esc(PDF_AVISO_FALLO))
+        return pdf_notice_page(ctx, name, 409, esc(T(PDF_AVISO_FALLO)))
     except _pdf.ImageUnavailable:
-        return pdf_notice_page(ctx, name, 503, PDF_AVISO_SIN_IMAGEN_HTML)
+        return pdf_notice_page(ctx, name, 503, T(PDF_AVISO_SIN_IMAGEN_HTML))
     except _pdf.Unavailable:
-        return pdf_notice_page(ctx, name, 503, esc(PDF_AVISO_SIN_RUNTIME))
+        return pdf_notice_page(ctx, name, 503, esc(T(PDF_AVISO_SIN_RUNTIME)))
     except _pdf.Cancelled:
-        return pdf_notice_page(ctx, name, 503, esc(PDF_AVISO_FALLO))
+        return pdf_notice_page(ctx, name, 503, esc(T(PDF_AVISO_FALLO)))
     except _pdf.RunTimedOut:
-        return pdf_notice_page(ctx, name, 504, esc(PDF_AVISO_TIEMPO))
+        return pdf_notice_page(ctx, name, 504, esc(T(PDF_AVISO_TIEMPO)))
     except (_pdf.LimitsFailed, _pdf.InvalidPDF):
-        return pdf_notice_page(ctx, name, 502, esc(PDF_AVISO_FALLO))
+        return pdf_notice_page(ctx, name, 502, esc(T(PDF_AVISO_FALLO)))
     except Exception:
         # Never include process diagnostics or the contents of the report.
-        return pdf_notice_page(ctx, name, 500, esc(PDF_AVISO_FALLO))
+        return pdf_notice_page(ctx, name, 500, esc(T(PDF_AVISO_FALLO)))
 
 
 def report_route(ctx: Ctx, name: str, path: str, query: str, plantillas=None) -> Response:
@@ -1010,12 +985,12 @@ def report_route(ctx: Ctx, name: str, path: str, query: str, plantillas=None) ->
         return fixed(404, ctx)
     if ledger.error:
         if is_download:
-            return 409, response_headers(ctx), UNREADABLE.encode()
-        return page(ctx, "Reporte", [(name, f"/w/{name}/")], f'<p class="notice">{esc(ledger.error)}</p>')
+            return 409, response_headers(ctx), T(UNREADABLE).encode()
+        return page(ctx, T("Reporte"), [(name, f"/w/{name}/")], f'<p class="notice">{esc(T(ledger.error))}</p>')
     if ledger.bad:
         if is_download:
-            return 409, response_headers(ctx), b"ledger roto"
-        return page(ctx, "Reporte", [(name, f"/w/{name}/")], ''.join(bad_line_notice(n, t) for n, t in ledger.bad))
+            return 409, response_headers(ctx), T("ledger roto").encode()
+        return page(ctx, T("Reporte"), [(name, f"/w/{name}/")], ''.join(bad_line_notice(n, t) for n, t in ledger.bad))
     rows = [r for _, r in ledger.rows]
     saved_d = read_draft(workspace, tipo, plantillas) if tipo in plantillas else None
     saved, draft_digest, draft_error = (saved_d.fields, saved_d.digest, saved_d.error) if saved_d is not None else (None, "ninguno", "")
@@ -1063,11 +1038,11 @@ def report_route(ctx: Ctx, name: str, path: str, query: str, plantillas=None) ->
             counts = {}
             for row in rows:
                 status = row.get("status")
-                key = status if isinstance(status, str) and status in STATUSES else "sin estado" if not present(status) else f"desconocido: {text(status)}"
+                key = status if isinstance(status, str) and status in STATUSES else T("sin estado") if not present(status) else T("desconocido: {status}", status=text(status))
                 counts[key] = counts.get(key, 0) + 1
             other_counts = " · ".join(f"{esc(k)}: {v}" for k, v in sorted(counts.items()))
             outside_rows = [(n, row, report_gap(row)) for n, row in ledger.rows if report_gap(row)]
-            outside = ''.join(f'<li>{dash(row.get("id"))} · <a href="/w/{esc(name)}/f/{n}">{dash(row.get("title"))}</a> · {gap}</li>'
+            outside = ''.join(f'<li>{dash(row.get("id"))} · <a href="/w/{esc(name)}/f/{n}">{dash(row.get("title"))}</a> · {T(gap)}</li>'
                               for n, row, gap in outside_rows)
             shown_choice = ctx.draft_values.get("marca", "") if ctx.draft_values else saved_choice
             shown_templates = brand_photo(plantillas, tipo, shown_choice, brands)[0]
@@ -1082,29 +1057,29 @@ def report_route(ctx: Ctx, name: str, path: str, query: str, plantillas=None) ->
                 shared["body_content"] = body_content
             else:
                 body_content = shared["body_content"]
-            empty_message = ("Workspace sin hallazgos." if not rows else
-                             "Sin hallazgos confirmados." if not selected else "")
+            empty_message = (T("Workspace sin hallazgos.") if not rows else
+                             T("Sin hallazgos confirmados.") if not selected else "")
             if canon:
                 md_hash = ("no disponible" if fig_error or saved_missing or client_note else hashlib.sha256(render_report(rows, lang, tipo, saved, name, saved_templates, figs).encode()).hexdigest()) if not unavailable else ""
                 html_hash = ("no disponible" if fig_error or over or saved_missing or client_note else hashlib.sha256(report_html(rows, lang, tipo, saved, name, saved_templates, figs).encode()).hexdigest()) if not unavailable else ""
                 shared["hashes"] = md_hash, html_hash
             else:
                 md_hash, html_hash = shared["hashes"]
-            failure = "Las descargas responderán 409 hasta repararlo." if fig_error else "Si guardas así, las descargas responderán 409."
-            size_warning = "HTML y PDF responderán 409." if over else "Si guardas así, HTML y PDF responderán 409."
+            failure = T("Las descargas responderán 409 hasta repararlo.") if fig_error else T("Si guardas así, las descargas responderán 409.")
+            size_warning = T("HTML y PDF responderán 409.") if over else T("Si guardas así, HTML y PDF responderán 409.")
             fig_notice = (f'<p class="notice" role="alert">{esc(fig_err_s)}. {failure}</p>' if fig_err_s else
-                          f'<p class="notice" role="alert">Las capturas suman {fmt(fig_total_s)} bytes; el tope por descarga es {fmt(REPORT_IMAGES_MAX_BYTES)}. {size_warning}</p>' if over_shown else "")
+                          f'<p class="notice" role="alert">{T("Las capturas suman {total} bytes; el tope por descarga es {cap}.", total=fmt(fig_total_s), cap=fmt(REPORT_IMAGES_MAX_BYTES))} {size_warning}</p>' if over_shown else "")
             prosa_figs, seen_sha = [], set()
             for fig in (figs.get("prosa") or {}).values():  # spec 062b: «Integridad y procedencia» names each distinct cited sha once (B4: `prosa` is already {sha: Figure})
                 if fig.sha256 not in seen_sha:
                     seen_sha.add(fig.sha256)
                     prosa_figs.append(fig)
-            fig_proof = "".join(f'<p>Captura · {dash(row.get("id"))} · original <code>{fig.sha256}</code> · copia <code>{fig.copia}</code></p>'
+            fig_proof = "".join(T("<p>Captura · {id} · original <code>{original}</code> · copia <code>{copy}</code></p>", id=dash(row.get("id")), original=fig.sha256, copy=fig.copia)
                                 for row in selected for fig in figs.get(id(row), ())) + "".join(
-                                f'<p>Captura citada · prosa · original <code>{fig.sha256}</code> · copia <code>{fig.copia}</code></p>' for fig in prosa_figs) + (f"<p>Capturas: {fig_total} bytes</p>" if figs else "")
+                                T("<p>Captura citada · prosa · original <code>{original}</code> · copia <code>{copy}</code></p>", original=fig.sha256, copy=fig.copia) for fig in prosa_figs) + (T("<p>Capturas: {total} bytes</p>", total=fig_total) if figs else "")
             # spec 029 D10: Documento/Markdown are submits of the draft (a preview, like the paper): switching keeps what is typed, also without JS
-            view_links = ('<div class="segmented" role="group" aria-label="Vista">' + "".join(
-                f'<button type="submit" form="borrador" name="usar_vista" value="{value}" formaction="/w/{esc(name)}/reporte/borrador#vista-previa" aria-pressed="{"true" if value == view else "false"}">{label}</button>'
+            view_links = ('<div class="segmented" role="group" aria-label="' + T("Vista") + '">' + "".join(
+                f'<button type="submit" form="borrador" name="usar_vista" value="{value}" formaction="/w/{esc(name)}/reporte/borrador#vista-previa" aria-pressed="{"true" if value == view else "false"}">{T(label)}</button>'
                 for value, label in (("documento", "Documento"), ("md", "Markdown"))) + '</div>')
             logo_pin = ({"logo": saved_templates[tipo].marca.sha256 if saved_templates[tipo].marca else "ninguno",
                          "logo_cliente": client_seen if client_logo else "ninguno"} if not unavailable else {})
@@ -1117,54 +1092,55 @@ def report_route(ctx: Ctx, name: str, path: str, query: str, plantillas=None) ->
             numbered = {id(row): n for n, row in ledger.rows}
             listing = "".join(f'<li>{dash(row.get("id"))} · <a href="/w/{esc(name)}/f/{numbered[id(row)]}">{dash(row.get("title"))}</a> {sev_pill(row)}</li>' for row in selected)
             # spec 029 D9: the real counts (n - k is not «Fuera»: the other states are apart)
-            included_panel = bloque("incluidos", "shield", "Hallazgos incluidos", f"{len(selected)} de {len(rows)}",
-                                    f'<p class="fila-ayuda">{len(selected)} incluidos · {len(outside_rows)} fuera del reporte · {len(rows) - len(selected) - len(outside_rows)} en otros estados</p>'
-                                    + (f'<ul class="inc">{listing}</ul>' if selected else '<p class="fila-ayuda">Ningún hallazgo confirmado y corroborado todavía.</p>')
-                                    + f'<p class="fila-ayuda">Estados del ledger: {other_counts or "ninguno"}</p>')
-            hashed = lambda label, digest: f"<p>{label} SHA-256: <code>{digest}</code></p>"  # spec 029 D6: the whole line, once (the drawer is the «on demand»)
-            integrity = ('<p>La copia descargada queda fuera del workspace y la retención del engagement no la alcanza.</p>'
+            included_panel = bloque("incluidos", "shield", T("Hallazgos incluidos"), T("{n} de {total}", n=len(selected), total=len(rows)),
+                                    f'<p class="fila-ayuda">{T("{n} incluidos · {outside} fuera del reporte · {other} en otros estados", n=len(selected), outside=len(outside_rows), other=len(rows) - len(selected) - len(outside_rows))}</p>'
+                                    + (f'<ul class="inc">{listing}</ul>' if selected else f'<p class="fila-ayuda">{T("Ningún hallazgo confirmado y corroborado todavía.")}</p>')
+                                    + f'<p class="fila-ayuda">{T("Estados del ledger: {counts}", counts=other_counts or T("ninguno"))}</p>')
+            hashed = lambda label, digest: f"<p>{T(label)} SHA-256: <code>{T(digest) if digest in ('ninguno', 'no disponible') else digest}</code></p>"  # spec 029 D6: the whole line, once (the drawer is the «on demand»)
+            integrity = (f'<p>{T("La copia descargada queda fuera del workspace y la retención del engagement no la alcanza.")}</p>'
                                + hashed("Ledger", ledger.digest) + hashed("Borrador", draft_digest)
-                               + (f'<p>Plantilla: <code>{esc(plantillas[tipo].nombre)}</code></p>' + hashed("Plantilla", plantillas[tipo].sha256) if not unavailable else "")
+                               + (f'<p>{T("Plantilla")}: <code>{esc(plantillas[tipo].nombre)}</code></p>' + hashed("Plantilla", plantillas[tipo].sha256) if not unavailable else "")
                                + (hashed("Logo del cliente", client_seen) if client_logo else "")
-                               + (f'<p>Marca: <code>{esc(saved_templates[tipo].marca.nombre)}</code> · <code>{saved_templates[tipo].marca.logo}</code></p>' + hashed("Marca", saved_templates[tipo].marca.sha256)
+                               + (f'<p>{T("Marca")}: <code>{esc(saved_templates[tipo].marca.nombre)}</code> · <code>{saved_templates[tipo].marca.logo}</code></p>' + hashed("Marca", saved_templates[tipo].marca.sha256)
                                   if not unavailable and saved_templates[tipo].marca else "")
-                               + ("<p>Logo del emisor: oculto</p>" if not unavailable and (saved or {}).get("ocultar_logo") is True else "")  # spec 061: the drawer says what the saved download carries
-                               + hashed("Markdown", md_hash or "no disponible") + hashed("HTML", html_hash or "no disponible") + fig_proof + f'<p>Estados del ledger: {other_counts or "ninguno"}</p>')
+                               + (T("<p>Logo del emisor: oculto</p>") if not unavailable and (saved or {}).get("ocultar_logo") is True else "")  # spec 061: the drawer says what the saved download carries
+                               + hashed("Markdown", md_hash or "no disponible") + hashed("HTML", html_hash or "no disponible") + fig_proof + f'<p>{T("Estados del ledger: {counts}", counts=other_counts or T("ninguno"))}</p>')
             # spec 029 D2: the whole column folds as one <details> (its summary is the «Editor» head and, folded, the «›» strip); the scroll body sits inside it.
             # The separator and the reopen button come hidden: the script shows them (D3). The provenance left the editor (D6).
-            aviso_fijada = (AVISO_ANTERIOR.format(etiqueta=esc(plantillas[tipo].datos["etiqueta"])) if saved_d is not None and saved_d.fijada == "anterior" else
-                            AVISO_AUSENTE if saved_d is not None and saved_d.fijada == "ausente" else
-                            AVISO_MALA.format(ruta=esc(str(pinned_path(tipo, saved_d.guardado.get(PIN_KEY, ""))))) if saved_d is not None and saved_d.fijada == "mala" else "")
-            left = ('<section class="report-col report-left" aria-label="Borrador"><details class="editor" id="editor" open><summary title="Editor"><span class="ed-t">Editor</span>'
+            aviso_boton = T(ACTUALIZAR_BOTON) + T(AVISO_AYUDA) + "</div>"
+            aviso_fijada = (T(AVISO_ANTERIOR, etiqueta=esc(plantillas[tipo].datos["etiqueta"])) + aviso_boton if saved_d is not None and saved_d.fijada == "anterior" else
+                            T(AVISO_AUSENTE) + aviso_boton if saved_d is not None and saved_d.fijada == "ausente" else
+                            T(AVISO_MALA, ruta=esc(str(pinned_path(tipo, saved_d.guardado.get(PIN_KEY, ""))))) if saved_d is not None and saved_d.fijada == "mala" else "")
+            left = ('<section class="report-col report-left" aria-label="' + T("Borrador") + '"><details class="editor" id="editor" open><summary title="Editor"><span class="ed-t">Editor</span>'
                     '<span class="ed-c" aria-hidden="true">›</span></summary><div class="editor-body">'
                     + aviso_fijada
-                    + (AVISO_ORDEN if saved_d is not None and saved_d.orden_descartado else "")  # spec 063b (IA2): justo después del aviso de la copia, y sólo si la regla lo quitó (IB1)
+                    + (T(AVISO_ORDEN) if saved_d is not None and saved_d.orden_descartado else "")  # spec 063b (IA2): justo después del aviso de la copia, y sólo si la regla lo quitó (IB1)
                     + (f'<p class="notice" role="alert">{esc(draft_error)}</p>' if draft_error else "")
                     + parts[0] + parts[1]
                     + identity_panel(render_ctx, name, tipo, lang, shown_choice, choice_note, brands, brand_notices, client_logo, client_seen, client_note, shown_choice != saved_choice, (previewed or {}).get("ocultar_logo") is True)
                     + parts[2] + included_panel + '</div></details></section>'
-                    '<div class="divisor" data-divisor role="separator" aria-orientation="vertical" aria-label="Ancho del editor" title="Ancho del editor" aria-valuemin="0" aria-valuemax="100" aria-valuenow="40" tabindex="0" hidden></div>'
+                    '<div class="divisor" data-divisor role="separator" aria-orientation="vertical" aria-label="' + T("Ancho del editor") + '" title="' + T("Ancho del editor") + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="40" tabindex="0" hidden></div>'
                     ) if not unavailable else ""
-            reopen = '<button type="button" class="ed-abrir" data-editor-abrir hidden title="Abrir el editor"><span aria-hidden="true">›</span>Editor</button>'
+            reopen = f'<button type="button" class="ed-abrir" data-editor-abrir hidden title="{T("Abrir el editor")}"><span aria-hidden="true">›</span>Editor</button>'
             shown_paper = (previewed or {}).get("papel") if (previewed or {}).get("papel") in PAPELES else "a4"
             paper_name = {"a4": "A4", "carta": "Carta"}  # spec 029 D7: and the sheet's class from the fixed table PAPER_CLASS (never a value of the draft)
-            paper_buttons = ('<div class="segmented" role="group" aria-label="Papel">' + "".join(
-                f'<button type="submit" form="borrador" name="usar_papel" value="{value}" formaction="/w/{esc(name)}/reporte/borrador#vista-previa" aria-pressed="{"true" if value == shown_paper else "false"}">{paper_name[value]}</button>'
+            paper_buttons = ('<div class="segmented" role="group" aria-label="' + T("Papel") + '">' + "".join(
+                f'<button type="submit" form="borrador" name="usar_papel" value="{value}" formaction="/w/{esc(name)}/reporte/borrador#vista-previa" aria-pressed="{"true" if value == shown_paper else "false"}">{T(paper_name[value])}</button>'
                 for value in PAPELES) + '</div>')
             # spec 029 D5: what blocks an export is what makes the downloads answer 409 (fixed reasons, never a value of the draft or the ledger)
-            blocked = ("" if unavailable else "la marca elegida no está disponible" if saved_missing else "el logo del cliente no es válido" if client_note else
-                       "una captura no está disponible" if fig_error else "las capturas superan el tope" if over
-                       else "la copia de la plantilla no está en este equipo" if saved_d is not None and saved_d.fijada == "ausente"
-                       else "la copia de la plantilla no es válida" if saved_d is not None and saved_d.fijada == "mala"
-                       else "el borrador guardado no es válido" if draft_error else "")
+            blocked = ("" if unavailable else T("la marca elegida no está disponible") if saved_missing else T("el logo del cliente no es válido") if client_note else
+                       T("una captura no está disponible") if fig_error else T("las capturas superan el tope") if over
+                       else T("la copia de la plantilla no está en este equipo") if saved_d is not None and saved_d.fijada == "ausente"
+                       else T("la copia de la plantilla no es válida") if saved_d is not None and saved_d.fijada == "mala"
+                       else T("el borrador guardado no es válido") if draft_error else "")
             stamp = (f' · <time data-guardado datetime="{datetime.fromtimestamp(mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}">{fmt_time(mtime)}</time>'
                      if mtime is not None and fmt_time(mtime) != "—" else "")
-            icon, said = (("alert", "Error al guardar · el texto sí se guardó") if not canon and ctx.draft_state == "parcial" else ("alert", "Error al guardar") if not canon and ctx.draft_state == "error" else
-                          ("clock", "Cambios sin guardar") if accepted else ("alert", f"Exportación bloqueada · {blocked}") if blocked else
-                          ("file", "Sin borrador guardado") if mtime is None else ("circle-check", "Guardado" + stamp))
+            icon, said = (("alert", T("Error al guardar · el texto sí se guardó")) if not canon and ctx.draft_state == "parcial" else ("alert", T("Error al guardar")) if not canon and ctx.draft_state == "error" else
+                          ("clock", T("Cambios sin guardar")) if accepted else ("alert", T("Exportación bloqueada · {reason}", reason=blocked)) if blocked else
+                          ("file", T("Sin borrador guardado")) if mtime is None else ("circle-check", T("Guardado") + stamp))
             submit = lambda value, label, css, extra="": f'<button form="borrador" type="submit" name="accion" value="{value}"{extra} class="{css}">{label}</button>'
             exportable = not accepted and not blocked
-            why = "Guarda el borrador para exportar" if accepted else f"Exportación bloqueada · {blocked}"  # spec 029 T6: the reason, also where the state is cut
+            why = T("Guarda el borrador para exportar") if accepted else T("Exportación bloqueada · {reason}", reason=blocked)  # spec 029 T6: the reason, also where the state is cut
             pdf_hidden = "".join(
                 f'<input type="hidden" name="{k}" value="{esc(v)}">'
                 for k, v in (
@@ -1181,43 +1157,43 @@ def report_route(ctx: Ctx, name: str, path: str, query: str, plantillas=None) ->
             pdf_form = (
                 f'<form class="pdf-dl" method="post" action="/w/{esc(name)}/reporte.pdf" target="_blank" data-pdf-descarga>'
                 f'{pdf_hidden}'
-                '<button type="submit" class="button button-secondary" title="PDF listo para entregar, con índice y números de página, sin pasar por el diálogo de impresión">Descargar PDF (con índice)</button>'
+                f'<button type="submit" class="button button-secondary" title="{T("PDF listo para entregar, con índice y números de página, sin pasar por el diálogo de impresión")}">{T("Descargar PDF (con índice)")}</button>'
                 '</form>'
             )
             # spec 029 D5: the live states are chips drawn here hidden; the script only toggles them (it writes no text)
             actions = (f'<p class="estado" role="status">{ico(icon)}<span>{said}</span></p>'
-                       + "".join(f'<p class="estado" role="status" data-estado-{hook} hidden>{ico("clock")}<span>{label}</span></p>'
+                       + "".join(f'<p class="estado" role="status" data-estado-{hook} hidden>{ico("clock")}<span>{T(label)}</span></p>'
                                  for hook, label in (("sucio", "Cambios sin guardar"), ("guardando", "Guardando…"),
                                                      ("actualizando", "Actualizando vista previa…")))  # spec 064b T4: la ficha del fragmento, después de las que ya hay
-                       + submit("previsualizar", '<span aria-hidden="true">↻</span>Actualizar vista previa', "secondary", f' formaction="/w/{esc(name)}/reporte/borrador#vista-previa" data-fragmento="/w/{esc(name)}/reporte/fragmento"')
-                       + submit("guardar", "Guardar borrador", "secondary", _chrome.ATAJO_GUARDAR)
-                       + (f'<a data-descarga class="button" href="{download("imprimir")}" target="_blank" rel="noopener noreferrer">{ico("download")}Exportar PDF</a>' if exportable else
-                          f'<span class="button" aria-disabled="true" title="{why}">{ico("download")}Exportar PDF</span>')
-                       + '<details class="settings mas"><summary aria-label="Más acciones" title="Más acciones">⋮</summary><div class="menu">'
+                       + submit("previsualizar", '<span aria-hidden="true">↻</span>' + T("Actualizar vista previa"), "secondary", f' formaction="/w/{esc(name)}/reporte/borrador#vista-previa" data-fragmento="/w/{esc(name)}/reporte/fragmento"')
+                       + submit("guardar", T("Guardar borrador"), "secondary", _chrome.ATAJO_GUARDAR.replace("Guardar", T("Guardar")))
+                       + (f'<a data-descarga class="button" href="{download("imprimir")}" target="_blank" rel="noopener noreferrer">{ico("download")}{T("Exportar PDF")}</a>' if exportable else
+                          f'<span class="button" aria-disabled="true" title="{why}">{ico("download")}{T("Exportar PDF")}</span>')
+                       + f'<details class="settings mas"><summary aria-label="{T("Más acciones")}" title="{T("Más acciones")}">⋮</summary><div class="menu">'
                        + (pdf_form
-                          + f'<a data-descarga class="button button-secondary" href="{download("md")}">Descargar Markdown (.md)</a>'
-                          + f'<a data-descarga class="button button-secondary" href="{download("html")}">Descargar HTML (.html)</a>' if exportable else f'<p>{why}.</p>')
-                       + '<p>La copia descargada queda fuera del workspace y la retención del engagement no la alcanza.</p></div></details>'
-                       '<p class="notice retenida" data-retenida hidden role="status">Hay cambios sin guardar: guarda el borrador antes de descargar. '
-                       '<button form="borrador" type="submit" name="accion" value="guardar">Guardar borrador</button></p>') if not unavailable else ""
-            title_shown = (text((previewed or {}).get("titulo", "")).strip() or plantillas[tipo].datos["textos"][lang]["titulo"]) if not unavailable else "Reporte"
-            fuera_tab = f'<a href="#fuera">{ico("layers")}Fuera del reporte ({len(outside_rows)})</a>' if outside else ""
-            tabs = ('<nav class="tabs" aria-label="Vista previa y fuera del reporte">'
-                    f'<a href="#vista-previa" aria-current="true">{ico("eye")}Vista previa</a>' + ("" if not unavailable else fuera_tab) + '</nav>')
+                          + f'<a data-descarga class="button button-secondary" href="{download("md")}">{T("Descargar Markdown (.md)")}</a>'
+                          + f'<a data-descarga class="button button-secondary" href="{download("html")}">{T("Descargar HTML (.html)")}</a>' if exportable else f'<p>{why}.</p>')
+                       + f'<p>{T("La copia descargada queda fuera del workspace y la retención del engagement no la alcanza.")}</p></div></details>'
+                       f'<p class="notice retenida" data-retenida hidden role="status">{T("Hay cambios sin guardar: guarda el borrador antes de descargar.")} '
+                       f'<button form="borrador" type="submit" name="accion" value="guardar">{T("Guardar borrador")}</button></p>') if not unavailable else ""
+            title_shown = (text((previewed or {}).get("titulo", "")).strip() or plantillas[tipo].datos["textos"][lang]["titulo"]) if not unavailable else T("Reporte")
+            fuera_tab = f'<a href="#fuera">{ico("layers")}{T("Fuera del reporte ({n})", n=len(outside_rows))}</a>' if outside else ""
+            tabs = (f'<nav class="tabs" aria-label="{T("Vista previa y fuera del reporte")}">'
+                    f'<a href="#vista-previa" aria-current="true">{ico("eye")}{T("Vista previa")}</a>' + ("" if not unavailable else fuera_tab) + '</nav>')
             vista_js = ('<div class="vista-js" data-vista-js hidden>'
-                        + ('<span class="zoom"><button type="button" data-zoom="-1" aria-label="Alejar" title="Alejar">−</button><button type="button" data-zoom="0" title="Ajustar al ancho o a la página">Ancho</button>'
-                           '<button type="button" data-zoom="1" aria-label="Acercar" title="Acercar">+</button></span>' if view != "md" else "")
-                        + f'<button type="button" data-completa aria-label="Pantalla completa" title="Pantalla completa">{ico("expand")}</button></div>')
+                        + (f'<span class="zoom"><button type="button" data-zoom="-1" aria-label="{T("Alejar")}" title="{T("Alejar")}">−</button><button type="button" data-zoom="0" title="{T("Ajustar al ancho o a la página")}">{T("Ancho")}</button>'
+                           f'<button type="button" data-zoom="1" aria-label="{T("Acercar")}" title="{T("Acercar")}">+</button></span>' if view != "md" else "")
+                        + f'<button type="button" data-completa aria-label="{T("Pantalla completa")}" title="{T("Pantalla completa")}">{ico("expand")}</button></div>')
             # spec 029 D6: the provenance is a native popover drawer inside the preview (seen in full screen too; no anchor, so #fuera stays), opened from its bar
             prov_chip = "No disponible" if unavailable or "no disponible" in (md_hash, html_hash) else "Ledger"
-            prov_button = (f'<button type="button" class="pv-prov" popovertarget="procedencia" title="Integridad y procedencia" aria-label="Integridad y procedencia · {prov_chip}">'
-                           f'{ico("fingerprint")}<span class="chip">{prov_chip}</span></button>')
-            context = " · ".join((esc(name), *((esc(plantillas[tipo].datos["etiqueta"]) + (LOCAL_CHIP if plantillas[tipo].local else ""), lang.upper(), re.sub(r"<[^>]+>", "", said).split(" · ", 1)[0]) if not unavailable else ("No disponible",))))
-            drawer = ('<div id="procedencia" popover class="cajon" role="dialog" aria-label="Integridad y procedencia">'
-                      '<p class="cajon-h"><strong>Integridad y procedencia</strong><button type="button" class="secondary" popovertarget="procedencia" popovertargetaction="hide">Cerrar</button></p>'
-                      f'<p class="cajon-ctx">{context}</p>' + f'<p class="notice" data-hashes-borrador{"" if accepted else " hidden"}>Los hashes son del borrador guardado.</p>' + integrity + '</div>')  # spec 064b T4: la línea se dibuja siempre; visible sólo en el estado de vista previa aceptada (`accepted`, la 063a), oculta en el resto
+            prov_button = (f'<button type="button" class="pv-prov" popovertarget="procedencia" title="{T("Integridad y procedencia")}" aria-label="{T("Integridad y procedencia")} · {T(prov_chip)}">'
+                           f'{ico("fingerprint")}<span class="chip">{T(prov_chip)}</span></button>')
+            context = " · ".join((esc(name), *((esc(plantillas[tipo].datos["etiqueta"]) + (LOCAL_CHIP if plantillas[tipo].local else ""), lang.upper(), re.sub(r"<[^>]+>", "", said).split(" · ", 1)[0]) if not unavailable else (T("No disponible"),))))
+            drawer = (f'<div id="procedencia" popover class="cajon" role="dialog" aria-label="{T("Integridad y procedencia")}">'
+                      f'<p class="cajon-h"><strong>{T("Integridad y procedencia")}</strong><button type="button" class="secondary" popovertarget="procedencia" popovertargetaction="hide">{T("Cerrar")}</button></p>'
+                      f'<p class="cajon-ctx">{context}</p>' + f'<p class="notice" data-hashes-borrador{"" if accepted else " hidden"}>{T("Los hashes son del borrador guardado.")}</p>' + integrity + '</div>')  # spec 064b T4: la línea se dibuja siempre; visible sólo en el estado de vista previa aceptada (`accepted`, la 063a), oculta en el resto
             # spec 029 D8: one row; measured at 1440 and 1280 with the editor at its default width it does not fit, so A4/Carta and «Fuera» go to a «⋮» of the bar (each node once)
-            more = ('<details class="settings mas pv-mas"><summary aria-label="Más opciones de la vista previa" title="Más opciones de la vista previa">⋮</summary><div class="menu">'
+            more = (f'<details class="settings mas pv-mas"><summary aria-label="{T("Más opciones de la vista previa")}" title="{T("Más opciones de la vista previa")}">⋮</summary><div class="menu">'
                     + (paper_buttons if view != "md" else "") + fuera_tab + '</div></details>') if view != "md" or outside else ""
             if unavailable:
                 actual_hoja = ""
@@ -1233,20 +1209,20 @@ def report_route(ctx: Ctx, name: str, path: str, query: str, plantillas=None) ->
             if canon:
                 shared["hoja"] = actual_hoja
             hoja = "<!--hoja-->" if canon and not unavailable else actual_hoja
-            right = ('<section class="report-col report-right" id="vista-previa" aria-label="Vista previa">'
-                     + (f'<div class="bar">{reopen}{tabs}<span class="bar-n">{len(selected)} hallazgos incluidos de {len(rows)}</span><div class="bar-tools">{view_links}{vista_js}{prov_button}{more}</div></div>' if not unavailable else
+            right = (f'<section class="report-col report-right" id="vista-previa" aria-label="{T("Vista previa")}">'
+                     + (f'<div class="bar">{reopen}{tabs}<span class="bar-n">{T("{n} hallazgos incluidos de {total}", n=len(selected), total=len(rows))}</span><div class="bar-tools">{view_links}{vista_js}{prov_button}{more}</div></div>' if not unavailable else
                         f'<div class="bar">{tabs}<div class="bar-tools">{prov_button}</div></div>')
-                     + AVISOS_VISTA_PREVIA_REPORT  # spec 064b T4: los tres avisos, justo después del cierre de `.bar`, dentro de `#vista-previa` y fuera de la hoja
+                     + T(AVISOS_VISTA_PREVIA_REPORT)  # spec 064b T4: los tres avisos, justo después del cierre de `.bar`, dentro de `#vista-previa` y fuera de la hoja
                      + drawer
                      + fig_notice
-                     + (f'<div class="fuera" id="fuera"><p>Están confirmados (o remediados), pero el reporte no los incluye por el motivo indicado.</p><ul>{outside}</ul></div>' if outside else '')
+                     + (f'<div class="fuera" id="fuera"><p>{T("Están confirmados (o remediados), pero el reporte no los incluye por el motivo indicado.")}</p><ul>{outside}</ul></div>' if outside else '')
                      + (f'<p class="empty-state">{empty_message}</p>' if empty_message else '')
-                       + (f'<p class="notice" role="alert">{esc(type_error or "Falta una plantilla Técnico válida.")}</p>' if unavailable else "")
+                       + (f'<p class="notice" role="alert">{esc(type_error or T("Falta una plantilla Técnico válida."))}</p>' if unavailable else "")
                      + (''.join(f'<p class="notice" role="alert">{esc(error)}</p>' for error in errores) if errores else "")
-                     + (hoja if view == "md" else f'<div class="paper" role="region" aria-label="Vista previa · {paper_name[shown_paper]}">{hoja}</div>' if not unavailable else "")
+                     + (hoja if view == "md" else f'<div class="paper" role="region" aria-label="{T("Vista previa")} · {T(paper_name[shown_paper])}">{hoja}</div>' if not unavailable else "")
                      + '</section>')
             response = report_page(render_ctx, name, f'<div class="report-grid">{left}{right}</div>'
-                               + ('<p class="notice">El borrador y la copia de esta plantilla siguen guardados; vuelven a estar disponibles si importas de nuevo una plantilla con este nombre.</p>' if huerfana else ""),
+                               + (f'<p class="notice">{T("El borrador y la copia de esta plantilla siguen guardados; vuelven a estar disponibles si pones de nuevo una plantilla con este nombre en la carpeta de plantillas locales.")}</p>' if huerfana else ""),
                                (f"<h1>{esc(title_shown)}</h1>", actions),
                                colores=(plantillas[tipo].datos.get("colores") if tipo in plantillas else None),
                                conecta=(f"/w/{name}/reporte/fragmento",) + ((f"/w/{name}/reporte/captura",) if tipo in plantillas and uses_markdown(plantillas[tipo]) else ()))  # spec 064b T5: la captura sólo cuando se dibuja `#captura`
@@ -1274,12 +1250,12 @@ def stale_message(ctx: Ctx, name: str, tipo: str, plantillas=None, posted_sizes=
     kept_paper = saved.get("papel", "a4")
     kept_artifacts = saved.get("ocultar_artefactos") is True  # spec 060: the toggle survives a stale conflict like the paper
     kept_logo = saved.get("ocultar_logo") is True  # spec 061: and so does «Sin logo»
-    return ("El borrador cambió desde que se mostró; no se guardó nada." + (f" Texto guardado vigente: {shown}" if shown else "")
-            + (f" Tamaños guardados vigentes: {sizes}" if sizes else "")
-            + (f" Orden guardado vigente: {', '.join(visible(k) for k in kept_order)}" if posted_order is not None and kept_order != posted_order and kept_order != keys else "")
-            + (f" Papel guardado vigente: {kept_paper}" if posted_paper is not None and kept_paper != posted_paper else "")
-            + (f" Artefactos guardados vigentes: {'ocultos' if kept_artifacts else 'mostrados'}" if posted_artifacts is not None and kept_artifacts != posted_artifacts else "")
-            + (f" Logo guardado vigente: {'oculto' if kept_logo else 'visible'}" if posted_logo is not None and kept_logo != posted_logo else ""))
+    return (T("El borrador cambió desde que se mostró; no se guardó nada.") + (T(" Texto guardado vigente: {text}", text=shown) if shown else "")
+            + (T(" Tamaños guardados vigentes: {sizes}", sizes=sizes) if sizes else "")
+            + (T(" Orden guardado vigente: {order}", order=", ".join(visible(k) for k in kept_order)) if posted_order is not None and kept_order != posted_order and kept_order != keys else "")
+            + (T(" Papel guardado vigente: {paper}", paper=kept_paper) if posted_paper is not None and kept_paper != posted_paper else "")
+            + (T(" Artefactos guardados vigentes: {state}", state=T("ocultos") if kept_artifacts else T("mostrados")) if posted_artifacts is not None and kept_artifacts != posted_artifacts else "")
+            + (T(" Logo guardado vigente: {state}", state=T("oculto") if kept_logo else T("visible")) if posted_logo is not None and kept_logo != posted_logo else ""))
 
 
 DRAFT_BUTTONS = ("accion", "elegir", "mover", "usar_papel", "usar_vista", "usar_artefactos", "usar_logo")
@@ -1311,13 +1287,9 @@ FRASES_CAPTURA = (
 )
 
 # spec 064b T4 (plan §3.6): los tres avisos de la vista previa, ocultos, justo después del cierre de `.bar`.
-# En `/plantillas` el «Pulsa …» nombra su botón propio («Vista previa»); el resto del texto es el mismo.
 AVISOS_VISTA_PREVIA_REPORT = ('<p class="notice" role="alert" data-aviso-vp="fallo" hidden>No se pudo actualizar la vista previa. El texto sigue en el editor; cópialo antes de recargar.</p>'
                               '<p class="notice" role="status" data-aviso-vp="viejo" hidden>La vista previa no está al día. Pulsa «Actualizar vista previa».</p>'
                               '<p class="notice" role="status" data-aviso-vp="pausa" hidden>La vista previa automática está en pausa porque el reporte es grande. Pulsa «Actualizar vista previa».</p>')
-AVISOS_VISTA_PREVIA_EDITOR = ('<p class="notice" role="alert" data-aviso-vp="fallo" hidden>No se pudo actualizar la vista previa. El texto sigue en el editor; cópialo antes de recargar.</p>'
-                              '<p class="notice" role="status" data-aviso-vp="viejo" hidden>La vista previa no está al día. Pulsa «Vista previa».</p>'
-                              '<p class="notice" role="status" data-aviso-vp="pausa" hidden>La vista previa automática está en pausa porque el reporte es grande. Pulsa «Vista previa».</p>')
 
 
 def post_capture(ctx: Ctx, name: str, body: bytes, content_type: str) -> Response:
@@ -1331,23 +1303,23 @@ def post_capture(ctx: Ctx, name: str, body: bytes, content_type: str) -> Respons
     if len(form.get("ficha", [])) != 1 or not ticket_ok(ctx, form["ficha"][0], "captura", name):
         return bare(ctx, 403)
     if len(files) != 1:
-        return bare(ctx, 422, body=FRASES_CAPTURA[2].encode("utf-8"))
+        return bare(ctx, 422, body=T(FRASES_CAPTURA[2]).encode("utf-8"))
     data = files[0]
     if len(data) > GALLERY_IMAGE_MAX_BYTES:
-        return bare(ctx, 422, body=FRASES_CAPTURA[1].encode("utf-8"))
+        return bare(ctx, 422, body=T(FRASES_CAPTURA[1]).encode("utf-8"))
     try:
         _mime, width, height = validate_image(data, GALLERY_IMAGE_MAX_BYTES, 2**31)
     except Refusal:
-        return bare(ctx, 422, body=FRASES_CAPTURA[0].encode("utf-8"))
+        return bare(ctx, 422, body=T(FRASES_CAPTURA[0]).encode("utf-8"))
     if width > GALLERY_MAX_SIDE or height > GALLERY_MAX_SIDE or width * height > GALLERY_MAX_PIXELS:
-        return bare(ctx, 422, body=FRASES_CAPTURA[1].encode("utf-8"))
+        return bare(ctx, 422, body=T(FRASES_CAPTURA[1]).encode("utf-8"))
     try:
         entry = gallery_upload(ledger_path, prepare_images([data]))[0]
     except Refusal as error:
         if error.kind == "limit":
-            return bare(ctx, 422, body=FRASES_CAPTURA[3].encode("utf-8"))
+            return bare(ctx, 422, body=T(FRASES_CAPTURA[3]).encode("utf-8"))
         if error.kind == "invalid_image":
-            return bare(ctx, 422, body=FRASES_CAPTURA[0].encode("utf-8"))
+            return bare(ctx, 422, body=T(FRASES_CAPTURA[0]).encode("utf-8"))
         return bare(ctx, 409)
     return bare(ctx, 200, body=entry.sha256.encode("ascii"))
 
@@ -1429,7 +1401,7 @@ def post_draft(ctx: Ctx, name: str, body: bytes) -> Response:
     values["papel"] = paper_sent[0] if paper_sent is not None and not bad_paper else saved_draft.get("papel", "a4")
     values["ocultar_artefactos"] = arte_shown
     # Spec 061: show or hide the issuer's logo. The buttons send `usar_logo` (mostrar|ocultar); the hidden field carries the state shown (0|1).
-    # Any `elegir` (even «» back to the default logo) is evaluated before the hidden field and re-shows the logo: the brand just chosen must draw.
+    # Any `elegir` (even «» back to Gekko) is evaluated before the hidden field and re-shows the logo: the brand just chosen must draw.
     logo_bad = ("usar_logo" in form and (len(form["usar_logo"]) != 1 or form["usar_logo"][0] not in ("mostrar", "ocultar"))) \
         or ("ocultar_logo" in form and (len(form["ocultar_logo"]) != 1 or form["ocultar_logo"][0] not in ("0", "1")))
     logo_shown = (form["usar_logo"][0] == "ocultar" if "usar_logo" in form and not logo_bad
@@ -1437,7 +1409,7 @@ def post_draft(ctx: Ctx, name: str, body: bytes) -> Response:
                   else form["ocultar_logo"][0] == "1" if "ocultar_logo" in form and not logo_bad
                   else saved_draft.get("ocultar_logo") is True)
     values["ocultar_logo"] = logo_shown
-    # Spec 027: the brand chosen for this report. No field = the saved choice stays; "" = the default logo; an id must be well formed (422) and exist (409).
+    # Spec 027: the brand chosen for this report. No field = the saved choice stays; "" = Gekko; an id must be well formed (422) and exist (409).
     picked, current_seen, choice_note = read_brand_choice(ctx.root / "engagements" / name)
     current_choice = effective_brand(picked, choice_note, saved_draft)
     posted_brand = chose if chose is not None else form.get("marca")
@@ -1459,51 +1431,51 @@ def post_draft(ctx: Ctx, name: str, body: bytes) -> Response:
         huerfanos63 = [(k, form[k][0].replace("\r\n", "\n")) for k in form
                        if (k in DRAFT_KEYS or _CUSTOM_KEY.fullmatch(k)) and k not in foto.datos["borrador"] and not _blank(form[k][0])]
         if huerfanos63:
-            return answer(409, "La plantilla cambió después de abrir esta página y ya no tiene un campo en el que escribiste. No se guardó nada. Copia el texto de abajo antes de seguir.")
+            return answer(409, T("La plantilla cambió después de abrir esta página y ya no tiene un campo en el que escribiste. No se guardó nada. Copia el texto de abajo antes de seguir."))
 
     if ledger.bad:
-        return answer(409, "El ledger contiene líneas inválidas; no se guarda el borrador.")
+        return answer(409, T("El ledger contiene líneas inválidas; no se guarda el borrador."))
     if bad_sizes:
-        return answer(422, "Un tamaño de captura no es válido: pequeña, mediana o grande, una vez por captura incluida en el reporte. No se guardó nada.")
+        return answer(422, T("Un tamaño de captura no es válido: pequeña, mediana o grande, una vez por captura incluida en el reporte. No se guardó nada."))
     if bad_order:
-        return answer(422, "El orden de las secciones no es válido: debe traer cada sección de la plantilla una sola vez. No se guardó nada.")
+        return answer(422, T("El orden de las secciones no es válido: debe traer cada sección de la plantilla una sola vez. No se guardó nada."))
     if bad_move:
-        return answer(422, "El movimiento pedido no es válido: una sección del orden y «arriba» o «abajo». No se guardó nada.")
+        return answer(422, T("El movimiento pedido no es válido: una sección del orden y «arriba» o «abajo». No se guardó nada."))
     if bad_paper:
-        return answer(422, "El papel no es válido: A4 o Carta, uno solo. No se guardó nada.")
+        return answer(422, T("El papel no es válido: A4 o Carta, uno solo. No se guardó nada."))
     if arte_bad:
-        return answer(422, "Los artefactos no son válidos: «mostrar» u «ocultar» (o «1»/«0») en el campo oculto, uno solo. No se guardó nada.")
+        return answer(422, T("Los artefactos no son válidos: «mostrar» u «ocultar» (o «1»/«0») en el campo oculto, uno solo. No se guardó nada."))
     if logo_bad:
-        return answer(422, "El logo no es válido: «mostrar» u «ocultar» (o «1»/«0») en el campo oculto, uno solo. No se guardó nada.")
+        return answer(422, T("El logo no es válido: «mostrar» u «ocultar» (o «1»/«0») en el campo oculto, uno solo. No se guardó nada."))
     if bad_view:
-        return answer(422, "La vista no es válida: Documento o Markdown. No se guardó nada.")
+        return answer(422, T("La vista no es válida: Documento o Markdown. No se guardó nada."))
     if bad_brand:
-        return answer(422, "La marca del emisor no es válida: elige el logo por defecto o una marca de la lista, una sola. No se guardó nada.")
+        return answer(422, T("La marca del emisor no es válida: elige Gekko o una marca de la lista, una sola. No se guardó nada."))
     if gone_brand:
-        return answer(409, "La marca elegida ya no existe (otra pestaña la borró). Elige una de la lista vigente. No se guardó nada.")
+        return answer(409, T("La marca elegida ya no existe (otra pestaña la borró). Elige una de la lista vigente. No se guardó nada."))
     ruta_borrador63 = str(ctx.root / "engagements" / name / Path(*DRAFT_DIR) / f"{tipo}.json")
     if saved.fijada == "ausente" and action == "guardar":  # spec 063a: sin copia, «Guardar» no puede fijar nada que la apunte
-        return answer(409, "La copia de la plantilla no está en este equipo; usa «Usar la versión actual». No se guardó nada.")
+        return answer(409, T("La copia de la plantilla no está en este equipo; usa «Usar la versión actual». No se guardó nada."))
     if saved.fijada == "mala":  # el archivo plantado bloquea las dos escrituras hasta que se quite
-        return answer(409, "La copia de la plantilla no es válida; no se guardó nada. Quita este archivo y recarga la página:", ruta=str(pinned_path(tipo, saved.guardado.get(PIN_KEY, ""))))
+        return answer(409, T("La copia de la plantilla no es válida; no se guardó nada. Quita este archivo y recarga la página:"), ruta=str(pinned_path(tipo, saved.guardado.get(PIN_KEY, ""))))
     en_disco = {k for k, v in saved.guardado.items() if isinstance(v, str) and not _blank(v) and (k in DRAFT_KEYS or _CUSTOM_KEY.fullmatch(k))}  # C1: texto en disco que la versión vigente no puede recibir
     perdidos = sorted(en_disco - set(objetivo.datos["borrador"]))
     if perdidos:
         k63 = perdidos[0]
-        aviso63 = (f"La versión actual de esta plantilla no tiene el campo «{DRAFT_LABELS[k63]}», que tiene texto en este borrador. No se guardó nada." if k63 in ONE_LINE
-                   else "La versión actual de esta plantilla no tiene un campo con texto de este borrador. No se guardó nada. Para recuperarlo, vuelve a poner en la biblioteca la versión con la que se guardó.")
+        aviso63 = (T("La versión actual de esta plantilla no tiene el campo «{field}», que tiene texto en este borrador. No se guardó nada.", field=T(DRAFT_LABELS[k63])) if k63 in ONE_LINE
+                   else T("La versión actual de esta plantilla no tiene un campo con texto de este borrador. No se guardó nada. Para recuperarlo, vuelve a poner en la biblioteca la versión con la que se guardó."))
         return answer(422, aviso63)
     sin_mostrar = sorted(en_disco - (set(foto.datos["borrador"]) if saved.fields is not None else set()))  # A1: texto en un borrador que esta página no puede ni mostrar
     if sin_mostrar:
-        return answer(409, "El borrador guardado tiene texto que esta página no puede mostrar; no se guardó nada. Arréglalo a mano en este archivo:", ruta=ruta_borrador63)
+        return answer(409, T("El borrador guardado tiene texto que esta página no puede mostrar; no se guardó nada. Arréglalo a mano en este archivo:"), ruta=ruta_borrador63)
     if action == "actualizar":  # pérdida en el formulario: un campo con texto que la vigente no tiene (sólo los campos del formulario, no `papel`/`orden`/`tamanos`)
         for k63 in foto.datos["borrador"]:
             v63 = values.get(k63)
             if k63 not in objetivo.datos["borrador"] and isinstance(v63, str) and not _blank(v63):
-                rotulo63 = DRAFT_LABELS[k63] if k63 in ONE_LINE else next((sp["titulo"][lang] for sp in foto.datos["secciones"] if k63 in (sp.get("prosa"), sp.get("cuadro")) or k63 in (sp.get("hallazgos") or {}).get("campos", ())), k63 if not _CUSTOM_KEY.fullmatch(k63) else "")
+                rotulo63 = T(DRAFT_LABELS[k63]) if k63 in ONE_LINE else next((sp["titulo"][lang] for sp in foto.datos["secciones"] if k63 in (sp.get("prosa"), sp.get("cuadro")) or k63 in (sp.get("hallazgos") or {}).get("campos", ())), k63 if not _CUSTOM_KEY.fullmatch(k63) else "")
                 if not rotulo63:
-                    return answer(422, "La versión actual de esta plantilla no tiene un campo con texto de este borrador. No se guardó nada.")
-                return answer(422, f"La versión actual de esta plantilla no tiene el campo «{rotulo63}», que tiene texto en lo que estás escribiendo. No se guardó nada.")
+                    return answer(422, T("La versión actual de esta plantilla no tiene un campo con texto de este borrador. No se guardó nada."))
+                return answer(422, T("La versión actual de esta plantilla no tiene el campo «{field}», que tiene texto en lo que estás escribiendo. No se guardó nada.", field=rotulo63))
         order_keys63 = section_keys(objetivo.datos)
         order = [k for k in order if k in set(order_keys63)] + [k for k in order_keys63 if k not in set(order)]  # P-4: el orden se rearma con las secciones de la vigente, conservando el orden mostrado
         values["orden"] = order
@@ -1513,30 +1485,31 @@ def post_draft(ctx: Ctx, name: str, body: bytes) -> Response:
                        **({"orden": values["orden"]} if values["orden"] != template_keys else {}), **({"papel": "carta"} if values["papel"] == "carta" else {}),
                        **({"ocultar_artefactos": True} if values["ocultar_artefactos"] else {}), **({"ocultar_logo": True} if values["ocultar_logo"] else {}),
                        **({"idioma": lang} if lang == "es" else {}), PIN_KEY: objetivo.sha256}, ensure_ascii=False).encode()
-    # the choice is written when it differs from the file; «Logo por defecto» with no file is the default, not a choice to store
+    # the choice is written when it differs from the file; «Gekko» with no file is the default, not a choice to store
     write_choice = action in ("guardar", "actualizar") and values["marca"] != picked and not (picked is None and not choice_note and values["marca"] == "")
     if action in ("guardar", "actualizar") and current_seen != seen_brand:
         now = load_brands()[0].get(current_choice or "")
-        return answer(409, "La marca elegida cambió desde que se mostró; no se guardó nada. Marca guardada vigente: " + (now.nombre if now else "Logo por defecto") + ".")
+        return answer(409, T("La marca elegida cambió desde que se mostró; no se guardó nada. Marca guardada vigente: {name}.", name=now.nombre if now else "Gekko"))
     try:
         validate_draft(tipo, data, {**plantillas, tipo: objetivo})
         if action in ("guardar", "actualizar"):
             try:  # spec 063a: la copia se publica antes que el borrador; un 409 anterior (marca, C1, A1) nunca llegó a fijar nada
                 pin_template(objetivo)
             except Refusal:
-                return answer(409, "No se pudo guardar la copia de la plantilla; no se guardó nada. Revisa este archivo:", ruta=str(pinned_path(objetivo.nombre, objetivo.sha256)))
+                return answer(409, T("No se pudo guardar la copia de la plantilla; no se guardó nada. Revisa este archivo:"), ruta=str(pinned_path(objetivo.nombre, objetivo.sha256)))
             save_draft(ctx.root / "engagements" / name, tipo, data, seen, {**plantillas, tipo: objetivo})
     except Refusal as refusal:
         invalid = refusal.kind == "invalid_draft"
-        return answer(422 if invalid else 409, f"{refusal}. No se guardó nada." if invalid else
-                      stale_message(ctx, name, tipo, plantillas, values["tamanos"], values["orden"], values["papel"], values["ocultar_artefactos"], values["ocultar_logo"]) if refusal.kind == "stale" else f"{refusal}. No se guardó nada.")
+        return answer(422 if invalid else 409, T("{why}. No se guardó nada.", why=T(str(refusal))) if invalid else
+                      stale_message(ctx, name, tipo, plantillas, values["tamanos"], values["orden"], values["papel"], values["ocultar_artefactos"], values["ocultar_logo"]) if refusal.kind == "stale" else T("{why}. No se guardó nada.", why=T(str(refusal))))
     if action == "previsualizar":
         return answer(200, "")
     if write_choice:
         try:
             save_brand_choice(ctx.root / "engagements" / name, values["marca"], seen_brand)
         except Refusal as refusal:
-            return answer(409, "El texto se guardó; la marca no: " + ("otra pestaña la cambió." if refusal.kind == "stale" else "el archivo de la marca elegida no es regular; arréglalo a mano.") + " La página muestra lo vigente.", "parcial")
+            return answer(409, T("El texto se guardó; la marca no: otra pestaña la cambió. La página muestra lo vigente.") if refusal.kind == "stale"
+                          else T("El texto se guardó; la marca no: el archivo de la marca elegida no es regular; arréglalo a mano. La página muestra lo vigente."), "parcial")
     return 303, response_headers(ctx) + [("Location", f"/w/{name}/reporte?" + urlencode({"tipo": tipo, "idioma": lang, "vista": view}))], b""
 
 
@@ -1554,55 +1527,54 @@ def gallery_page(ctx: Ctx, name: str) -> Response:
             users.setdefault(shot["sha256"], []).append((line, r.get("id")))
         for comment in by_finding.get(r.get("id"), []) if isinstance(r.get("id"), str) else []:
             for sha in comment.get("images", []):
-                users.setdefault(sha, []).append((line, f"{text(r.get('id'))} · comentario"))
+                users.setdefault(sha, []).append((line, T("{id} · comentario", id=text(r.get('id')))))
     notices = f'<p class="notice" role="alert">{esc(ctx.state_message)}</p>' if ctx.state_message else ""
     can_write = led.database or cut.jsonl_fixture(workspace / "findings.jsonl")
     writable = can_write and not (gallery.error or gallery.bad or led.error)
     if not can_write and not led.error:
-        notices += f'<p class="notice" role="status">{esc(_local_ledger.POSTGRES_REQUIRED)}</p>'
+        notices += f'<p class="notice" role="status">{esc(T(_local_ledger.POSTGRES_REQUIRED))}</p>'
     receipt = f'<input type="hidden" name="solicitud" value="{secrets.token_hex(16)}">' if led.database else ""
     if led.error:
-        notices += f'<p class="notice" role="alert">{esc(led.error)}</p>'
+        notices += f'<p class="notice" role="alert">{esc(T(led.error))}</p>'
     if gallery.error:
-        notices += f'<p class="notice" role="alert">{esc(gallery.error)}. No se puede subir ni borrar.</p>'
+        notices += f'<p class="notice" role="alert">{T("{why}. No se puede subir ni borrar.", why=esc(T(gallery.error)))}</p>'
     if gallery.bad:
-        notices += ('<p class="notice" role="alert">El índice de Adjuntos tiene líneas inválidas ('
-                    + esc(", ".join(f"{n}: {why}" for n, why in gallery.bad[:5])) + '). No se puede subir ni borrar hasta repararlo.</p>')
+        notices += f'<p class="notice" role="alert">{T("El índice de Adjuntos tiene líneas inválidas ({lines}). No se puede subir ni borrar hasta repararlo.", lines=esc(", ".join(f"{n}: {why}" for n, why in gallery.bad[:5])))}</p>'
     upload = (f'<form class="gal-up" method="post" action="/w/{esc(name)}/galeria" enctype="multipart/form-data" data-guard>'
               f'<input type="hidden" name="ficha" value="{ticket(ctx, "galeria", name)}">'
-              f'<label>Subir imágenes (PNG o JPEG)<input type="file" name="archivo" accept="image/png,image/jpeg" multiple required {FILE_LIMITS}></label>'
-              '<button type="submit">Subir</button></form>') if writable else ""
+              f'<label>{T("Subir imágenes (PNG o JPEG)")}<input type="file" name="archivo" accept="image/png,image/jpeg" multiple required {FILE_LIMITS}></label>'
+              f'<button type="submit">{T("Subir")}</button></form>') if writable else ""
     items = []
     for number, entry in enumerate(gallery.live.values(), 1):
         try:
             read_image(workspace, entry)
             shown = shot_img(name, number, entry)
         except Refusal:
-            shown = f'<p class="notice" role="note">imagen ausente o alterada · sha256 registrado <code>{esc(entry.sha256)}</code></p>'
-        used = ("sin uso" if entry.sha256 not in users else "usada por " + ", ".join(
+            shown = f'<p class="notice" role="note">{T("imagen ausente o alterada · sha256 registrado")} <code>{esc(entry.sha256)}</code></p>'
+        used = (T("sin uso") if entry.sha256 not in users else T("usada por") + " " + ", ".join(
             f'<a href="/w/{esc(name)}/f/{line}">{esc(text(fid))}</a>' for line, fid in users[entry.sha256]))
         delete = (f'<form method="post" action="/w/{esc(name)}/galeria/{entry.sha256}.{IMAGE_EXT[entry.mime]}/borrar">'
                   f'<input type="hidden" name="ficha" value="{ticket(ctx, "baja", name, entry.sha256, stamp)}"><input type="hidden" name="huella" value="{stamp}">'
                   f'{receipt}'
-                  '<label><input type="checkbox" name="confirmar" value="1" required> Confirmo borrar esta imagen</label>'
-                  '<button class="button-secondary" type="submit">Borrar</button></form>') if writable else ""
-        items.append(f'<li>{shown}<dl><dt>sha256</dt><dd><code>{entry.sha256}</code></dd><dt>Tipo</dt><dd>{esc(entry.mime)}</dd>'
-                     f'<dt>Tamaño</dt><dd>{entry.bytes / 1024:.1f} KiB</dd><dt>Subida</dt><dd>{esc(entry.added)}</dd></dl>'
-                     f'{"<p>contiene metadatos</p>" if entry.metadata else ""}<p>{used}</p>{delete}</li>')
-    listing = f'<ul class="gal">{"".join(items)}</ul>' if items else '<p class="empty-state">Adjuntos está vacío.</p>'
+                  f'<label><input type="checkbox" name="confirmar" value="1" required> {T("Confirmo borrar esta imagen")}</label>'
+                  f'<button class="button-secondary" type="submit">{T("Borrar")}</button></form>') if writable else ""
+        items.append(f'<li>{shown}<dl><dt>sha256</dt><dd><code>{entry.sha256}</code></dd><dt>{T("Tipo")}</dt><dd>{esc(entry.mime)}</dd>'
+                     f'<dt>{T("Tamaño")}</dt><dd>{entry.bytes / 1024:.1f} KiB</dd><dt>{T("Subida")}</dt><dd>{esc(entry.added)}</dd></dl>'
+                     f'{T("<p>contiene metadatos</p>") if entry.metadata else ""}<p>{used}</p>{delete}</li>')
+    listing = f'<ul class="gal">{"".join(items)}</ul>' if items else f'<p class="empty-state">{T("Adjuntos está vacío.")}</p>'
     count = f' <span class="result-count">{len(gallery.live)}</span>'
     if gallery.error:
         listing = count = ""
-    head_left = (f'<h1>Adjuntos{count}</h1>'
-                 '<p class="top-meta">Imágenes de este workspace; se adjuntan desde «Cambiar estado».</p>')
-    body = f'{notices}<section class="panel" aria-label="Adjuntos">{upload}{listing}</section>'
-    return page(ctx, f"Adjuntos · {name}", [("Workspaces", "/"), (name, f"/w/{name}/"), ("Adjuntos", None)], body,
+    head_left = (f'<h1>{T("Adjuntos")}{count}</h1>'
+                 f'<p class="top-meta">{T("Imágenes de este workspace; se adjuntan desde «Cambiar estado».")}</p>')
+    body = f'{notices}<section class="panel" aria-label="{T("Adjuntos")}">{upload}{listing}</section>'
+    return page(ctx, T("Adjuntos · {name}", name=name), [("Workspaces", "/"), (name, f"/w/{name}/"), (T("Adjuntos"), None)], body,
                 workspace=name, nav="galeria", script=True, head=(head_left, ""))
 
 
 def gallery_refusal(ctx: Ctx, name: str, error: Refusal) -> Response:
     ours = ("invalid_image", "limit", "gallery_state", "stale", "no_confirm", "comments_state", "effects_pending", "request_key_required", "request_key_conflict", "postgresql_required")
-    message = str(error) if error.kind in ours else "No se guardó nada: el ledger no se pudo leer o está dañado."
+    message = T(str(error)) if error.kind in ours else T("No se guardó nada: el ledger no se pudo leer o está dañado.")
     status = 409 if error.kind in ("gallery_state", "stale", "corrupt", "not_unique", "not_regular", "too_large", "comments_state", "effects_pending",
                                     "request_key_required", "request_key_conflict", "postgresql_required") else 422
     return status, *gallery_page(dataclasses.replace(ctx, state_message=message), name)[1:]
@@ -1675,21 +1647,22 @@ BRAND_FIELDS = ("accion", "id", "visto", "ficha", "tipo", "idioma", "nombre", "c
 BRAND_ACTIONS = ("subir", "borrar")
 
 
-ID_HINT = f"PNG o JPG · máx. {IMAGE_MAX_BYTES // 1024} KiB"
+ID_HINT_TEXT = "PNG o JPG · máx. {kib} KiB"
+ID_HINT = ID_HINT_TEXT.format(kib=IMAGE_MAX_BYTES // 1024)
 
 
 def brand_refusal_text(refusal: Refusal) -> str:
     """The plain Spanish of a refused brand write: a closed table by field and reason, never the raw refusal of a deeper layer."""
     text_ = str(refusal)
     if refusal.kind == "invalid_image":
-        return f"El logo debe ser PNG o JPEG de hasta {IMAGE_MAX_BYTES // 1024} KiB y 2048 px por lado."
+        return T("El logo debe ser PNG o JPEG de hasta {kib} KiB y 2048 px por lado.", kib=IMAGE_MAX_BYTES // 1024)
     if text_.startswith("Marca: nombre"):
-        return "El nombre debe tener entre 1 y 120 caracteres, en una sola línea."
+        return T("El nombre debe tener entre 1 y 120 caracteres, en una sola línea.")
     if "falta el archivo del logo" in text_:
-        return "Elige el archivo del logo."
+        return T("Elige el archivo del logo.")
     if "ya tiene" in text_:
-        return f"La biblioteca ya tiene {MARCAS_MAX} logos: borra uno antes."
-    return text_
+        return T("La biblioteca ya tiene {max} logos: borra uno antes.", max=MARCAS_MAX)
+    return T(text_)
 
 
 def identity_panel(ctx: Ctx, name: str, tipo: str, lang: str, choice: str | None, choice_note: str, brands: dict, brand_notices, client_logo, client_seen: str, client_note: str, pending: bool = False, logo_hidden: bool = False) -> str:
@@ -1703,14 +1676,14 @@ def identity_panel(ctx: Ctx, name: str, tipo: str, lang: str, choice: str | None
         f'<input type="hidden" name="tipo" value="{esc(tipo)}"><input type="hidden" name="idioma" value="{esc(lang)}">')
     shown_mark = brands.get(choice or "")
     gone = choice is None or (bool(choice) and shown_mark is None)
-    notes = ('<p class="notice" role="alert">La marca elegida ya no existe o no es válida: la página ' + ('muestra «Sin logo»' if logo_hidden else 'muestra el logo por defecto')
-             + ' y las descargas darán 409 hasta que elijas otra y guardes el borrador.</p>' if gone else "")  # spec 061: with «Sin logo» the page really shows no logo; the 409 warning stays
-    notes += f'<p class="notice" role="alert">{esc(choice_note)}</p>' if choice_note else ""
+    notes = ('<p class="notice" role="alert">' + (T("La marca elegida ya no existe o no es válida: la página muestra «Sin logo» y las descargas darán 409 hasta que elijas otra y guardes el borrador.") if logo_hidden
+             else T("La marca elegida ya no existe o no es válida: la página muestra la marca de Gekko y las descargas darán 409 hasta que elijas otra y guardes el borrador.")) + '</p>' if gone else "")  # spec 061: with «Sin logo» the page really shows no logo; the 409 warning stays
+    notes += f'<p class="notice" role="alert">{esc(T(choice_note))}</p>' if choice_note else ""
     notes += f'<p class="notice" role="alert">{esc(ctx.state_message)}</p>' if ctx.state_message and block == "emisor" else ""
     library = "".join(f'<p class="notice" role="alert">{esc(note)}</p>' for note in brand_notices)  # spec 029 D9: not a block, so inside «Cambiar»: it opens nothing
     delete = lambda ident, sha: (f'<form class="id-del" method="post" action="{action}" enctype="multipart/form-data" data-guard>{hidden("borrar", ident, sha)}'
-                                 '<label><input type="checkbox" name="confirmar" value="1" required> Sí, borrar</label>'
-                                 f'<button class="button-secondary" type="submit">{ico("trash")}Borrar</button></form>')
+                                 f'<label><input type="checkbox" name="confirmar" value="1" required> {T("Sí, borrar")}</label>'
+                                 f'<button class="button-secondary" type="submit">{ico("trash")}{T("Borrar")}</button></form>')
     broken = [(ident, sha) for ident in dict.fromkeys(re.findall(r"La marca ([0-9a-f]{16}) no es válida", " ".join(brand_notices))) if ident not in brands
               for sha in [brand_file_sha(ident)] if sha]  # a readable broken file takes a slot of the cap: it can be deleted from here
     # one click = a preview with that brand: a button of #borrador (form=), the same pattern as «Vista previa»
@@ -1718,46 +1691,46 @@ def identity_panel(ctx: Ctx, name: str, tipo: str, lang: str, choice: str | None
     listing = "".join(f'<li class="id-item">{pick(ident, " aria-pressed=" + chr(34) + str(ident == choice).lower() + chr(34))}'
                       f'<img class="dmarca" src="data:{mark.mime};base64,{base64.b64encode(mark.limpio).decode()}" alt=""><span>{esc(mark.nombre)}</span></button>{delete(ident, mark.sha256)}</li>'
                       for ident, mark in brands.items())
-    listing += "".join(f'<li class="id-item"><code>{ident}</code> (archivo no válido){delete(ident, sha)}</li>' for ident, sha in broken)
-    box = ('<span class="id-empty">Sin logo</span>' if logo_hidden else  # spec 061: the slot previews what the report will carry — the same words as the client's empty slot
+    listing += "".join(f'<li class="id-item"><code>{ident}</code> {T("(archivo no válido)")}{delete(ident, sha)}</li>' for ident, sha in broken)
+    box = (f'<span class="id-empty">{T("Sin logo")}</span>' if logo_hidden else  # spec 061: the slot previews what the report will carry — the same words as the client's empty slot
            f'<img class="dmarca" src="data:{shown_mark.mime};base64,{base64.b64encode(shown_mark.limpio).decode()}" alt="{esc(shown_mark.nombre)}">' if shown_mark
            else f'<span class="dlogo" role="img" aria-label="{BRAND_LINE}"></span>')
     mine = block == "emisor"
     upload = (f'<form class="id-up" method="post" action="{action}" enctype="multipart/form-data" data-guard>{hidden("subir", "", "ninguno")}'
-              f'<label>Nombre<input type="text" name="nombre" maxlength="120" required value="{esc(state.get("nombre", "")) if mine else ""}"></label>'
+              f'<label>{T("Nombre")}<input type="text" name="nombre" maxlength="120" required value="{esc(state.get("nombre", "")) if mine else ""}"></label>'
               f'<label>Logo<input type="file" name="archivo" accept="image/png,image/jpeg" required data-max-archivos="1" data-max-bytes="{IMAGE_MAX_BYTES}"></label>'
-              '<button type="submit">Subir otro logo</button></form>')
-    issuer = (f'<div class="id-slot" id="id-emisor"><h3>Logo del emisor <span>(opcional)</span></h3><div class="id-row"><div class="id-box">{box}</div>'
-              f'<div class="id-actions"><details class="id-change"{" open" if mine else ""}><summary>{ico("pencil")}Cambiar</summary>'
+              f'<button type="submit">{T("Subir otro logo")}</button></form>')
+    issuer = (f'<div class="id-slot" id="id-emisor"><h3>{T("Logo del emisor <span>(opcional)</span>")}</h3><div class="id-row"><div class="id-box">{box}</div>'
+              f'<div class="id-actions"><details class="id-change"{" open" if mine else ""}><summary>{ico("pencil")}{T("Cambiar")}</summary>'
               f'<ul class="id-list">{listing}</ul>{library}{upload}</details>'
-              + (pick("", ' class="button-secondary"') + ico("trash") + "Quitar</button>" if choice != "" else "")
-              + (f'<button form="borrador" type="submit" name="usar_logo" value="mostrar" formaction="/w/{esc(name)}/reporte/borrador#vista-previa" class="button-secondary" aria-pressed="true">{ico("eye")}Mostrar logo</button>' if logo_hidden else
-                 f'<button form="borrador" type="submit" name="usar_logo" value="ocultar" formaction="/w/{esc(name)}/reporte/borrador#vista-previa" class="button-secondary" aria-pressed="false">{ico("image")}Sin logo</button>')  # spec 061: one toggle button, the #borrador pattern, existing classes, 0 new CSS/JS
+              + (pick("", ' class="button-secondary"') + ico("trash") + T("Quitar") + "</button>" if choice != "" else "")
+              + (f'<button form="borrador" type="submit" name="usar_logo" value="mostrar" formaction="/w/{esc(name)}/reporte/borrador#vista-previa" class="button-secondary" aria-pressed="true">{ico("eye")}{T("Mostrar logo")}</button>' if logo_hidden else
+                 f'<button form="borrador" type="submit" name="usar_logo" value="ocultar" formaction="/w/{esc(name)}/reporte/borrador#vista-previa" class="button-secondary" aria-pressed="false">{ico("image")}{T("Sin logo")}</button>')  # spec 061: one toggle button, the #borrador pattern, existing classes, 0 new CSS/JS
               # a click only previews: the confirmation sits next to the logo, it is «Guardar borrador» (the choice is saved with the draft, D6)
-              + ('<p class="id-pending">Marca sin guardar.</p><button form="borrador" type="submit" name="accion" value="guardar">Confirmar marca</button>' if pending else "")
-              + f'</div></div><p class="id-hint">{ID_HINT}</p><p class="id-hint">Reutilizable en otros reportes.</p>{notes}</div>')
+              + (f'<p class="id-pending">{T("Marca sin guardar.")}</p><button form="borrador" type="submit" name="accion" value="guardar">{T("Confirmar marca")}</button>' if pending else "")
+              + f'</div></div><p class="id-hint">{T(ID_HINT_TEXT, kib=IMAGE_MAX_BYTES // 1024)}</p><p class="id-hint">{T("Reutilizable en otros reportes.")}</p>{notes}</div>')
     # the client's slot: the forms of spec 027 T5 (ticket bound to the action, the workspace and the file seen)
     caction = f'/w/{esc(name)}/reporte/logo-cliente'
     chidden = lambda accion: (f'<input type="hidden" name="accion" value="{accion}"><input type="hidden" name="tipo" value="{esc(tipo)}"><input type="hidden" name="idioma" value="{esc(lang)}">'
                               f'<input type="hidden" name="visto" value="{client_seen}"><input type="hidden" name="ficha" value="{ticket(ctx, "logo-cliente", accion, name, client_seen)}">')
-    cnotes = "".join(f'<p class="notice" role="alert">{esc(text_)}</p>' for text_ in ((ctx.state_message if block == "cliente" else ""), client_note) if text_)
+    cnotes = "".join(f'<p class="notice" role="alert">{esc(text_)}</p>' for text_ in ((ctx.state_message if block == "cliente" else ""), T(client_note)) if text_)
     has_client = bool(client_logo or client_note)
-    cfile = (f'Logo (PNG o JPEG, hasta {IMAGE_MAX_BYTES // 1024} KiB)<input type="file" name="archivo" accept="image/png,image/jpeg" required data-max-archivos="1" data-max-bytes="{IMAGE_MAX_BYTES}">')
+    cfile = (T("Logo (PNG o JPEG, hasta {kib} KiB)", kib=IMAGE_MAX_BYTES // 1024) + f'<input type="file" name="archivo" accept="image/png,image/jpeg" required data-max-archivos="1" data-max-bytes="{IMAGE_MAX_BYTES}">')
     cupload = (f'<form class="id-up" method="post" action="{caction}" enctype="multipart/form-data" data-guard>'
-               + (f'<label>{cfile}</label>' if has_client else f'<label class="id-box id-elegir" for="logo-cliente-archivo">{ico("image")}Elegir imagen</label>'
+               + (f'<label>{cfile}</label>' if has_client else f'<label class="id-box id-elegir" for="logo-cliente-archivo">{ico("image")}{T("Elegir imagen")}</label>'
                   f'<input type="file" name="archivo" id="logo-cliente-archivo" class="id-file" accept="image/png,image/jpeg" required data-max-archivos="1" data-max-bytes="{IMAGE_MAX_BYTES}">')
-               + f'{chidden("subir")}<button type="submit">{"Cambiar logo" if has_client else "Subir logo"}</button></form>')
-    cremove = (f'<form method="post" action="{caction}" enctype="multipart/form-data" data-guard>{chidden("quitar")}<button class="button-secondary" type="submit">{ico("trash")}Quitar</button></form>'
+               + f'{chidden("subir")}<button type="submit">{T("Cambiar logo") if has_client else T("Subir logo")}</button></form>')
+    cremove = (f'<form method="post" action="{caction}" enctype="multipart/form-data" data-guard>{chidden("quitar")}<button class="button-secondary" type="submit">{ico("trash")}{T("Quitar")}</button></form>'
                if client_seen != "ninguno" else "")
-    cbox = (f'<img class="dcliente" src="data:{client_logo.mime};base64,{base64.b64encode(client_logo.limpio).decode()}" alt="Logo del cliente">' if client_logo
-            else '<span class="id-empty">Sin logo</span>')  # only beside a refused file (client_note): with none the slot is the dashed «Elegir imagen» box itself (D20)
-    fold = f'<details class="id-change"{" open" if block == "cliente" else ""}><summary>{ico("pencil")}Cambiar</summary>{cupload}</details>'
-    client = (f'<div class="id-slot" id="id-cliente"><h3>Logo del cliente <span>(opcional)</span></h3><div class="id-row">'
+    cbox = (f'<img class="dcliente" src="data:{client_logo.mime};base64,{base64.b64encode(client_logo.limpio).decode()}" alt="{T("Logo del cliente")}">' if client_logo
+            else f'<span class="id-empty">{T("Sin logo")}</span>')  # only beside a refused file (client_note): with none the slot is the dashed «Elegir imagen» box itself (D20)
+    fold = f'<details class="id-change"{" open" if block == "cliente" else ""}><summary>{ico("pencil")}{T("Cambiar")}</summary>{cupload}</details>'
+    client = (f'<div class="id-slot" id="id-cliente"><h3>{T("Logo del cliente <span>(opcional)</span>")}</h3><div class="id-row">'
               + (f'<div class="id-box">{cbox}</div><div class="id-actions">{fold}{cremove}</div>' if has_client else cupload) + '</div>'
-              f'<p class="id-hint">{ID_HINT}</p><p class="id-hint">Exclusivo de {esc(name)}.</p>{cnotes}</div>')
-    # spec 029 D9: fixed words (the default logo is a logo too); «Revisar» and the panel open only on what blocks or refused
-    words = "Revisar" if notes or cnotes else (("Sin logo" if logo_hidden else "Marca propia" if shown_mark else "Logo por defecto") + (" + cliente" if client_logo else ""))  # spec 061: the chip reflects «Sin logo»
-    return bloque("identidad-p", "image", "Identidad del reporte", words, f'<div class="identidad" id="identidad"><div class="id-grid">{issuer}{client}</div></div>',
+              f'<p class="id-hint">{T(ID_HINT_TEXT, kib=IMAGE_MAX_BYTES // 1024)}</p><p class="id-hint">{T("Exclusivo de {name}.", name=esc(name))}</p>{cnotes}</div>')
+    # spec 029 D9: fixed words (Gekko's own logo is a logo too); «Revisar» and the panel open only on what blocks or refused
+    words = T("Revisar") if notes or cnotes else ((T("Sin logo") if logo_hidden else T("Marca propia") if shown_mark else "Gekko") + (T(" + cliente") if client_logo else ""))  # spec 061: the chip reflects «Sin logo»
+    return bloque("identidad-p", "image", T("Identidad del reporte"), words, f'<div class="identidad" id="identidad"><div class="id-grid">{issuer}{client}</div></div>',
                   bool(notes or cnotes or pending))
 
 
@@ -1789,20 +1762,21 @@ def post_marca(ctx: Ctx, name: str, body: bytes, content_type: str) -> Response:
 
     unknown, repeated = sorted(set(form) - set(BRAND_FIELDS)), sorted(k for k, v in form.items() if len(v) > 1)
     brands, notices = load_brands()
-    again = " Vuelve a elegir el archivo del logo." if files else ""  # the browser dropped the file of any refused upload
+    again = T(" Vuelve a elegir el archivo del logo.") if files else ""  # the browser dropped the file of any refused upload
     if unknown or repeated:
-        return refuse(422, f"Campo {'desconocido' if unknown else 'repetido'}: {(unknown or repeated)[0][:40]}. No se guardó nada.{again}")
+        field = (unknown or repeated)[0][:40]
+        return refuse(422, (T("Campo desconocido: {field}. No se guardó nada.", field=field) if unknown else T("Campo repetido: {field}. No se guardó nada.", field=field)) + again)
     if len(files) > 1 or (accion == "borrar" and files) or (accion == "subir" and not files):
-        return refuse(422, "Elige un solo archivo de logo (ninguno al borrar). No se guardó nada.")
+        return refuse(422, T("Elige un solo archivo de logo (ninguno al borrar). No se guardó nada."))
     if accion == "subir":
         if ident or seen != "ninguno":
-            return refuse(422, "Marca: subir no lleva identificador. No se guardó nada.")
+            return refuse(422, T("Marca: subir no lleva identificador. No se guardó nada."))
     elif not MARCA_ID.fullmatch(ident) or not (seen == "ninguno" or SHA_RE.fullmatch(seen)):
-        return refuse(422, "Marca: identificador: no tiene la forma del módulo. No se guardó nada.")
+        return refuse(422, T("Marca: identificador: no tiene la forma del módulo. No se guardó nada."))
     elif seen == "ninguno" and ident not in brands and not any(ident in note for note in notices):
-        return refuse(422, "Marca: identificador: la marca no existe. No se guardó nada.")
+        return refuse(422, T("Marca: identificador: la marca no existe. No se guardó nada."))
     if accion == "borrar" and form.get("confirmar") != ["1"]:
-        return refuse(422, "Marca la casilla de confirmación para borrar. No se borró nada.")
+        return refuse(422, T("Marca la casilla de confirmación para borrar. No se borró nada."))
     try:
         if accion == "borrar":
             save_brand(None, ident, None, None, seen)
@@ -1810,10 +1784,10 @@ def post_marca(ctx: Ctx, name: str, body: bytes, content_type: str) -> Response:
             save_brand(None, None, {"nombre": form.get("nombre", [""])[0]}, files[0], seen)
     except Refusal as refusal:
         invalid = refusal.kind in ("invalid_brand", "invalid_image")
-        nothing = "No se borró nada." if accion == "borrar" else "No se guardó nada."
-        why = (brand_refusal_text(refusal) if invalid else "Otra pestaña cambió o borró este logo." if refusal.kind == "stale"
-               else "La biblioteca de logos tiene un enlace o un archivo que no es regular; arréglalo a mano.")  # a closed table: never the raw refusal (it can carry a path)
-        return refuse(422 if invalid else 409, f"{why} {nothing}{again}" + ("" if invalid else " La lista de logos muestra lo vigente."))
+        nothing = T("No se borró nada.") if accion == "borrar" else T("No se guardó nada.")
+        why = (brand_refusal_text(refusal) if invalid else T("Otra pestaña cambió o borró este logo.") if refusal.kind == "stale"
+               else T("La biblioteca de logos tiene un enlace o un archivo que no es regular; arréglalo a mano."))  # a closed table: never the raw refusal (it can carry a path)
+        return refuse(422 if invalid else 409, f"{why} {nothing}{again}" + ("" if invalid else T(" La lista de logos muestra lo vigente.")))
     return 303, response_headers(ctx) + [("Location", f"/w/{name}/reporte?{query}")], b""
 
 
@@ -1845,15 +1819,16 @@ def post_logo_cliente(ctx: Ctx, name: str, body: bytes, content_type: str) -> Re
 
     unknown, repeated = sorted(set(form) - set(LOGO_FIELDS)), sorted(k for k, v in form.items() if len(v) > 1)
     if unknown or repeated:
-        return refuse(422, f"Campo {'desconocido' if unknown else 'repetido'}: {(unknown or repeated)[0][:40]}. No se guardó nada.")
+        field = (unknown or repeated)[0][:40]
+        return refuse(422, T("Campo desconocido: {field}. No se guardó nada.", field=field) if unknown else T("Campo repetido: {field}. No se guardó nada.", field=field))
     if not (seen == "ninguno" or SHA_RE.fullmatch(seen)):
-        return refuse(422, "Logo del cliente: la huella no tiene la forma del módulo. No se guardó nada.")
+        return refuse(422, T("Logo del cliente: la huella no tiene la forma del módulo. No se guardó nada."))
     if len(files) != (1 if accion == "subir" else 0):
-        return refuse(422, "Elige un solo archivo de logo. No se guardó nada." if accion == "subir" else "Quitar el logo no lleva archivo. No se guardó nada.")
+        return refuse(422, T("Elige un solo archivo de logo. No se guardó nada.") if accion == "subir" else T("Quitar el logo no lleva archivo. No se guardó nada."))
     try:
         save_client_logo(ctx.root / "engagements" / name, files[0] if files else None, seen)
     except Refusal as refusal:
         invalid = refusal.kind == "invalid_image"
-        return refuse(422 if invalid else 409, f"Logo del cliente: {refusal}. No se guardó nada." + (" Vuelve a elegir el archivo." if files else "")
-                      + ("" if invalid else " La página muestra lo vigente."))
+        return refuse(422 if invalid else 409, T("Logo del cliente: {why}. No se guardó nada.", why=T(str(refusal))) + (T(" Vuelve a elegir el archivo.") if files else "")
+                      + ("" if invalid else T(" La página muestra lo vigente.")))
     return 303, response_headers(ctx) + [("Location", f"/w/{name}/reporte?{query}")], b""

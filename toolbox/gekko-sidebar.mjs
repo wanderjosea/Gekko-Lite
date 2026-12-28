@@ -6,7 +6,7 @@
 import { readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
-  parsePanelState, renderRail, resolveTheme, parseMouse, toggleAt, handleKey, parseUi, serializeUi, STALE_MS,
+  parsePanelState, renderRail, resolveTheme, parseMouse, toggleAt, handleKey, parseUi, serializeUi, STALE_MS, setLanguage, t,
 } from "./gekko-panel.ts";
 
 const PATH = process.env.GEKKO_PANEL_STATE || ".gekko-state/panel.json";
@@ -37,17 +37,17 @@ function draw() {
   const raw = rd(PATH);
   if (raw !== null) {
     const p = parsePanelState(raw);
-    if (p.ok) { good = p.state; bad = false; } else bad = true;
+    if (p.ok) { good = p.state; bad = false; setLanguage(good.prefs?.language ?? "Español"); } else bad = true;
   }
   const cols = process.stdout.columns || 36, rows = process.stdout.rows || 24;
   let lines;
   if (!good) {
-    lines = [raw === null ? "esperando al guard…" : "estado inválido"];
+    lines = [raw === null ? t("esperando al guard…") : t("estado inválido")];
     hits = [];
   } else {
     const r = renderRail(good, cols, bad ? rows - 1 : rows, resolveTheme(good), ui, Date.now(), STALE);
     lines = r.lines; hits = r.hits;
-    if (bad) lines.push("! último estado válido (archivo ilegible)".slice(0, cols)); // sin recortar envuelve y desplaza el rail
+    if (bad) lines.push(t("! último estado válido (archivo ilegible)").slice(0, cols)); // sin recortar envuelve y desplaza el rail
   }
   const dims = cols + "x" + rows;
   const frame = dims + "\n" + lines.join("\n");

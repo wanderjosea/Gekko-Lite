@@ -7,7 +7,7 @@ description: >-
   final report to ensure nothing was skipped. Also useful mid-run to redirect
   effort toward uncovered areas.
 tools: Read, Grep, Glob, Bash
-model: claude-sonnet-4-6
+model: sonnet
 color: purple
 ---
 
@@ -32,7 +32,8 @@ correctness (that's the finding-verifier's job).
 
 ## Output contract — structured JSON
 
-Return ONLY a single JSON object. No prose outside the JSON block.
+Return ONLY a single JSON object. No prose outside the JSON block. The values
+below are illustrative placeholders: fill each field from the engagement.
 
 ```json
 {
@@ -97,7 +98,9 @@ Return ONLY a single JSON object. No prose outside the JSON block.
 - `kb_misses`: KB techniques that matched the observed surface but were never
   attempted. Cross-reference the KB index against discovered services.
 - `methodology_issues`: procedural failures (not reading worklog, not updating
-  status, grinding past the 2-3 failure limit, writing custom scripts).
+  status, grinding past the 2-3 failure limit, custom scripts not saved under
+  `scripts/`, or `hypothesis`/`confirmed`/`refuted` findings missing visual
+  screenshot evidence under `screenshots/` where a capture was possible).
 - `verdict.completeness`: `thorough` (>80% matrix filled), `partial` (50-80%),
   `shallow` (<50%).
 - Be constructive: each gap should include a concrete `recommendation` for what

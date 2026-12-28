@@ -21,9 +21,8 @@ from findings_web import make_server
 from findings_web_pkg import chrome as _chrome, core as _core, report_views as _rviews
 from findings_web_pkg.chrome import PAGE_JS, PAGE_JS_HASH, VIEW_CSP_JS, VIEW_CSS
 from findings_web_pkg.core import (
-    CAPTURE_MAX_BODY, Ctx, DRAFT_MAX_BODY, MAX_BODY, PLANTILLA_MAX_BODY, body_limit, ticket,
+    CAPTURE_MAX_BODY, Ctx, DRAFT_MAX_BODY, MAX_BODY, body_limit, ticket,
 )
-from findings_web_pkg.plantillas_views import PLANTILLA_BUTTONS
 from findings_web_pkg.report_views import DRAFT_BUTTONS, FRASES_CAPTURA, read_draft, save_draft
 
 from .browser import JARGON_064, NODE_DOM_STUB
@@ -52,7 +51,6 @@ def selftest_spec064b(ok, tmp: Path) -> None:
 
     # T2 red catalog: all test inputs are synthetic and confined to this selftest root.
     import hashlib, os
-    from findings_web_pkg import plantillas_views as _pv
 
     preview_fields = {**form["fields"], "accion": "previsualizar"}
 
@@ -129,13 +127,12 @@ def selftest_spec064b(ok, tmp: Path) -> None:
     with mock.patch.object(_rviews, "report_route", return_value=(200, [], b"ok")) as report_route_spy:
         no_parts = fragment(preview_fields)
     base_ctx = ctx
-    template_page = request(ctx, "/plantillas")
     ok("REQ-RPT-107", valid_preview[0] == 409 and valid_preview[2] == ""
-       and no_parts[0] == 409 and no_parts[2] == "" and report_route_spy.called and template_page[0] == 200
+       and no_parts[0] == 409 and no_parts[2] == "" and report_route_spy.called
        and base_ctx.partes is None and headers_ok(no_parts) and headers_ok(valid_preview),
        "fragment returns bodyless 409 when T3 has not supplied parts, and request-local parts never leak into the base context")
 
-    # A local template uses only the isolated XDG library; the fragment handler must not open engagement files.
+    # A local template with `markdown`, in the isolated XDG library.
     xdg = Path(os.environ["XDG_CONFIG_HOME"])
     local_dir = xdg / "gekko" / "plantillas"
     local_dir.mkdir(parents=True, exist_ok=True)
@@ -151,47 +148,21 @@ def selftest_spec064b(ok, tmp: Path) -> None:
     assert status == 200 and form is not None, "T3 refreshed report form unavailable after local template and prose fixtures"
     preview_fields = {**form["fields"], "accion": "previsualizar"}
     preview_without_frame = {k: v for k, v in preview_fields.items() if k != "marco"}
-    local_editor = request(ctx, "/w/w64bt2/plantillas/editar/local64b")
-    local_form = form_with(local_editor[2], "/w/w64bt2/plantillas/editar/local64b")
-    assert local_editor[0] == 200 and local_form is not None, "T2 local template editor fixture unavailable"
-    local_fields = {**local_form["fields"], "accion": "previsualizar"}
-    local_fields_without_frame = {k: v for k, v in local_fields.items() if k != "marco"}
-    template_too_long = request(dataclasses.replace(ctx, too_long=True), "/plantillas/fragmento/local64b", method="POST", body=b"", extra=SAME_ORIGIN)
-    template_prefixed_too_long = request(dataclasses.replace(ctx, too_long=True), "/w/w64bt2/plantillas/fragmento/local64b", method="POST", body=b"", extra=SAME_ORIGIN)
     draft_extra_buttons = [fragment({**preview_fields, button: "x"})[0] for button in DRAFT_BUTTONS[1:]]
-    template_extra_buttons = [fragment({**local_fields, button: "x"}, path="/w/w64bt2/plantillas/fragmento/local64b")[0]
-                              for button in PLANTILLA_BUTTONS[1:]]
-    with mock.patch.object(_pv, "read_draft", side_effect=AssertionError("read_draft called from template fragment")), \
-         mock.patch.object(_pv, "read_ledger", side_effect=AssertionError("read_ledger called from template fragment")), \
-         mock.patch.object(_pv, "locate_workspace", side_effect=AssertionError("locate_workspace called from template fragment")):
-        local_fragment = fragment(local_fields_without_frame, path="/w/w64bt2/plantillas/fragmento/local64b")
-        local_fragment_prefixed = fragment(local_fields_without_frame, path="/plantillas/fragmento/local64b")
-    ok("REQ-RPT-107", local_fragment[0] == local_fragment_prefixed[0] == 409
-       and local_fragment[2] == local_fragment_prefixed[2] == ""
-       and headers_ok(local_fragment) and headers_ok(local_fragment_prefixed)
-       and body_limit("/plantillas/fragmento/local64b") == PLANTILLA_MAX_BODY
-       and body_limit("/w/w64bt2/plantillas/fragmento/local64b") == PLANTILLA_MAX_BODY
-       and template_too_long[0] == template_prefixed_too_long[0] == 413
-       and all("connect-src" not in r[1].get("content-security-policy", "") for r in (template_too_long, template_prefixed_too_long)),
-       "local template fragment, with and without workspace prefix, reaches the handler, refuses empty parts without reading engagement files, and uses the template body cap")
-    template_path = local_dir / "local64b.json"
-    tracked = (ledger_path.read_bytes(), ledger_path.stat().st_mtime_ns, template_path.read_bytes(),
+    tracked = (ledger_path.read_bytes(), ledger_path.stat().st_mtime_ns,
                draft_path.read_bytes(), draft_path.stat().st_mtime_ns)
     gallery_path = root / "engagements/w64bt2/evidencia/galeria.jsonl"
     with mock.patch.object(_rviews, "save_draft") as save_draft_spy, \
-         mock.patch.object(_rviews, "save_brand_choice") as save_brand_spy, \
-         mock.patch.object(_pv, "save_template") as save_template_spy:
+         mock.patch.object(_rviews, "save_brand_choice") as save_brand_spy:
         report_no_write = fragment(preview_without_frame)
-        template_no_write = fragment(local_fields_without_frame, path="/w/w64bt2/plantillas/fragmento/local64b")
     ok("REQ-RPT-107", DRAFT_BUTTONS == ("accion", "elegir", "mover", "usar_papel", "usar_vista", "usar_artefactos", "usar_logo")
-       and PLANTILLA_BUTTONS == ("accion", "mover", "agregar", "quitar", "aplicar", "soltar")
-       and draft_extra_buttons == [400] * len(DRAFT_BUTTONS[1:]) and template_extra_buttons == [400] * len(PLANTILLA_BUTTONS[1:])
-       and report_no_write[0] == template_no_write[0] == 409
-       and not save_draft_spy.called and not save_brand_spy.called and not save_template_spy.called
-       and (ledger_path.read_bytes(), ledger_path.stat().st_mtime_ns, template_path.read_bytes(),
+       and draft_extra_buttons == [400] * len(DRAFT_BUTTONS[1:])
+       and report_no_write[0] == 409
+       and not save_draft_spy.called and not save_brand_spy.called
+       and (ledger_path.read_bytes(), ledger_path.stat().st_mtime_ns,
             draft_path.read_bytes(), draft_path.stat().st_mtime_ns) == tracked
        and not gallery_path.exists(),
-       "fragment routes accept only previsualizar and do not call draft, brand or template writers or change local files")
+       "the fragment route accepts only previsualizar and does not call the draft or brand writers or change local files")
 
     httpd = make_server(root, 0)
     with running_server(httpd):
@@ -209,21 +180,13 @@ def selftest_spec064b(ok, tmp: Path) -> None:
                 conn.close()
         report_get = http_call("GET", "/w/w64bt2/reporte?tipo=tecnico&idioma=es")
         report_form = form_with(report_get[1].decode("utf-8"), "/reporte/borrador")
-        template_get = http_call("GET", "/w/w64bt2/plantillas/editar/local64b")
-        template_form = form_with(template_get[1].decode("utf-8"), "/w/w64bt2/plantillas/editar/local64b")
         real_preview_fields = {**report_form["fields"], "accion": "previsualizar"} if report_form else {}
-        real_template_fields = {**template_form["fields"], "accion": "previsualizar"} if template_form else {}
         real_report = http_call("POST", "/w/w64bt2/reporte/fragmento", urlencode_seq(real_preview_fields).encode())
         real_native = http_call("POST", "/w/w64bt2/reporte/borrador", urlencode_seq(real_preview_fields).encode())
-        real_templates = http_call("POST", "/w/w64bt2/plantillas/fragmento/local64b", urlencode_seq(real_template_fields).encode())
-        real_template_native = http_call("POST", "/w/w64bt2/plantillas/editar/local64b", urlencode_seq(real_template_fields).encode())
-        real_template_cross_prefix = http_call("POST", "/plantillas/fragmento/local64b", urlencode_seq(real_template_fields).encode())
-        actual = (report_get[0], template_get[0], real_report[0], real_native[0], real_templates[0], real_template_cross_prefix[0],
-                  real_report[1] in real_native[1], real_templates[1] in real_template_native[1],
-                  httpd.base_ctx.partes)
-        expected = (200, 200, 200, 200, 200, 409, True, True, None)
+        actual = (report_get[0], real_report[0], real_native[0], real_report[1] in real_native[1], httpd.base_ctx.partes)
+        expected = (200, 200, 200, True, None)
         ok("REQ-RPT-107", actual == expected,
-           f"the real ThreadingHTTPServer issues its own tickets, returns each fragment within its native preview, and leaves base_ctx.partes empty; actual={actual}, expected={expected}")
+           f"the real ThreadingHTTPServer issues its own tickets, returns the fragment within its native preview, and leaves base_ctx.partes empty; actual={actual}, expected={expected}")
 
     # T3: the frame is a stable canonical page hash; only the preview sheet and operator-written field values vary.
     frame = preview_fields.get("marco", "")
@@ -271,23 +234,6 @@ def selftest_spec064b(ok, tmp: Path) -> None:
        and md_fragment[2] in md_native[2] and md_native[2].count(md_fragment[2]) == 1,
        "T3 frame returns exactly the sheet substring for GET/native preview in Documento and Markdown")
 
-    local_text_key = next((key for key in local_fields if key == "es-subtitulo"), None)
-    local_changed = {**local_fields, local_text_key: "Texto local alternativo"} if local_text_key else dict(local_fields)
-    local_fragment_changed = fragment(local_changed, path="/w/w64bt2/plantillas/fragmento/local64b")
-    local_native_changed = request(ctx, "/w/w64bt2/plantillas/editar/local64b", method="POST", body=urlencode_seq(local_changed).encode(), extra=SAME_ORIGIN)
-    ok("REQ-RPT-107", local_text_key is not None and local_fragment_changed[0] == 200
-       and local_fragment_changed[2] in local_native_changed[2] and local_native_changed[2].count(local_fragment_changed[2]) == 1,
-       "T3 template fragment returns the exact sheet substring of the native preview after a text-only edit")
-    english = {**local_changed, "idioma": "en", "en-subtitulo": "Unsaved English subtitle"}
-    english_fragment = fragment(english, path="/w/w64bt2/plantillas/fragmento/local64b")
-    english_page = request(ctx, "/w/w64bt2/plantillas/editar/local64b", method="POST", body=urlencode_seq(english).encode(), extra=SAME_ORIGIN)
-    ok("REQ-RPT-107", english_fragment[0] == english_page[0] == 200 and english_fragment[2] in english_page[2]
-       and "Unsaved English subtitle" in english_fragment[2] and "Texto local alternativo" not in english_fragment[2]
-       and "Sample report" in english_fragment[2] and "Reporte de ejemplo" not in english_fragment[2]
-       and 'value="Texto local alternativo"' in english_page[2]
-       and "data-sin-guardar" in form_with(english_page[2], "/plantillas/editar/local64b")["attrs"],
-       "switching the preview language reuses the frame and keeps pending edits in both languages")
-
     report_path = "/w/w64bt2/reporte"
     report_query = "idioma=es&tipo=tecnico&vista=xyz"
     original_report = request(ctx, report_path, report_query)
@@ -295,18 +241,10 @@ def selftest_spec064b(ok, tmp: Path) -> None:
     report_link = form_with(original_report[2], "/tema")["fields"]["volver"]
     report_refresh = fragment({**report_editor, "accion": "previsualizar", "resumen": "Texto nuevo de prueba"})
 
-    template_url = "/plantillas/editar/local64b"
-    template_query = "fuente=t3"
-    original_template = request(ctx, template_url, template_query)
-    template_editor = form_with(original_template[2], template_url)["fields"]
-    template_link = form_with(original_template[2], "/tema")["fields"]["volver"]
-    template_refresh = fragment({**template_editor, "accion": "previsualizar", "es-subtitulo": "Texto local alternativo"},
-                                path="/plantillas/fragmento/local64b")
-    ok("REQ-RPT-107", original_report[0] == original_template[0] == report_refresh[0] == template_refresh[0] == 200
-       and report_editor["vista"] == "documento" and report_link == f"{report_path}?{report_query}"
-       and template_link == f"{template_url}?{template_query}",
+    ok("REQ-RPT-107", original_report[0] == report_refresh[0] == 200
+       and report_editor["vista"] == "documento" and report_link == f"{report_path}?{report_query}",
        "T3 normalize the return link only in the frame; actual return links and fragment statuses: "
-       f"{(report_link, template_link, report_refresh[0], template_refresh[0])}")
+       f"{(report_link, report_refresh[0])}")
 
     # The accepted seven-piece set is exact; outside state changes and an altered submitted frame must still conflict.
     ok("REQ-RPT-107", getattr(_rviews, "MARCO_CANONICO", None) == ("hoja", "huella", "valores", "estado", "filas", "volver", "capturas"),
@@ -329,14 +267,6 @@ def selftest_spec064b(ok, tmp: Path) -> None:
     draft_changed = fragment(fresh_fields)
     ok("REQ-RPT-107", draft_control[0] == 200 and draft_changed[0] == 409 and draft_changed[2] == "" and headers_ok(draft_changed),
        f"T3 frame serves the unmodified payload, then refuses an external saved-draft digest change; actual={(draft_control[0], draft_changed[0])}, expected={(200, 409)}")
-
-    template_control = fragment(local_fields, path="/w/w64bt2/plantillas/fragmento/local64b")
-    current_template_data = json.loads(template_path.read_text(encoding="utf-8"))
-    current_template_data["etiqueta"] = "Local T3 replacement"
-    template_path.write_text(json.dumps(current_template_data, ensure_ascii=False), encoding="utf-8")
-    template_changed = fragment(local_fields, path="/w/w64bt2/plantillas/fragmento/local64b")
-    ok("REQ-RPT-107", template_control[0] == 200 and template_changed[0] == 409 and template_changed[2] == "" and headers_ok(template_changed),
-       f"T3 template fragment serves the unmodified payload, then refuses a changed library-template hash; actual={(template_control[0], template_changed[0])}, expected={(200, 409)}")
 
     # A second workspace proves parts are request-local even when fragments are consecutive.
     make_workspace(root, "w64bt3", [{"id": "F-T3-X", "title": "Other synthetic workspace", "severity": "low", "status": "confirmed",
@@ -528,8 +458,6 @@ def selftest_spec064b(ok, tmp: Path) -> None:
     for clave, consulta in (("md-doc", "tipo=md64b&idioma=es"), ("md-txt", "tipo=md64b&idioma=es&vista=md"), ("grilla", "tipo=gr64b&idioma=es")):
         obtenido = request(ctx, "/w/w64bh/reporte", consulta)
         hojas[clave] = (obtenido[0], hoja_de(strip_page_js(obtenido[2])))
-    editor_sample = request(ctx, "/plantillas/editar/md64b")
-    hojas["editor"] = (editor_sample[0], hoja_de(strip_page_js(editor_sample[2])))
     inventarios = {k: hoja_inventario(h) for k, (_s, h) in hojas.items()}
     radios = [a for _s, h in hojas.values() for a in radios_de(h)]
     imagenes = [src for _s, h in hojas.values() for src in re.findall(r'<img[^>]*src="(data:[^"]*)"', h)]
@@ -545,7 +473,7 @@ def selftest_spec064b(ok, tmp: Path) -> None:
        and bool(imagenes) and all(src.startswith(FRAGMENTO_IMG) for src in imagenes)
        and "<figure" in hojas["md-doc"][1] and "<ol>" in hojas["grilla"][1] and "<h4>" in hojas["grilla"][1]
        and "<code>" in hojas["md-doc"][1] and "<em>" in hojas["md-doc"][1] and "<blockquote>" in hojas["md-doc"][1],
-       f"spec 064b AC3/64B-7: the T0 corpus sheets (markdown with a cited capture, markdown text, ficha grilla, the editor sample) draw only FRAGMENTO_ELEMENTOS and FRAGMENTO_ATRIBUTOS; every <input> is a tamano radio inside its div.tam and every <img> starts with a FRAGMENTO_IMG prefix; recorded lists: {len(FRAGMENTO_ELEMENTOS)} elements / {len(FRAGMENTO_ATRIBUTOS)} attributes")
+       f"spec 064b AC3/64B-7: the T0 corpus sheets (markdown with a cited capture, markdown text, ficha grilla) draw only FRAGMENTO_ELEMENTOS and FRAGMENTO_ATRIBUTOS; every <input> is a tamano radio inside its div.tam and every <img> starts with a FRAGMENTO_IMG prefix; recorded lists: {len(FRAGMENTO_ELEMENTOS)} elements / {len(FRAGMENTO_ATRIBUTOS)} attributes")
 
     ok("REQ-RPT-107", "id" not in FRAGMENTO_ATRIBUTOS
        and [a for a in FRAGMENTO_ATRIBUTOS if a.startswith("data-")] == ["data-pausa"]
@@ -578,23 +506,6 @@ def selftest_spec064b(ok, tmp: Path) -> None:
                for st, cuerpo in estados64),
        "spec 064b AC8: the fragment button hook, the «Actualizando» chip, the three preview notices, the hashes line and the capture form with its seven notices are on the report page, its preview, its 422 and its 409, counted by tags, with clean markup")
 
-    editor_get = request(ctx, "/plantillas/editar/md64b")
-    sha_md64 = hashlib.sha256(md64_path.read_bytes()).hexdigest()
-    editor_422 = request(ctx, "/plantillas/editar/md64b", method="POST", body=urlencode_seq({
-        **form_with(editor_get[2], "/plantillas/editar/md64b")["fields"], "accion": "previsualizar",
-        "etiqueta": "@mala", "visto": sha_md64, "ficha": ticket(ctx, "plantilla", "md64b", sha_md64)}).encode(), extra=SAME_ORIGIN)
-    ok("REQ-RPT-071", editor_get[0] == 200 and editor_422[0] == 422
-       and all(f'data-fragmento="/plantillas/fragmento/md64b"' in strip_page_js(cuerpo) and ganchos64(cuerpo, "data-fragmento") == 1
-               and ganchos64(cuerpo, "data-estado-actualizando") == 1 and ganchos64(cuerpo, "data-aviso-vp") == 3
-               and ganchos64(cuerpo, "data-estado-sucio") == 1
-               and 0 <= cuerpo.find("data-estado-sucio hidden") < cuerpo.find("data-estado-actualizando hidden") < cuerpo.find('id="vista-previa"')
-               and all(f'data-aviso-vp="{clave}" hidden' in strip_page_js(cuerpo) for clave in ("fallo", "viejo", "pausa"))
-               and "Pulsa \u00abVista previa\u00bb" in strip_page_js(cuerpo)
-               and ' id="captura"' not in strip_page_js(cuerpo) and "data-hashes-borrador" not in strip_page_js(cuerpo)
-               and not markup_problems(cuerpo, script=True)
-               for _st, cuerpo in ((editor_get[0], editor_get[2]), (editor_422[0], editor_422[2]))),
-       "spec 064b AC8: the editor of /plantillas carries its fragment hook, the «sin guardar» and «Actualizando» chips and the three preview notices with «Vista previa», and no capture form or hashes line")
-
     sin_md = request(ctx, "/w/w64bh/reporte", "tipo=tecnico&idioma=es")
     ok("REQ-RPT-071", sin_md[0] == 200 and ' id="captura"' not in strip_page_js(sin_md[2])
        and "data-captura-avisos" not in strip_page_js(sin_md[2])
@@ -605,14 +516,11 @@ def selftest_spec064b(ok, tmp: Path) -> None:
                  "No se pudo actualizar la vista previa. El texto sigue en el editor; cópialo antes de recargar.",
                  "La vista previa no está al día. Pulsa «Actualizar vista previa».",
                  "La vista previa automática está en pausa porque el reporte es grande. Pulsa «Actualizar vista previa».",
-                 "La vista previa no está al día. Pulsa «Vista previa».",
-                 "La vista previa automática está en pausa porque el reporte es grande. Pulsa «Vista previa».",
                  "Subiendo captura…", "Imagen guardada en Adjuntos y citada en el texto.",
                  "No se pudo guardar la imagen. Prueba de nuevo o súbela en «Adjuntos».",
                  "Los hashes son del borrador guardado.", "Cambios sin guardar", *FRASES_CAPTURA)
     ok("REQ-RPT-071", all(not any(re.search(rf"(?<![a-z0-9]){re.escape(w.casefold())}", texto.casefold()) for w in JARGON_064) for texto in textos_t4)
-       and all(texto in strip_page_js(page_get[2]) for texto in textos_t4[:4] + textos_t4[6:])
-       and all(texto in strip_page_js(editor_get[2]) for texto in textos_t4[:2] + textos_t4[4:6] + (textos_t4[10],)),
+       and all(texto in strip_page_js(page_get[2]) for texto in textos_t4),
        "spec 064b AC8 lenguaje: every new visible text of T4 is drawn verbatim on its page and none contains a word of JARGON_064 (the 064a comparison: no case, at the start of a word)")
 
 
@@ -630,8 +538,6 @@ def selftest_spec064b(ok, tmp: Path) -> None:
     md_csps = [cspl(pagina_md), cspl(previa64), cspl(largo64), cspl(visto64)]
     csp_md64c = cspl(request(ctx, "/w/w64bh/reporte", "tipo=md64c&idioma=es"))
     csp_tecnico = cspl(request(ctx, "/w/w64bh/reporte", "tipo=tecnico&idioma=es"))
-    csp_edit = cspl(request(ctx, "/plantillas/editar/md64b"))
-    csp_edit_pref = cspl(request(ctx, "/w/w64bh/plantillas/editar/md64b"))
     esperada_md = VIEW_CSP_JS["report"] + CONECTA(ctx.port, (ruta_fragmento, ruta_captura))
     esperada_base = VIEW_CSP_JS["report"] + CONECTA(ctx.port, (ruta_fragmento,))
     esperada_colores = (_chrome._style_csp(VIEW_CSS["report"], _chrome.molde_css(md64c["colores"]))
@@ -639,13 +545,8 @@ def selftest_spec064b(ok, tmp: Path) -> None:
     otras = [(request(ctx, "/w/w64bh/")[1], "lista"), (request(ctx, "/w/w64bh/f/F-T2")[1], "detalle"),
              (request(ctx, "/w/w64bh/galeria")[1], "Adjuntos"), (request(ctx, "/w/w64bh/mapa")[1], "Mapa"),
              (request(ctx, "/w/w64bh/grafo")[1], "Grafo"), (request(ctx, "/w/w64bh/matriz")[1], "Matriz"),
-             (request(ctx, "/w/w64bh/cobertura")[1], "Cobertura"), (request(ctx, "/w/w64bh/kb")[1], "KB"),
+             (request(ctx, "/w/w64bh/kb")[1], "KB"),
              (request(ctx, "/")[1], "índice"), *[(hdr, "descarga " + enlace.split("?")[0].rsplit(".", 1)[-1]) for enlace, (_st, hdr, _b) in zip(enlaces_bajada, bajadas)],
-             (request(ctx, "/plantillas")[1], "lista de plantillas"),
-             (request(ctx, "/plantillas/exportar/md64b")[1], "exportar"),
-             (request(ctx, "/w/w64bh/plantillas/exportar/md64b")[1], "exportar con prefijo"),
-             (request(ctx, "/w/w64bh/plantillas/crear")[1], "crear con prefijo"),
-             (request(ctx, "/w/w64bh/plantillas/importar")[1], "importar con prefijo"),
              (fragment(campos64)[1], "respuesta de fragmento"), (saved_png[1], "captura 200"),
              (foreign_fetch[1], "fragmento con Origin ajeno 403"), (too_long[1], "cuerpo largo 413"),
              *[(r[1], "método rechazado") for r in bad_methods[1:]]]
@@ -658,29 +559,21 @@ def selftest_spec064b(ok, tmp: Path) -> None:
             return "rechaza"
 
     ok("REQ-RPT-054", guarda("/w/w64bh/reporte/fragmento") == "acepta" and guarda("/w/w64bh/reporte/captura") == "acepta"
-       and guarda("/plantillas/fragmento/md64b") == "acepta" and guarda("/w/w64bh/plantillas/fragmento/md64b") == "acepta"
-       and guarda("/w/w64bh/plantillas/exportar/md64b") == "rechaza" and guarda("/plantillas/exportar/md64b") == "rechaza"
-       and guarda("/w/w64bh/plantillas/editar/md64b") == "rechaza" and guarda("/w/w64bh/plantillas/crear") == "rechaza"
-       and guarda("/w/w64bh/plantillas/importar") == "rechaza" and guarda("/w//plantillas/fragmento/md64b") == "rechaza"
-       and guarda("/w/w64 bt2/plantillas/fragmento/md64b") == "rechaza"
-       and guarda("/w/w64bh/reporte") == "rechaza" and guarda("/reporte/fragmento") == "rechaza"
-       and cspl(request(ctx, "/w/w64bh/plantillas/exportar/md64b")) == "default-src 'none'" == cspl(request(ctx, "/plantillas/exportar/md64b"))
-       and all("connect-src" not in cspl(request(ctx, ruta)) for ruta in ("/w/w64bh/plantillas/exportar/md64b", "/plantillas/exportar/md64b")),
-       "spec 064b AC4 (guarda de ruta, plan §3.3): `page(..., conecta=...)` accepts only the fragment routes — report fragment, capture, and the template fragment with and without the workspace prefix — and refuses the prefixed editor, create, import and export routes (`NAME_RE` on the workspace); the prefixed export page keeps today's `plantillas` CSP with no connect source")
+       and guarda("/plantillas/fragmento/md64b") == "rechaza" and guarda("/w/w64bh/plantillas/fragmento/md64b") == "rechaza"
+       and guarda("/w/w64bh/reporte") == "rechaza" and guarda("/reporte/fragmento") == "rechaza",
+       "spec 064b AC4 (guarda de ruta, plan §3.3): `page(..., conecta=...)` accepts only the report fragment and the capture of a valid workspace name")
 
     ok("REQ-RPT-054", md_csps == [esperada_md] * 4
        and csp_tecnico == esperada_base and csp_md64c == esperada_colores
-       and csp_edit == VIEW_CSP_JS["plantillas"] + CONECTA(ctx.port, ("/plantillas/fragmento/md64b",))
-       and csp_edit_pref == VIEW_CSP_JS["plantillas"] + CONECTA(ctx.port, ("/w/w64bh/plantillas/fragmento/md64b",))
-       and all("default-src 'none'" in c for c in [*md_csps, csp_tecnico, csp_md64c, csp_edit, csp_edit_pref]),
-       "spec 064b AC4: the report page (GET, «Vista previa», 422 and 409) is today's CSP plus exactly `connect-src http://127.0.0.1:<port>/w/w64bh/reporte/fragmento` and `/reporte/captura` only with a `markdown` template; the editor of `/plantillas` carries its own fragment with and without the workspace prefix, with and without custom colors, and every one of them keeps `default-src 'none'` (TB64-3)")
+       and all("default-src 'none'" in c for c in [*md_csps, csp_tecnico, csp_md64c]),
+       "spec 064b AC4: the report page (GET, «Vista previa», 422 and 409) is today's CSP plus exactly `connect-src http://127.0.0.1:<port>/w/w64bh/reporte/fragmento` and `/reporte/captura` only with a `markdown` template, with and without custom colors, and every one of them keeps `default-src 'none'` (TB64-3)")
     ok("REQ-RPT-007", all("connect-src" not in {k.lower(): v for k, v in headers.items()}.get("content-security-policy", "")
                           for headers, _label in otras)
        and all(url.count("/w/") == 0 or url.startswith(f"http://127.0.0.1:{ctx.port}/w/w64bh/")
                for c in [*md_csps, csp_tecnico, csp_md64c] for url in c.split("connect-src ")[-1].split() if "connect-src " in c)
        and all(f"http://127.0.0.1:{ctx.port}" in c for c in md_csps) and "localhost" not in "".join(md_csps)
        and all(not c.rstrip().endswith(";") for c in md_csps),
-       f"spec 064b AC4: no other response of the sweep carries `connect-src` (list, detail, «Adjuntos», analysis, KB, index, downloads, the template list, the fragment and the capture, the 403, 405 and 413), no URL names another workspace, and the host is the literal 127.0.0.1 of the Host control — missing: {[l for h, l in otras if 'connect-src' in {k.lower(): v for k, v in h.items()}.get('content-security-policy', '')]}")
+       f"spec 064b AC4: no other response of the sweep carries `connect-src` (list, detail, «Adjuntos», analysis, KB, index, downloads, the fragment and the capture, the 403, 405 and 413), no URL names another workspace, and the host is the literal 127.0.0.1 of the Host control — missing: {[l for h, l in otras if 'connect-src' in {k.lower(): v for k, v in h.items()}.get('content-security-policy', '')]}")
 
 
 def _selftest_spec064b_t6_matrix(ok) -> None:
@@ -695,7 +588,7 @@ def _selftest_spec064b_t6_matrix(ok) -> None:
         got = json.loads(ran.stdout)
         failures = [f"fila {row[0]}: {row[2] if len(row) > 2 else 'assertion false'}" for row in got if len(row) < 2 or row[1] is not True]
         matrix = ", ".join(f"{row[0]}:{'OK' if row[1] else 'FAIL'}" for row in got)
-        ok("REQ-RPT-071", ran.returncode == 0 and len(got) == 22 and not failures,
-           "T6 node matrix: " + matrix + (" (22/22)" if not failures else "; " + "; ".join(failures)))
+        ok("REQ-RPT-071", ran.returncode == 0 and len(got) == 21 and not failures,
+           "T6 node matrix: " + matrix + (" (21/21)" if not failures else "; " + "; ".join(failures)))
     except (ValueError, TypeError):
         ok("REQ-RPT-071", False, "T6 node matrix did not return JSON: " + (ran.stderr or ran.stdout)[-500:])

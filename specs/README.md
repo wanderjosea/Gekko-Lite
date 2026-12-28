@@ -17,9 +17,10 @@ The [index](SECURITY-GUARDRAILS-SPEC.md#3-requirements) links the requirements i
 `REQ-<AREA>-<NNN>`, a `MUST` sentence, a `WHEN/THEN` scenario and at least one case
 executed in the selftest (marked with `req("REQ-…")`). The gate fails if a requirement
 has no cases, if a marker names an id that is not in the spec, or if a case runs
-without a requirement. The `NNN-slug/` folders are the **record of a change**; when
-merged, their criteria are reconciled into the living spec (an AC that touches the
-boundary ends up as a `REQ`).
+without a requirement. This public edition ships only the living spec and the
+templates in `_template/`, with no per-feature index: a feature you spec locally lives in
+`specs/NNN-slug/` as the **record of a change**, and when it merges its criteria are
+reconciled into the living spec (an AC that touches the boundary ends up as a `REQ`).
 
 ## Reverse reconciliation
 
@@ -33,8 +34,9 @@ living spec (`GEKKO_SPEC_UNCHANGED=1` for a change with no behaviour change).
 ## Features inside the boundary (SDD)
 
 The discipline for building features that touch the boundary. Lightweight, native,
-no new dependencies. It reuses what already exists: the test gate (the `gekko-guard`
-selftest, or a `unittest` for Python tooling) **is** the acceptance criterion.
+no new dependencies. It reuses what already exists: the test gate (`bash tools/check.sh`,
+which runs the guard, panel, workspace, ledger, report and operator-bridge selftests)
+**is** the acceptance criterion.
 
 ## Why
 
@@ -62,7 +64,8 @@ spec.md  →  [approve]  →  plan.md  →  [approve]  →  tasks.md  →  imple
 ## The hard rule (what makes it *driven*)
 
 - **No boundary code without an acceptance criterion ↔ test.** Each criterion maps to
-  the `gekko-guard` selftest (or a `unittest` for Python tooling).
+  a case in the selftest of the code it touches (guard, panel, workspace, ledger, report or
+  operator bridge), or a `unittest` for Python tooling.
 - **The spec is the source of truth.** If the code diverges from the spec, one of the
   two gets corrected — it is never left to diverge silently (same as the findings
   ledger: nothing "confirmed" without evidence).
@@ -80,6 +83,7 @@ specs/
 ├── SECURITY-GUARDRAILS-SPEC.md  ← boundary, rules and area index
 ├── guardrails/           ← requirements by area
 ├── _template/           ← templates (copy for each feature)
+│   ├── README.md        ← the non-negotiable SDD rules
 │   ├── spec.md
 │   ├── plan.md
 │   └── tasks.md

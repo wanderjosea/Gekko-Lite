@@ -1,6 +1,6 @@
 // T3b: real approval client → TUI-native per-launch server → open guard-style prompt.
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -14,6 +14,9 @@ import { writeTelegramEnabled } from "./gekko-workspace.ts";
 // Telegram approval sockets live under XDG_RUNTIME_DIR: never depend on the ambient one.
 const originalRuntimeDir = process.env.XDG_RUNTIME_DIR;
 const privateRuntimeDir = mkdtempSync("/tmp/gk-rt-");
+// Sin docker ni podman reales: Podman crea XDG_RUNTIME_DIR/libpod mientras la prueba borra su carpeta (ENOTEMPTY) y deja un proceso por carpeta.
+for (const name of ["docker", "podman"]) writeFileSync(join(privateRuntimeDir, name), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+process.env.PATH = `${privateRuntimeDir}:${process.env.PATH}`;
 process.env.XDG_RUNTIME_DIR = privateRuntimeDir;
 after(() => { if (originalRuntimeDir === undefined) delete process.env.XDG_RUNTIME_DIR; else process.env.XDG_RUNTIME_DIR = originalRuntimeDir; rmSync(privateRuntimeDir, { recursive: true, force: true }); });
 
@@ -91,7 +94,7 @@ async function guardHarness(options: { duration?: string; badChannel?: boolean; 
   await handlers.session_start({}, ctx);
   const call = (command = "passwd operator") => handlers.tool_call({ toolName: "bash", input: { command } }, ctx);
   const sender = makeSendApproval({ root, timeoutMs: 700 });
-  const close = async () => { handlers.session_shutdown?.({}, ctx); await settle(); await new Promise<void>(resolve => notifier.close(() => resolve())); restoreEnv(saved); rmSync(root, { recursive: true, force: true }); };
+  const close = async () => { handlers.session_shutdown?.({}, ctx); await settle(); await new Promise<void>(resolve => notifier.close(() => resolve())); await settle(); restoreEnv(saved); rmSync(root, { recursive: true, force: true }); };
   return { root, ws, launch, audit, events, handlers, commands, ctx, call, sender, close, get confirmCalls() { return confirmCalls; }, get confirmOptions() { return confirmOptions; }, tui: (value: boolean) => resolveConfirm?.(value) };
 }
 

@@ -451,7 +451,7 @@ class Notifier {
     const technique = event.dialog?.technique;
     const message = technique ? `${MESSAGES[event.kind]} (técnica: ${technique})` : MESSAGES[event.kind];
     const split = message.indexOf(' ');
-    return `${message.slice(0, split)} [${label}] ${notice.reminder ? 'Recordatorio: ' : ''}${message.slice(split + 1)}. ${time(notice.at)}. Resolvelo en la TUI.${note ? ` ${note}` : ''}`;
+    return `${message.slice(0, split)} [${label}] ${notice.reminder ? 'Recordatorio: ' : ''}${message.slice(split + 1)}. ${time(notice.at)}. Resolvelo en la GUI o la TUI.${note ? ` ${note}` : ''}`;
   }
   quiet(ws: string) {
     if ((this.state.muted[slot(ws)] ?? 0) > this.now()) return true;
@@ -826,7 +826,7 @@ class Notifier {
           await this.deleteApproval(record);
           this.retireApproval(record);
           for (const item of pending) if (item !== record) await this.showResolved(item);
-          await this.send(record.chat, '🔒 La aprobación por Telegram quedó bloqueada. Revisá el bloqueo en la terminal antes de usar reactivate --json.');
+          await this.send(record.chat, '🔒 La aprobación por Telegram quedó bloqueada. Reactivala en la GUI.');
         } else if (['unknown', 'repeated', 'stale', 'expired', 'resolved_elsewhere'].includes(result.reason)) answer = 'ya resuelto';
         return;
       }
@@ -870,8 +870,8 @@ class Notifier {
         this.retireApproval(record);
         const uncertain = reason === 'timeout' || reason === 'closed';
         await this.send(record.chat, uncertain
-          ? '⚠️ El estado de la decisión es incierto. Verificalo en la TUI.'
-          : '⚠️ No se pudo registrar la decisión. Resolvela en la TUI.');
+          ? '⚠️ El estado de la decisión es incierto. Verificalo en la GUI o la TUI.'
+          : '⚠️ No se pudo registrar la decisión. Resolvela en la GUI o la TUI.');
         return;
       }
       await this.deleteApproval(record);

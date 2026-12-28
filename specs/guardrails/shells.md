@@ -66,7 +66,10 @@ The refresh MUST probe each shell's liveness by its registered session id and MU
 `mirrorDecision` MUST return `open` true only when the creation was verified, Pi runs inside tmux, there is a TUI, the check is not unticked (no value counts as ticked), the captured socket is an absolute path and the session id is `$<digits>`, with a reason in Spanish for the first failing condition; `mirrorWindowArgs` MUST return exactly `new-window -d -P -F #{window_id} -n <name> -- env TMUX= tmux -S <socket> attach -t <id>`, always with `-S`, by id, without `-r` and without joining anything into a shell string.
 - **WHEN** `mirrorDecision` with everything in order, with `enabled` without a value, and with each condition failing separately (empty, `?`, relative or absent socket; empty id, without `$`, with `;` or a name); `mirrorWindowArgs("recon", "/tmp/tmux-1000/default", "$7")`.
 - **THEN** it opens only in the first case and in the `enabled`-without-value one, and in the others gives `open` false with a non-empty reason; the argv is the listed one, with 16 elements, `-S` followed by the socket, `-d`, and without `-r`.
-- Code: `toolbox/gekko-panel.ts` `mirrorDecision`, `mirrorWindowArgs`, `MirrorInput`; `toolbox/shell-session.ts` `session_new`
+`openMirrorWindow` MUST mark each window with `@gekko_mirror=<Pi pid>` and then with `@gekko_mirror_sid=<serverId>:<sessionId>` (`mirrorSidMark`), in that order, so that if the second `set-option` fails the stale-window sweep (REQ-TMUX-014) still recognises the window as this Pi's.
+It MUST also accept a `force` that ignores the `runtime.mirror` check (the explicit order of `/gekko-mirrors`, REQ-TMUX-019); without `force`, `session_new` still honours the check.
+- Code: `toolbox/gekko-panel.ts` `mirrorDecision`, `mirrorWindowArgs`, `MirrorInput`, `mirrorSidMark`; `toolbox/shell-session.ts` `session_new`, `openMirrorWindow`
+- Limit: pure functions. What the operator types in the mirror does not go through `session_send` or the ledger; the model reads it with `session_read`.
 
 ### REQ-TMUX-012 — The mirror window's name never reaches tmux raw
 `mirrorWindowName` MUST return `sh-` plus the name with every character outside `[A-Za-z0-9_-]` replaced by `_`, cut to 32 characters in total.

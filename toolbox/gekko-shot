@@ -1,0 +1,35 @@
+#!/usr/bin/python3 -I
+"""gekko-shot URL OUT.png [--full] [--mark CSS] — screenshot for evidence, rendered by an unprivileged user."""
+import argparse
+import subprocess
+import sys
+import tempfile
+
+ap = argparse.ArgumentParser(description=__doc__)
+ap.add_argument("url")
+ap.add_argument("out", help="new PNG file; an existing one is never overwritten")
+ap.add_argument("--full", action="store_true", help="whole page, not only the 1366x900 viewport")
+ap.add_argument("--mark", help="CSS selector to outline in red")
+ap.add_argument("--render", action="store_true", help=argparse.SUPPRESS)
+args = ap.parse_args()
+
+if args.render:  # child: no privileges, PNG goes to stdout; Chromium has no sandbox of its own here
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as p:
+        browser = p.chromium.launch(executable_path="/usr/bin/chromium")
+        page = browser.new_page(viewport={"width": 1366, "height": 900}, ignore_https_errors=True)
+        page.goto(args.url, wait_until="load")
+        if args.mark:
+            page.locator(args.mark).first.evaluate("e => e.style.outline = '4px solid red'")
+        sys.stdout.buffer.write(page.screenshot(full_page=args.full))
+    sys.exit()
+
+with tempfile.TemporaryDirectory() as home:
+    import os
+    os.chown(home, 65534, 65534)
+    png = subprocess.run([sys.executable, "-I", __file__, *sys.argv[1:], "--render"], stdout=subprocess.PIPE,
+                         user=65534, group=65534, extra_groups=[], cwd=home, env={"HOME": home, "PATH": "/usr/bin:/bin"},
+                         timeout=90, check=True).stdout
+with open(args.out, "xb") as f:
+    f.write(png)
+print(args.out)

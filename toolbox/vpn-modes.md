@@ -1,6 +1,6 @@
 # Toolbox VPN modes — network diagrams
 
-Two ways the engagement VPN can be up. Pick one per session (see CLAUDE.md / AGENTS.md).
+Two ways the engagement VPN can be up. Pick one per session (see CLAUDE.md).
 Generic on purpose — no engagement-specific IPs.
 
 Diagrams rendered from the `.dot` sources in this dir:
@@ -15,19 +15,19 @@ container shares the host network (`--net=host`), so its tools use the host's
 ![Full VPN mode](vpn-full.png)
 
 - Reaches target: the operator (host is on the VPN).
-- Agent: the target **is** reachable — gated by ROE / rules guardrails, not by routing.
+- Claude: target **is** reachable — gated by ROE / rules guardrails, not by routing.
 
-## Restricted VPN mode  (agent-driven — host is NOT on the VPN)
+## Restricted VPN mode  (Claude-driven — host is NOT on the VPN)
 
 OpenVPN runs INSIDE the toolbox container (bridge net, its own network
 namespace). Under Pi HITL toolbox mode (spec 030) it runs in the workspace's
 sidecar `gekko-net-<ws>`, which owns that namespace and its egress filter; the
 model's container `gekko-tb-<ws>` joins it without `NET_ADMIN`. Only the container reaches the target; the operator's host has no
-route to it. The agent runs recon/enum directly and reports back.
+route to it. Claude runs recon/enum directly and reports back.
 
 ![Restricted VPN mode](vpn-restricted.png)
 
-- Reaches target: the agent (via container `tun0`, isolated netns).
+- Reaches target: Claude (via container `tun0`, isolated netns).
 - Operator host: no route.
 - Note: encryption is not a boundary vs the host owner — operator is root and can
   `tcpdump -i tun0` inside the container to read the decrypted traffic.

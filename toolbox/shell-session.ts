@@ -18,11 +18,22 @@
  * creation — a name is not identity. Collision/verify decisions are the gate-tested pure
  * functions from gekko-panel.ts, so this wiring stays thin.
  */
-import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  type ExtensionAPI,
+  createBashToolDefinition,
+  createEditToolDefinition,
+  createFindToolDefinition,
+  createGrepToolDefinition,
+  createLsToolDefinition,
+  createReadToolDefinition,
+  createWriteToolDefinition,
+  detectSupportedImageMimeTypeFromFile,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { execFile, execFileSync } from "node:child_process";
-import { accessSync, constants, lstatSync, mkdirSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { accessSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, promises as fsp, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, matchesGlob, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import {
   creationResult, createdResult, killResult, sendKeysText, mirrorDecision, mirrorWindowArgs, mirrorDetachArgs, sendArgs, switchVerdict,
@@ -31,7 +42,14 @@ import {
   samePlace, placesToProbe, otherPlaceShells, CONTAINER_ID_RE,
   type AliveResult, type OpResult, type ShellPlace,
 } from "./gekko-panel.ts";
-import { newSessionArgs, cwdVerdict, tmuxCommand, parseExecMode, socketDir, toolboxName, SHELL_NAME_RE, osAttachCommand, posixQuote } from "./gekko-workspace.ts";
+import {
+  newSessionArgs, cwdVerdict, tmuxCommand, parseExecMode, socketDir, toolboxName, SHELL_NAME_RE, osAttachCommand, posixQuote,
+  createToolboxBashOperations, isSecretName,
+  handleImagePasteCommand, transformInteractiveImagePaths, type ImagePasteDeps,
+  wrapEditOps, wrapFindOps, wrapGrepOps, wrapLsOps, wrapReadOps, wrapWriteOps,
+  type LocalBoundsOpts,
+} from "./gekko-workspace.ts";
+import { loadLanguage, t } from "./panel/i18n.ts";
 
 type Tmux = { ok: boolean; stdout: string; stderr: string; timedOut: boolean; code: number | null; noExec: boolean };
 // Multi-socket (AC09): a session is identified by (socket, name). `socket` is an optional LABEL — a
@@ -70,6 +88,7 @@ const ownKey = (socket: string | undefined, name: string): string => `${socket ?
 const HOST: ShellPlace = { mode: "os" };
 // El lugar vigente según el entorno, leído al llamar (el guard lo reescribe al cambiar de modo).
 function placeInForce(): ShellPlace {
+  if (process.env.GEKKO_ONBOARDING_READY) throw new Error("Configuración pendiente");
   const mode = parseExecMode(process.env.GEKKO_EXEC ?? null);
   if (!mode) throw new Error("GEKKO_EXEC inválido");
   return mode === "toolbox" ? { mode, container: process.env.GEKKO_TOOLBOX } : { mode };
@@ -221,7 +240,7 @@ async function reopenMirrors(epoch: number): Promise<string> {
     verify: async (own) => {
       try {
         if (own.place.mode === "toolbox") { const refused = await containerRefusal(own.place); if (refused) return refused; }
-        return (await ours(sockPath(own.socket, own.place), own)) ? null : "ya no es la shell de esta corrida";
+        return (await ours(sockPath(own.socket, own.place), own)) ? null : t("ya no es la shell de esta corrida");
       } catch (e) { return (e as Error).message; }
     },
     list: async () => { const listed = await hostTmux(["list-windows", "-a", "-F", MIRROR_LIST_FORMAT], 5000); return listed.ok ? listed.stdout : null; },
@@ -232,7 +251,8 @@ async function reopenMirrors(epoch: number): Promise<string> {
   return mirrorReopenText(result);
 }
 
-export default function (pi: ExtensionAPI) {
+export default function (pi: ExtensionAPI, imagePasteDeps: ImagePasteDeps = {}) {
+  loadLanguage();
   // One client per session: never carry owned shells across a session switch. Clear ownership so a
   // later engagement cannot session_send/read/kill into a prior engagement's live shell. The tmux
   // sessions themselves persist (daemons) but become UNATTRIBUTED — session_list shows them, never
@@ -240,16 +260,180 @@ export default function (pi: ExtensionAPI) {
   // session_start reset; done here too so it holds even if the guard is not loaded).
   pi.on("session_start", () => { sessionEpoch++; owned.clear(); runtime.shells.shells = []; return closeMirrorWindowsAsync(); });
   pi.on("session_shutdown", () => closeMirrorWindows());
+
+  // Spec 097 (AC6–AC11): registrar bash, las 6 tools de archivo envueltas y user_bash desde shell-session.ts
+  // (sin importar ./guard/* ni poner registerTool en gekko-guard.ts, preservando REQ-CRD-004).
+  const repoRootForBounds = realpathSync(fileURLToPath(new URL("..", import.meta.url)));
+  const envOn = (name: string): boolean => /^(?:1|true|yes)$/i.test(process.env[name] ?? "");
+  const allowSelfEditAtLoad = envOn("GEKKO_ALLOW_SELF_EDIT");
+  const currentSkipContainment = (): boolean => runtime.skipContainment === true;
+  const currentBoundsOpts = (): LocalBoundsOpts => ({
+    wsDir: process.env.GEKKO_WORKSPACE_DIR || undefined,
+    repoRoot: repoRootForBounds,
+    allowSelfEdit: allowSelfEditAtLoad,
+    skipContainment: currentSkipContainment(),
+  });
+  const bashOps = createToolboxBashOperations({
+    mode: () => parseExecMode(process.env.GEKKO_EXEC ?? null),
+    skipContainment: currentSkipContainment,
+    execState: () => runtime.exec?.state ?? null,
+    containerId: () => process.env.GEKKO_TOOLBOX,
+    wsDir: () => process.env.GEKKO_WORKSPACE_DIR || undefined,
+    repoRoot: () => repoRootForBounds,
+  });
+  const initCwd = process.cwd();
+  pi.registerTool(createBashToolDefinition(initCwd, { operations: bashOps }));
+
+  const hostCwd = () => process.cwd();
+  const writeNoFollow = (p: string, c: string): void => {
+    let fd: number;
+    try {
+      fd = openSync(p, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      try {
+        fd = openSync(p, constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      } catch (e2) {
+        const code = (e2 as NodeJS.ErrnoException).code;
+        if (code === "ELOOP" || code === "ENXIO") throw new Error(`GEKKO: '${p}' no es un archivo regular (FIFO o enlace simbólico)`);
+        throw e2;
+      }
+    }
+    try {
+      if (!fstatSync(fd).isFile()) throw new Error(`GEKKO: '${p}' no es un archivo regular`);
+      const buf = Buffer.from(c, "utf-8");
+      writeFileSync(fd, buf);
+      ftruncateSync(fd, buf.length);
+    } finally {
+      closeSync(fd);
+    }
+  };
+  const baseRead = {
+    access: (p: string) => fsp.access(p, constants.R_OK),
+    readFile: (p: string) => fsp.readFile(p),
+    detectImageMimeType: (p: string) => detectSupportedImageMimeTypeFromFile(p),
+  };
+  const baseWrite = {
+    writeFile: async (p: string, c: string) => {
+      if (currentSkipContainment()) await fsp.writeFile(p, c, "utf-8");
+      else writeNoFollow(p, c);
+    },
+    mkdir: async (d: string) => { await fsp.mkdir(d, { recursive: true }); },
+  };
+  const baseEdit = {
+    access: (p: string) => fsp.access(p, constants.R_OK | constants.W_OK),
+    readFile: (p: string) => fsp.readFile(p),
+    writeFile: async (p: string, c: string) => {
+      if (currentSkipContainment()) await fsp.writeFile(p, c, "utf-8");
+      else writeNoFollow(p, c);
+    },
+  };
+  const baseLs = {
+    exists: (p: string) => existsSync(p),
+    stat: (p: string) => statSync(p),
+    readdir: (p: string) => {
+      const items = readdirSync(p);
+      return currentSkipContainment() ? items : items.filter((name) => !isSecretName(name));
+    },
+  };
+  const baseGrep = {
+    isDirectory: (p: string) => statSync(p).isDirectory(),
+    readFile: (p: string) => fsp.readFile(p, "utf-8"),
+  };
+  const walkFiles = (baseDir: string, curDir: string, pattern: string, ignore: string[], out: string[], limit: number): void => {
+    if (out.length >= limit) return;
+    let entries: string[] = [];
+    try { entries = readdirSync(curDir); } catch { return; }
+    for (const name of entries) {
+      if (out.length >= limit) return;
+      if (name === ".git" || name === "node_modules") continue;
+      if (!currentSkipContainment() && isSecretName(name)) continue;
+      const full = join(curDir, name);
+      const rel = relative(baseDir, full);
+      if (ignore.some((ig) => matchesGlob(rel, ig) || matchesGlob(name, ig))) continue;
+      try {
+        const st = lstatSync(full);
+        if (st.isSymbolicLink()) continue;
+        if (st.isDirectory()) walkFiles(baseDir, full, pattern, ignore, out, limit);
+        else if (!pattern || matchesGlob(rel, pattern) || matchesGlob(name, pattern)) out.push(rel);
+      } catch { /* ignore unreadable */ }
+    }
+  };
+  const baseFind = {
+    exists: (p: string) => existsSync(p),
+    glob: async (pattern: string, searchCwd: string, options: { ignore: string[]; limit: number }) => {
+      const files: string[] = [];
+      walkFiles(searchCwd, searchCwd, pattern, options.ignore ?? [], files, options.limit);
+      return files;
+    },
+  };
+  pi.registerTool(createReadToolDefinition(initCwd, { operations: wrapReadOps(baseRead, hostCwd, currentBoundsOpts) }));
+  pi.registerTool(createWriteToolDefinition(initCwd, { operations: wrapWriteOps(baseWrite, hostCwd, currentBoundsOpts) }));
+  pi.registerTool(createEditToolDefinition(initCwd, { operations: wrapEditOps(baseEdit, hostCwd, currentBoundsOpts) }));
+  pi.registerTool(createLsToolDefinition(initCwd, { operations: wrapLsOps(baseLs, hostCwd, currentBoundsOpts) }));
+  pi.registerTool(createGrepToolDefinition(initCwd, { operations: wrapGrepOps(baseGrep, hostCwd, currentBoundsOpts) }));
+  pi.registerTool(createFindToolDefinition(initCwd, { operations: wrapFindOps(baseFind, hostCwd, currentBoundsOpts) }));
+
+  pi.on("input", async (event, ctx) => {
+    if (event.source !== "interactive" || ctx.mode !== "tui" || ctx.hasUI !== true || !process.env.GEKKO_WORKSPACE_DIR) return { action: "continue" as const };
+    const transformed = transformInteractiveImagePaths({
+      text: event.text,
+      source: event.source,
+      mode: ctx.mode,
+      hasUI: ctx.hasUI,
+      wsDir: process.env.GEKKO_WORKSPACE_DIR,
+      notify: (path) => { if (ctx.hasUI) ctx.ui.notify(t("GEKKO: captura importada a {path}", { path }), "info"); },
+      warn: (message) => ctx.ui.notify(message, "warning"),
+    });
+    return transformed.action === "transform"
+      ? { action: "transform" as const, text: transformed.text }
+      : { action: "continue" as const };
+  });
+
+  pi.registerCommand("gekko-paste", {
+    description: t("GEKKO: importa una captura del portapapeles a screenshots/browser/ y pega su ruta en el editor"),
+    handler: (args, ctx) => handleImagePasteCommand(args, ctx, imagePasteDeps),
+  });
+
+  const USER_BASH_MAX_BYTES = 2 * 1024 * 1024;
+  pi.on("user_bash", async (ev) => {
+    if (process.env.GEKKO_ONBOARDING_READY || process.env.GEKKO_EXEC === "pending" || runtime.configuring === true) return;
+    const mode = parseExecMode(process.env.GEKKO_EXEC ?? null);
+    if (mode === "os" && currentSkipContainment()) return { operations: bashOps };
+    if (mode !== "toolbox" || runtime.exec?.state !== "lista" || !CONTAINER_ID_RE.test(process.env.GEKKO_TOOLBOX ?? "")) {
+      return { result: { output: "GEKKO: toolbox no lista; !comando bloqueado (sin fallback al host).", exitCode: 1, cancelled: false, truncated: false } };
+    }
+    if (ev.excludeFromContext !== true && typeof runtime.sanitizeUserBash !== "function") {
+      return { result: { output: "GEKKO: sanitizador no disponible; !comando bloqueado (fail-closed).", exitCode: 1, cancelled: false, truncated: false } };
+    }
+    if (ev.excludeFromContext !== true && runtime.sanitizeUserBash) {
+      const chunks: Buffer[] = [];
+      let total = 0, truncated = false;
+      const res = await bashOps.exec(ev.command, ev.cwd, {
+        timeout: 120,
+        onData: (d) => {
+          if (total >= USER_BASH_MAX_BYTES) { truncated = true; return; }
+          const room = USER_BASH_MAX_BYTES - total;
+          if (d.length > room) { chunks.push(d.subarray(0, room)); total += room; truncated = true; }
+          else { chunks.push(d); total += d.length; }
+        },
+      });
+      const raw = Buffer.concat(chunks).toString("utf-8");
+      return { result: { output: runtime.sanitizeUserBash(raw), exitCode: res.exitCode ?? 1, cancelled: false, truncated } };
+    }
+    return { operations: bashOps };
+  });
   // Spec 058: comando SÓLO del operador (nunca una tool del modelo: execPathViolations lo verifica por texto). Re-abre las ventanas
   // espejo cerradas de las shells propias vivas, aunque el check «abrir una ventana por cada shell nueva» esté destildado.
   pi.registerCommand("gekko-mirrors", {
-    description: "GEKKO: re-abre las ventanas espejo cerradas de tus shells vivas (sólo TUI; no duplica ni toca ventanas ajenas)",
+    description: t("GEKKO: re-abre las ventanas espejo cerradas de tus shells vivas (sólo TUI; no duplica ni toca ventanas ajenas)"),
     handler: async (_args, ctx) => {
       const say = (t: string, level: "info" | "warning" | "error" = "info") => { if (ctx.hasUI) ctx.ui.notify(t, level); };
       try {
-        if (ctx.mode !== "tui") { say("GEKKO: /gekko-mirrors sólo funciona en la TUI de Pi: abrir ventanas es del operador", "warning"); return; }
+        if (ctx.mode !== "tui") { say("GEKKO: /gekko-mirrors " + t("sólo funciona en la TUI de Pi: abrir ventanas es del operador"), "warning"); return; }
+        if (process.env.GEKKO_ONBOARDING_READY) { say(t("GEKKO: Configuración pendiente"), "warning"); return; }
         say(`GEKKO: ${await reopenMirrors(sessionEpoch)}`);
-      } catch (e) { say(`GEKKO: /gekko-mirrors falló: ${(e as Error).message}`, "error"); }
+      } catch (e) { say(t("GEKKO: /gekko-mirrors falló: {error}", { error: (e as Error).message }), "error"); }
     },
   });
   // Spec 014 (D3): el estado de la toolbox al cargar; el guard hace lo mismo con la misma función (idempotente).

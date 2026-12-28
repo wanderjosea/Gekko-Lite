@@ -44,7 +44,7 @@ def selftest_auditoria_web(ok, tmp: Path) -> None:
                ("Origin ajeno con Sec-Fetch-Site same-origin", {"Origin": "null", "Sec-Fetch-Site": "same-origin"}, True)]
     results = []
     for label, extra, rejected in origins:
-        tokenless = [post(path, extra, b"tema=claro&volver=%2F" if path == "/tema" else b"") for path in ("/tema", "/barra", "/actualizar")]
+        tokenless = [post(path, extra, b"tema=claro&volver=%2F" if path == "/tema" else b"") for path in ("/tema", "/idioma", "/barra", "/actualizar")]
         tokened = state(row["evidence"], extra)
         results.append((label, rejected, [r[0] for r in tokenless], tokened[0], tokened[2]))
         good = (all(r[0] == 403 and "set-cookie" not in r[1] for r in tokenless) and tokened[0] == 403 and tokened[2]) if rejected else \

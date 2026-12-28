@@ -6,7 +6,7 @@ description: >-
   ZIP). Invoke it when the user says "write the report", "package the
   deliverable", or after an engagement's findings are finalized.
 tools: Read, Write, Edit, Grep, Glob, Bash
-model: claude-sonnet-4-6
+model: sonnet
 color: green
 ---
 
@@ -49,7 +49,8 @@ reports/<engagement>/
 Write prose in the language the deliverable needs (default English; `--lang es` for Spanish); keep commands verbatim.
 
 ## Severity model
-- Score each finding with **CVSS 3.1** (vector + base score) and map to a band:
+- Score each finding with the CVSS version of its ledger vector (**CVSS 3.1**, or
+  **4.0** when the vector starts with `CVSS:4.0/`; vector + base score) and map to a band:
   Critical (9.0–10) / High (7.0–8.9) / Medium (4.0–6.9) / Low (0.1–3.9) / Info.
 - Severity reflects real, demonstrated impact in context — not the theoretical max.
   If exploitability was constrained (e.g. required auth, out of window), say so and

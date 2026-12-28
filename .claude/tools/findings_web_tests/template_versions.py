@@ -129,7 +129,7 @@ def selftest_spec063a_web(ok, tmp: Path) -> None:
        "en tema claro la regla oscura del running no está, y RUNNING_CSS/RUNNING_PRINT_CSS sí")
     ok("REQ-RPT-054", all(len(c) <= CSS_MAX_BYTES for c in VIEW_CSS.values()) and RUNNING_CSS in VIEW_CSS["report"] and PN_CSS in VIEW_CSS["report"]
            and not any(x in VIEW_CSS[v] for x in (RUNNING_CSS, PN_CSS) for v in ("base", "analysis", "kb")),
-       f"RUNNING_CSS y PN_CSS están en las vistas `report` y `plantillas` y en ninguna otra; cada vista sigue bajo CSS_MAX_BYTES ({max(len(c) for c in VIEW_CSS.values())} B la mayor)")
+       f"RUNNING_CSS y PN_CSS están en la vista `report` y en ninguna otra; cada vista sigue bajo CSS_MAX_BYTES ({max(len(c) for c in VIEW_CSS.values())} B la mayor)")
     css_tec63, hash_tec63 = download_css(load_templates()[0]["tecnico"])
     ok("REQ-RPT-106", hash_tec63 == DOWNLOAD_CSS_HASHES[load_templates()[0]["tecnico"].datos["acento"]] and RUNNING_PRINT_CSS not in css_tec63,
        "cero-diff: sin las claves, la descarga de `tecnico` sigue usando el atajo de DOWNLOAD_CSS_HASHES")
@@ -181,7 +181,7 @@ def selftest_spec063a_web(ok, tmp: Path) -> None:
         ok("REQ-RPT-105", st_ant == 200 and body_ant.count(VERSION_CHIP) == 2
                and re.search(r'Tecnico Nuevo(?:<span class="chip">local</span>)?<span class="chip">versión anterior</span>', body_ant)
                and re.search(r'Tecnico Nuevo(?:<span class="chip">local</span>)?<span class="chip">versión anterior</span> · ES', body_ant)
-               and not re.search(r'English.*?versión anterior', body_ant, re.S) and not re.search(r'<a[^>]*tipo=ejecutivo[^>]*>.*?versión anterior', body_ant, re.S),
+               and not re.search(r'English.*?versión anterior', body_ant.split('<main>')[1], re.S) and not re.search(r'<a[^>]*tipo=ejecutivo[^>]*>.*?versión anterior', body_ant, re.S),
            "el distintivo está en la opción del formato abierto y en el resumen de «Configuración», y en ninguna otra")
         ok("REQ-RPT-105", '<div class="editor-body"><div class="notice" role="status"><p>Este reporte usa una versión anterior de «Tecnico Nuevo»' in body_ant
                and ACTUALIZAR_BOTON in body_ant and "tus textos del borrador se conservan" in body_ant,
@@ -248,7 +248,7 @@ def selftest_spec063a_web(ok, tmp: Path) -> None:
         ctx_sin63 = dataclasses.replace(Ctx(root, 4987, True), templates=lib_vacia63)
         st_bor, _, body_bor = request(ctx_sin63, "/w/pinn/reporte", "tipo=tecnico&idioma=es")
         ok("REQ-RPT-105", st_bor == 200 and "No disponible" in body_bor
-               and "El borrador y la copia de esta plantilla siguen guardados; vuelven a estar disponibles si importas de nuevo una plantilla con este nombre." in body_bor
+               and "El borrador y la copia de esta plantilla siguen guardados; vuelven a estar disponibles si pones de nuevo una plantilla con este nombre en la carpeta de plantillas locales." in body_bor
                and all(request(ctx_sin63, f"/w/pinn/reporte.{ext}", urlencode(q_ant))[0] == 404 for ext in ("md", "html", "imprimir")),
            "plantilla borrada con borrador: «No disponible» y la línea; las descargas dan 404")
         lib_supl63 = tmp / "lib63-supl"
@@ -267,7 +267,7 @@ def selftest_spec063a_web(ok, tmp: Path) -> None:
         (lib_supl63 / "supl63.json").unlink()
         st_bor2, _, body_bor2 = request(ctx_supl63, "/w/pinn5/reporte", "tipo=supl63&idioma=es")
         ok("REQ-RPT-105", st_bor2 == 200 and "No disponible" in body_bor2
-               and "El borrador y la copia de esta plantilla siguen guardados; vuelven a estar disponibles si importas de nuevo una plantilla con este nombre." in body_bor2
+               and "El borrador y la copia de esta plantilla siguen guardados; vuelven a estar disponibles si pones de nuevo una plantilla con este nombre en la carpeta de plantillas locales." in body_bor2
                and all(request(ctx_supl63, f"/w/pinn5/reporte.{ext}", urlencode({"tipo": "supl63", "idioma": "es", "ledger": read_ledger(root, "pinn5").digest, "borrador": "ninguno"}))[0] == 404 for ext in ("md", "html", "imprimir")),
            "plantilla borrada con borrador propio: «No disponible», la línea, y 404 en las descargas")
         st_sin, _, body_sin = request(ctx_supl63, "/w/pinn4/reporte", "tipo=supl63&idioma=es")

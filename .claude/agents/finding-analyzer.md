@@ -7,7 +7,7 @@ description: >-
   when output is too verbose to read inline, or when the user says "analyze these
   results", "what matters here", or "triage this log".
 tools: Read, Grep, Glob, Bash
-model: claude-haiku-4-5
+model: haiku
 color: orange
 ---
 
@@ -34,6 +34,7 @@ context; only the distilled findings go back to the main session.
    report.
    When a finding was only possible because of an earlier one (the foothold behind a privesc, the leaked credential behind a lateral move), pass `--derived-from <id>` with that finding's id; leave it out otherwise — never guess a chain.
    Pass `--technique <name>` with the `kb/techniques/` entry (file name without `.md`) that names how this finding was found or exploited — the entry you cite as `kb_match` — only when one fits; never invent a name.
+   Whenever possible, ensure visual evidence exists (or explicitly include in `next_action` the exact screenshot capture under `screenshots/{browser,generated,original}/<slug>_hypothesis.png` + `SHA256SUMS`/`SOURCE.txt`) for each minted `hypothesis`.
 
 ## Output contract — structured JSON
 

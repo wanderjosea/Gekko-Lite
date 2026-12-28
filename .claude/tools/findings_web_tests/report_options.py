@@ -49,7 +49,7 @@ def selftest_spec060_web(ok, tmp: Path) -> None:
     (pl_dir / "htb-060.json").write_bytes(json.dumps(htb_tpl, ensure_ascii=False).encode("utf-8"))
 
     row60 = {"id": "F-0001", "title": "RCE 060", "severity": "high", "status": "confirmed", "corroboration": "segunda señal",
-             "target": "10.10.10.60", "summary": "Sum60", "impact": "Imp60", "remediation": "Fix60",
+             "target": "10.40.10.60", "summary": "Sum60", "impact": "Imp60", "remediation": "Fix60",
              "evidence": {"command": "python3 exp60.py", "artifact": "ev.txt", "quote": "PROOF60", "output": "uid=0(root)"},
              "repro": ["Enviar payload", "Recibir shell"]}
     ws = make_workspace(root, "w060", [])
@@ -192,7 +192,7 @@ def selftest_spec061_web(ok, tmp: Path) -> None:
     (pl_dir / "htb-061.json").write_bytes(json.dumps(dark_tpl, ensure_ascii=False).encode("utf-8"))
 
     row61 = {"id": "F-0001", "title": "RCE 061", "severity": "high", "status": "confirmed", "corroboration": "segunda señal",
-             "target": "10.10.10.61", "summary": "Sum61", "impact": "Imp61", "remediation": "Fix61",
+             "target": "10.40.10.61", "summary": "Sum61", "impact": "Imp61", "remediation": "Fix61",
              "evidence": {"command": "python3 exp61.py", "artifact": "ev.txt", "quote": "PROOF61", "output": "uid=0(root)"}}
     ws = make_workspace(root, "w061", [])
     (ws / "findings.jsonl").write_text(json.dumps(row61, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -260,7 +260,7 @@ def selftest_spec061_web(ok, tmp: Path) -> None:
            and '<span class="id-empty">Sin logo</span>' in hidden_preview and re.search(r'id="identidad-p"[^>]*>.*?<span class="chip">([^<]+)</span>', hidden_preview, re.S)[1] == "Sin logo"
            and "Security team" in hidden_preview and "Prepared by" in hidden_preview
            and not (draft_file / "tecnico.json").exists(),
-           "«Sin logo» without «accion» is a preview: empty span in the sheet head, the slot and chip say «Sin logo», the hidden state is 1, the default Autor (Security team) stays, and nothing is saved")
+           "«Sin logo» without «accion» is a preview: empty span in the sheet head, the slot and chip say «Sin logo», the hidden state is 1, the default author stays, and nothing is saved")
 
         # 3b. Hotfix 061: after a preview POST the browser sits on /reporte/borrador; the Formato/Idioma links must carry the explicit report path and never 404 (REQ-RPT-048)
         send({"usar_artefactos": "ocultar"})

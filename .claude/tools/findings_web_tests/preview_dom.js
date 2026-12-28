@@ -104,7 +104,7 @@ async function one(config, action) {
   const pane = el("section", { id: "vista-previa" }, [paper]);
   pane.querySelector = selector => selector === "div.preview" ? old : selector === ".paper" ? paper : null;
   paper.querySelector = selector => selector === ".sheet" ? old : null;
-  const editor = el("form", { id: config.template ? "plantilla" : "borrador" });
+  const editor = el("form", { id: "borrador" });
   editor.body = "synthetic=one";
   editor.elements = [];
   editor.requestSubmit = button => { editor.requests = (editor.requests || []).concat([button]); };
@@ -116,14 +116,6 @@ async function one(config, action) {
   area.value = "synthetic prose";
   area.defaultValue = area.value;
   area.selectionEnd = area.value.length;
-  const language = el("select"), back = el("input");
-  if (config.template) {
-    language.form = editor;
-    language.defaultValue = "es";
-    language.value = "en";
-    editor.elements = [area, language];
-    back.value = "/plantillas/editar/demo?fuente=editor";
-  }
   const row = el("div", { "data-fila": "" }, [area]);
   row.querySelector = selector => selector === "textarea" ? area : selector === "[data-md-bar]" ? bar : null;
   area.parentNode = row;
@@ -152,8 +144,7 @@ async function one(config, action) {
   const vp = { fallo: notice("fallo"), viejo: notice("viejo"), pausa: notice("pausa") };
   const updating = notice("actualizando"), said = notice("estado"), dirty = notice("sucio"), saving = notice("guardando");
   const selectors = {
-    'select[form="plantilla"][name="idioma"]': config.template ? language : null,
-    "form#borrador, form#plantilla": config.preview === false ? null : editor,
+    "form#borrador": config.preview === false ? null : editor,
     "button[data-fragmento]": config.preview === false ? null : trigger,
     "[data-estado-actualizando]": updating,
     '[data-aviso-vp="fallo"]': vp.fallo, '[data-aviso-vp="viejo"]': vp.viejo,
@@ -163,10 +154,9 @@ async function one(config, action) {
   };
   document.querySelector = selector => selectors[selector] || null;
   document.querySelectorAll = selector => selector === "[data-md-bar] .md-cap select" && capture ? picks
-    : config.template && selector.includes('[name="volver"]') ? [back]
     : selector === "[data-fila]" && config.preview !== false ? [row] : [];
   document.getElementById = id => id === "vista-previa" ? pane
-    : id === (config.template ? "plantilla" : "borrador") && config.preview !== false ? editor : id === "captura" ? capture : null;
+    : id === "borrador" && config.preview !== false ? editor : id === "captura" ? capture : null;
   if (config.layout) {
     const layout = config.layout, col = el("details"), box = el("div");
     col.open = true;
@@ -229,21 +219,12 @@ async function one(config, action) {
     return event;
   };
   const flush = async () => { const pending = timers.splice(0); for (const timer of pending) timer.fn(); await settle(); };
-  return action({ fetches, submit, input, paste, flush, editor, area, picks, language, paper, back, replaceCount: () => replacements,
+  return action({ fetches, submit, input, paste, flush, editor, area, picks, paper, replaceCount: () => replacements,
     parseCount: () => parseCount, vp, capNotes, writes, notices: [...Object.values(vp), ...Object.values(capNotes)] });
 }
 
 const rows = [
   () => one({ tree: "good" }, async c => { await c.submit(); return c.fetches.length === 1 && c.replaceCount() === 1; }),
-  () => one({ template: true }, async c => {
-    await c.input(c.language);
-    if (c.replaceCount() !== 1 || c.editor.hasAttribute("data-sin-guardar") || c.paper.getAttribute("lang") !== "en"
-        || c.back.getAttribute("value") !== "/plantillas/editar/demo?fuente=editor&idioma=en") return false;
-    c.area.value = "edited";
-    c.language.value = "es";
-    await c.input(c.language);
-    return c.replaceCount() === 2 && c.editor.hasAttribute("data-sin-guardar") && c.paper.getAttribute("lang") === "es";
-  }),
   () => one({ responses: [{ status: 200, type: "text/plain", body: "<div></div>" }] }, async c => {
     await c.submit(); return c.fetches.length === 1 && c.replaceCount() === 0 && !c.vp.fallo.hidden;
   }),

@@ -28,7 +28,9 @@ kb/payloads/bad-epoll-cve-2026-46242/
 control-plane.env
 cookies.txt
 
-# Toolbox build artifacts: the saved image.
+# Toolbox build artifacts: transient KB + agent-roster staging for `make build-pi`, and the saved image.
+toolbox/_kb/
+toolbox/_agents/
 toolbox/*.tar.gz
 
 # gekko-guard per-engagement allowlist (holds target IPs)

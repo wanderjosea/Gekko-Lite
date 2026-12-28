@@ -11,6 +11,7 @@ import secrets
 import stat
 import tempfile
 from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
 
 from findings_pkg import contract, io_safe, postgres
@@ -39,6 +40,10 @@ def workspace(root: Path, name: str) -> Path:
 
 def _private_dir(path: Path) -> None:
     path.mkdir(mode=0o700, exist_ok=True)
+    _check_private(path)
+
+
+def _check_private(path: Path) -> None:
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
         _refuse("unsafe_state")
@@ -160,41 +165,64 @@ def _install_id(root: Path) -> str:
     return state["id"]
 
 
-def init(root: Path) -> None:
-    active_config, admin_config = config(), config(admin=True)
-    active_config.checked()
-    connection = {
-        "socket_dir": active_config.socket_dir, "database": active_config.database,
-        "user": active_config.user, "schema": active_config.schema, "password_env": active_config.password_env,
-    }
+def init(root: Path, *, runtime: postgres.Config | None = None, prepare=None, target=None) -> None:
+    active_config = (runtime or config()).checked()
+    connection = asdict(active_config)
     state = root / STATE
     _private_dir(state)
     with _lock(state / "findings.lock"):
         marker = state / "findings-installation.json"
         known = _read_state(marker)
-        if known is None:
-            _write_state(marker, {"id": secrets.token_hex(16), "root": _root_key(root),
-                                  "history_key": secrets.token_hex(32), "connection": connection})
-        elif known.get("connection") != connection:
-            _refuse("installation_connection_mismatch")
         gen_path = state / "findings-generation.json"
         generation = _read_state(gen_path)
-        if generation is not None and generation.get("state") == "pending" and generation.get("upgrade") is not True:
-            _refuse("another_cut_pending")
-        upgrading = generation is not None and (
-            generation.get("upgrade") is True
-            or (isinstance(generation.get("capabilities"), dict)
-                and generation["capabilities"].get("schema", 0) < postgres.SCHEMA_VERSION)
-        )
-        if upgrading:
-            _write_state(gen_path, {"state": "pending", "upgrade": True, "target_schema": postgres.SCHEMA_VERSION})
-            _sync_dir(state)
-        postgres.provision(active_config, install_id=_install_id(root), admin=admin_config)
-        if upgrading:
-            store(root).check()
-            _write_state(gen_path, {"state": "ready", "generation": secrets.token_hex(16),
-                                    "capabilities": capabilities("postgresql")})
-            _sync_dir(state)
+        if known is not None and known.get("connection") != connection:
+            _refuse("installation_connection_mismatch")
+        # Persist intent first. A legacy marker alone cannot prove an interrupted init.
+        initial = generation is None or "initial" in generation
+        if initial:
+            if generation is None and known is not None:
+                _refuse("compatibility_unverified")
+            identity = generation.get("initial") if generation else secrets.token_hex(16)
+            intent = {"state": "pending", "initial": identity, "root": _root_key(root),
+                      "connection": connection, "target_schema": postgres.SCHEMA_VERSION}
+            if target is not None:
+                intent["target"] = target
+            if generation is None:
+                _write_state(gen_path, intent)
+            elif (not isinstance(identity, str) or not HEX.fullmatch(identity) or generation != intent
+                  or (known is not None and _install_id(root) != identity)):
+                _refuse("installation_mismatch")
+            if known is None:
+                _write_state(marker, {"id": identity, "root": intent["root"],
+                                      "history_key": secrets.token_hex(32), "connection": connection})
+        else:
+            if prepare is not None:
+                _refuse("installation_changed")
+            upgrade = {"state": "pending", "upgrade": True, "target_schema": postgres.SCHEMA_VERSION}
+            if generation != upgrade:
+                if generation.get("state") == "pending":
+                    _refuse("another_cut_pending")
+                metadata = compatibility_metadata(root)
+                if metadata.get("state") != "ready":
+                    _refuse("compatibility_unverified")
+                caps = metadata["capabilities"]
+                if caps == capabilities("postgresql"):
+                    store(root).check()
+                    return
+                if caps.get("schema") not in (1, 2) or caps != dict(capabilities("postgresql"), schema=caps["schema"]):
+                    _refuse("compatibility_unverified")
+                _write_state(gen_path, upgrade)
+        repository = store(root)
+        if prepare is None:
+            postgres.provision(active_config, install_id=repository.install_id, admin=config(admin=True))
+        else:
+            prepare(repository)
+        repository.check(restricted=prepare is not None)
+        ready = {"state": "ready", "generation": secrets.token_hex(16),
+                 "capabilities": capabilities("postgresql")}
+        if initial:
+            ready["empty_installation"] = repository.install_id
+        _write_state(gen_path, ready)
 
 
 def store(root: Path) -> postgres.Store:
@@ -244,14 +272,24 @@ def binding(ledger: Path) -> tuple[postgres.Store, str] | None:
     root = root_of(ledger)
     if root is None:
         return None
+    if _kind(root / STATE) not in {"directory", "absent"}:
+        _refuse("unsafe_state")
     if _kind(root / STATE / "findings-installation.json") == "absent":
         if (_kind(ledger) == "directory" or os.environ.get("GEKKO_PG_SOCKET")
                 or _kind(root / STATE / "findings-generation.json") != "absent"):
             _refuse("not_initialized")
         return None
     space = workspace(root, ledger.parent.name)
-    if _kind(space / LEDGER) != "directory":
+    kind = _kind(space / LEDGER)
+    private = _kind(space / CUT)
+    if kind != "directory":
+        if private != "absent":
+            _refuse("cut_inconsistent")
+        if kind == "other" or (kind == "file" and ledger.lstat().st_nlink != 1):
+            _refuse("not_regular")
         _refuse("migration_pending")
+    if private != "directory":
+        _refuse("cut_inconsistent")
     journal = _read_state(space / CUT / "cut.json")
     if journal is None:
         _refuse("cut_inconsistent")
@@ -271,11 +309,13 @@ def binding(ledger: Path) -> tuple[postgres.Store, str] | None:
     return repo, space.name
 
 
-def _source(path: Path, provenance: dict | None = None) -> tuple[str, list[dict]]:
+def _source(path: Path, provenance: dict | None = None) -> tuple[str, list[dict], os.stat_result | None]:
     try:
-        raw, _ = io_safe._read_regular(path, io_safe.LEDGER_MAX_BYTES)
+        raw, info = io_safe._read_regular(path, io_safe.LEDGER_MAX_BYTES)
     except FileNotFoundError:
-        return "new", []
+        return "new", [], None
+    if info.st_nlink != 1:
+        _refuse("not_regular")
     token = "file:" + hashlib.sha256(raw).hexdigest()
     evidence = {}
     if provenance is not None:
@@ -330,12 +370,48 @@ def _source(path: Path, provenance: dict | None = None) -> tuple[str, list[dict]
                 _refuse("migration_reference")
             child = parent
         checked.update(seen)
-    return token, rows
+    return token, rows, info
 
 
-def check(root: Path, name: str, provenance: dict | None = None) -> dict:
-    token, rows = _source(workspace(root, name) / LEDGER, provenance)
-    return {"source": token, "rows": len(rows)}
+def local_scope(space: Path) -> bool:
+    try:
+        info = (space / "scope.txt").lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def _review(root: Path, space: Path, token: str, count: int, info: os.stat_result | None) -> str:
+    metadata = compatibility_metadata(root)
+    if metadata.get("capabilities") != capabilities("postgresql"):
+        _refuse("compatibility_unverified")
+    directory = workspace(root, space.name).lstat()
+    if not local_scope(space):
+        _refuse("invalid_workspace")
+    version = None
+    if info is not None:
+        current = (space / LEDGER).lstat()
+        if not os.path.samestat(current, info) or current.st_ctime_ns != info.st_ctime_ns:
+            _refuse("source_changed")
+        version = (info.st_dev, info.st_ino, info.st_ctime_ns)
+    identity = [metadata["installation_id"], metadata["generation"], space.name, directory.st_dev,
+                directory.st_ino, version, token, count]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def check(root: Path, name: str, provenance: dict | None = None, *, review: bool = False) -> dict:
+    space = workspace(root, name)
+    if review:
+        diagnostic = status(root, name)
+        if diagnostic.get("pending") != "workspace":
+            _refuse("not_pending" if diagnostic["state"] == "ready" else diagnostic["state"])
+        if store(root).import_receipt(name) is not None:
+            _refuse("cut_inconsistent")
+    token, rows, info = _source(space / LEDGER, provenance)
+    result = {"source": token, "rows": len(rows)}
+    if review:
+        result["review"] = _review(root, space, token, len(rows), info)
+    return result
 
 
 def _exchange(live_fd: int, archive_fd: int) -> None:
@@ -376,46 +452,66 @@ def _cancel_unsupported_exchange(generation, live, archive, journal, database, n
         _write_state(generation, previous)
 
 
-def activate(root: Path, name: str, expected: str, provenance: dict | None = None) -> dict:
+def activate(root: Path, name: str, expected: str | None, provenance: dict | None = None, *, review: str | None = None) -> dict:
     """Install the permanent barrier before publishing rows, including on retry."""
+    from findings_pkg.ledger import database_snapshot
+
     space = workspace(root, name)
     state = root / STATE
     live, private = space / LEDGER, space / CUT
     archive, journal = private / "legacy.jsonl", private / "cut.json"
     generation = state / "findings-generation.json"
-    database = store(root)
+    if _kind(state) != "directory":
+        _refuse("not_initialized")
+    if expected is None and review is None:
+        _refuse("source_changed")
     with _lock(state / "findings.lock"), _lock(space, directory=True) as space_fd:
+        if not os.path.samestat(os.fstat(space_fd), workspace(root, name).lstat()):
+            _refuse("source_changed")
+        current = _read_state(generation)
+        if current and ("initial" in current or "upgrade" in current):
+            _refuse("migration_pending")
+        database = store(root)
         receipt = database.import_receipt(name)
-        _private_dir(private)
+        if _kind(private) != "absent":
+            _check_private(private)
         cut = _read_state(journal)
         if cut is not None and cut.get("restore") is True:
             _refuse("destination_is_restore")
         if cut is None:
-            if receipt or _kind(live) not in {"file", "absent"}:
+            if receipt or _kind(live) not in {"file", "absent"} or (review is not None and _kind(private) != "absent"):
                 _refuse("cut_inconsistent")
-            token, _ = _source(live, provenance)
-            if token != expected:
+            cut = {"id": secrets.token_hex(16)}
+        elif review is not None:
+            # A repeated confirmation may only observe its own completed import.
+            if cut.get("review") != review or not receipt or not current or current.get("state") != "ready":
                 _refuse("source_changed")
-            cut = {"id": secrets.token_hex(16), "source": token, "provenance": provenance}
-            _write_state(journal, cut)
-            _sync_dir(space)
         if not isinstance(cut.get("id"), str) or not HEX.fullmatch(cut["id"]):
             _refuse("cut_journal_mismatch")
-        current = _read_state(generation)
         if current and current.get("state") == "pending" and current.get("cut") != cut["id"]:
             _refuse("another_cut_pending")
         kind = _kind(live)
         if kind == "directory":
-            if cut.get("source") != expected or (provenance is not None and provenance != cut.get("provenance")):
+            if (expected is not None and cut.get("source") != expected
+                    or provenance is not None and provenance != cut.get("provenance")):
                 _refuse("cut_journal_mismatch")
-            token, rows = _source(archive, cut.get("provenance"))
-            if token != expected or (receipt is not None and receipt != (cut["id"], token)):
+            token, rows, _ = _source(archive, cut.get("provenance"))
+            if token != cut.get("source") or (receipt is not None and receipt != (cut["id"], token)):
                 _refuse("cut_inconsistent")
         elif kind in ("file", "absent") and receipt is None:
+            if review is not None:
+                database.check()
             verified_provenance = provenance if provenance is not None else cut.get("provenance")
-            token, rows = _source(live, verified_provenance)
-            if token != expected:
+            token, rows, info = _source(live, verified_provenance)
+            if expected is not None and token != expected:
                 _refuse("source_changed")
+            if review is not None:
+                if review != _review(root, space, token, len(rows), info):
+                    _refuse("source_changed")
+                cut["review"] = review
+            elif cut.get("source") != token:
+                cut.pop("review", None)
+            _private_dir(private)
             prepared = current is not None and current.get("state") == "pending"
             if not prepared:
                 cut["previous_generation"] = current
@@ -439,8 +535,9 @@ def activate(root: Path, name: str, expected: str, provenance: dict | None = Non
                         raise
                 finally:
                     os.close(archive_fd)
-                verified, _ = _source(archive, cut.get("provenance"))
-                if verified != token:
+                verified, _, saved = _source(archive, cut.get("provenance"))
+                if (verified != token or not saved or not os.path.samestat(saved, info)
+                        or saved.st_mode != info.st_mode):
                     _refuse("cut_inconsistent")
         else:
             _refuse("cut_inconsistent")
@@ -453,6 +550,9 @@ def activate(root: Path, name: str, expected: str, provenance: dict | None = Non
         if not current or current.get("state") != "ready" or receipt is None:
             _write_state(generation, {"state": "ready", "generation": secrets.token_hex(16),
                                       "capabilities": capabilities("postgresql")})
+        snapshot = database_snapshot(live, require_ready=True)
+        if snapshot is None or snapshot[1] < 1 or (snapshot[1] == 1 and snapshot[0] != rows):
+            _refuse("cut_inconsistent")
         return {"state": "active", "source": token}
 
 
@@ -471,13 +571,13 @@ def command(args) -> None:
         elif args.migration_action == "status":
             result = status(root, args.workspace)
         elif args.migration_action == "check":
-            result = check(root, args.workspace, provenance)
+            result = check(root, args.workspace, provenance, review=args.review)
         elif args.migration_action == "backup":
             result = backup.backup(root, args.workspace, Path(args.destination))
         elif args.migration_action == "restore":
             result = backup.restore(root, args.workspace, Path(args.archive))
         else:
-            result = activate(root, args.workspace, args.source, provenance)
+            result = activate(root, args.workspace, args.source, provenance, review=args.review)
     except backup_store.BackupStoreError as exc:
         _refuse(exc.code)
     except postgres.StoreError as exc:
@@ -489,6 +589,12 @@ def command(args) -> None:
 
 def status(root: Path, name: str | None = None) -> dict:
     try:
+        if _kind(root / STATE) not in {"directory", "absent"}:
+            _refuse("unsafe_state")
+        generation = _read_state(root / STATE / "findings-generation.json")
+        if generation and generation.get("state") == "pending":
+            cause = "cut" if "cut" in generation else "installation"
+            return {"state": "migration_pending", "pending": cause}
         if _read_state(root / STATE / "findings-installation.json") is None:
             configured = config().checked()
             if not (Path(configured.socket_dir) / ".s.PGSQL.5432").exists():
@@ -496,17 +602,20 @@ def status(root: Path, name: str | None = None) -> dict:
         repository = store(root)
         if not (Path(repository.config.socket_dir) / ".s.PGSQL.5432").exists():
             return {"state": "service_absent"}
-        generation = _read_state(root / STATE / "findings-generation.json")
-        if generation and generation.get("state") == "pending" and generation.get("upgrade") is True:
-            return {"state": "migration_pending"}
+        if generation is None:
+            return {"state": "migration_pending", "pending": "installation"}
+        if compatibility_metadata(root).get("capabilities") != capabilities("postgresql"):
+            return {"state": "schema_incompatible"}
         repository.check()
-        if generation and generation.get("state") == "pending":
-            return {"state": "migration_pending"}
         if name is not None:
+            from findings_pkg.ledger import database_snapshot
             path = workspace(root, name) / LEDGER
-            binding(path)
+            if database_snapshot(path, require_ready=True) is None:
+                _refuse("not_initialized")
         return {"state": "ready", "schema": postgres.SCHEMA_VERSION}
     except io_safe.Refusal as exc:
+        if exc.kind == "migration_pending":
+            return {"state": "migration_pending", "pending": "workspace"}
         return {"state": exc.kind}
     except postgres.StoreError as exc:
         return {"state": exc.code}

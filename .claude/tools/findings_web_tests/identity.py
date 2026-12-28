@@ -98,8 +98,8 @@ def selftest_client_logo_web(ok, tmp: Path) -> None:
        and 'value="quitar"' in after[2] and len(box_imgs) == 1 and base64.b64decode(box_imgs[0]) == clean and f"Logo del cliente SHA-256: <code>{hashlib.sha256(stored).hexdigest()}</code>" in after[2],
        "uploading a PNG with a tEXt canary stores only its clean copy (0600 in a 0700 folder) under that workspace; the preview cover shows one fixed <img class=dcliente> with the clean bytes, Procedencia gives its sha256")
     one_logo = re.search(r'id="identidad-p"( open)?><summary>.*?<span class="chip">([^<]+)</span>', after[2])
-    ok("REQ-RPT-021", one_logo and one_logo.groups() == (None, "Logo por defecto + cliente"),
-       f"with the client's logo stored the Identidad chip says «Logo por defecto + cliente» (spec 029 D9: fixed words) and the panel stays closed: {one_logo and one_logo.groups()}")
+    ok("REQ-RPT-021", one_logo and one_logo.groups() == (None, "Gekko + cliente"),
+       f"with the client's logo stored the Identidad chip says «Gekko + cliente» (spec 029 D9: fixed words) and the panel stays closed: {one_logo and one_logo.groups()}")
     other = page("ws2")
     after_downloads = downloads()
     sha_logo = hashlib.sha256(stored).hexdigest()

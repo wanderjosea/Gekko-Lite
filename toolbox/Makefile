@@ -2,15 +2,23 @@
 # run here for local analysis on pulled-back artifacts; run on the operator's
 # box for live-target work. The target is never baked in — pass it at runtime.
 IMAGE      := gekko-toolbox
+PI_IMAGE   := gekko-toolbox-pi
 # PDF maintenance needs neither Git nor a toolbox image tag.
 TAG        = $(shell date -u +%Y%m%d)
 REPO_ROOT  = $(shell git rev-parse --show-toplevel)
 RUN        = docker run --rm -it -v $(REPO_ROOT):/work -w /work $(IMAGE):latest
 
-.PHONY: build build-pdf recover-pdf shell run vpn versions save help
+.PHONY: build build-pi build-pdf recover-pdf shell run vpn versions save help
 
 build:     ## Build the image (tags :latest and :YYYYMMDD)
 	docker build -t $(IMAGE):latest -t $(IMAGE):$(TAG) .
+
+build-pi:  ## Build the pi-agent image (toolbox + pi + baked KB & operator profile)
+	cp -r $(REPO_ROOT)/kb _kb && \
+	  cp -r $(REPO_ROOT)/.pi/agents _agents && rm -f _agents/README.md && \
+	  ( docker build -f Dockerfile.pi --build-arg BASE=$(IMAGE):latest \
+	      -t $(PI_IMAGE):latest -t $(PI_IMAGE):$(TAG) . ; \
+	    rc=$$? ; rm -rf _kb _agents ; exit $$rc )
 
 build-pdf: ## Import the approved offline PDF image into the local rootless store
 	/usr/bin/python3 -IB pdf/install.py install

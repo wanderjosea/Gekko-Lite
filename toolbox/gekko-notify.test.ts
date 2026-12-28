@@ -1030,7 +1030,7 @@ test('T5 locks after three wrong PINs across restart and reactivate clears it', 
   f.updates.push(callback(approve, message)); await f.tick();
   for (let attempt = 0; attempt < 3; attempt++) await enterPin(f, message, '000000');
   assert.equal((await f.cli('status')).approvals, 'locked');
-  assert.match(f.texts().join('\n'), /bloqueada.*reactivate --json/);
+  assert.match(f.texts().join('\n'), /bloqueada/);
   assert.ok(f.calls.some(c => c.method === 'deleteMessage' && c.args.message_id === message));
   assert.match(readFileSync(f.env.GEKKO_AUDIT, 'utf8'), /"action":"locked"/);
   await f.restart(); assert.equal((await f.cli('status')).approvals, 'locked');
@@ -1114,12 +1114,12 @@ test('T8 audits every decision outcome and warns when delivery is uncertain', as
   f.approvalResult({ ok: false, reason: 'timeout' });
   await f.push(event('dialog', 'result-ws', { id: 'result-2', technique: 'bruteforce', duration: 60, exec: 'toolbox' })); await f.tick();
   await rejectLatest();
-  assert.match(f.texts().join('\n'), /estado.*incierto.*Verificalo en la TUI/i);
+  assert.match(f.texts().join('\n'), /estado.*incierto.*GUI.*TUI/i);
 
   f.approvalResult({ ok: false, reason: 'closed' });
   await f.push(event('dialog', 'result-ws', { id: 'result-3', technique: 'bruteforce', duration: 60, exec: 'toolbox' })); await f.tick();
   await rejectLatest();
-  assert.match(f.texts().join('\n'), /estado.*incierto.*Verificalo en la TUI/i);
+  assert.match(f.texts().join('\n'), /estado.*incierto.*GUI.*TUI/i);
 
   f.approvalResult(new Error('sender failed'));
   await f.push(event('dialog', 'result-ws', { id: 'result-4', technique: 'bruteforce', duration: 60, exec: 'toolbox' })); await f.tick();

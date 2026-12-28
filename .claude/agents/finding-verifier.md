@@ -6,7 +6,7 @@ description: >-
   user says "verify this finding", "is this real", "corroborate before I report
   it", or to flip a ledger finding from hypothesis to confirmed/refuted.
 tools: Read, Grep, Glob, Bash
-model: claude-sonnet-4-6
+model: sonnet
 color: yellow
 ---
 
@@ -55,6 +55,7 @@ The main session flips the ledger from your verdict — an `inconclusive` verdic
 leaves the finding as `triaged` (do not `set` it, it needs more work):
 `.claude/tools/findings.py set --ledger <path> --id <id> --status confirmed|refuted`
 (`refuted` needs `--refutation "<what was tested and what came out>"`: the ledger refuses the flip without it; put your `basis`/`break` there).
+Whenever possible, verify that a visual screenshot under `screenshots/{browser,generated,original}/` backs the `confirmed` or `refuted` verdict (or state in `basis`/`need` the screenshot capture the main session must save alongside the status flip).
 Valid status flow: `hypothesis` → `triaged` (after 7Q gate) → `confirmed` | `refuted`. After a fix, a `confirmed` finding goes to `remediated` (`findings.py set --status remediated --retest "<what was re-tested and the result>"`; only from `confirmed`, the note is mandatory); a failed re-test sends it back to `confirmed`.
 
 ## Constraints

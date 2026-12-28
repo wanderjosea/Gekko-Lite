@@ -31,6 +31,16 @@ printf 'x\n\nGenerated with Claude Code\n'                           >"$m"; chec
 echo "pre-commit (scope + secrets):"
 pc="$TMP/pc"; git init -q "$pc"; git -C "$pc" config user.email t@t; git -C "$pc" config user.name t
 tok="ghp_$(printf 'A%.0s' $(seq 36))"   # matches gh-token regex; no literal in source
+write_fixture() {
+  local f="$1"
+  mkdir -p "$(dirname "$f")"
+  case "$f" in
+    specs/SECURITY-GUARDRAILS-SPEC.md) printf '# SECURITY-GUARDRAILS-SPEC\n\n## 1. Frontera\n\n## 3. Requisitos\n\n## 4. Huecos\n' >"$f" ;;
+    specs/guardrails/*.md) printf '### REQ-TST-001 — Caso válido\nLa prueba MUST pasar.\n' >"$f" ;;
+    .githooks/trust-boundary.txt) cp "$HOOKS/trust-boundary.txt" "$f" ;;
+    *) echo x >"$f" ;;
+  esac
+}
 pc_case() { # <desc> <block|allow> <relpath> <content>
   local desc="$1" want="$2" f="$3" content="$4"
   ( cd "$pc" && git reset -q && git clean -fdq && mkdir -p "$(dirname "$f")" \
@@ -40,6 +50,18 @@ pc_case() { # <desc> <block|allow> <relpath> <content>
 pc_case "engagements/ staged blocked" block "engagements/loot.txt" "secret loot"
 pc_case "*.ovpn staged blocked"       block "client.ovpn"          "remote vpn 1194"
 pc_case "gh token staged blocked"     block "config.env"           "TOKEN=$tok"
+( cd "$pc" && git reset -q && git clean -fdq && { printf 'TOKEN=%s\n' "$tok"; seq 399999; } >large.txt && git add large.txt ) >/dev/null 2>&1
+check "gh token en línea 1 de diff de 400 000 líneas blocked sin gitleaks" block env PATH=/usr/bin:/bin bash -c "cd '$pc' && '$HOOKS/pre-commit'"
+# gitleaks itself, under the repository's own .gitleaks.toml: a token shape the regex above does not
+# know must still be blocked. A configuration that loads no rules lets it through.
+if command -v gitleaks >/dev/null 2>&1; then
+  gl_tok="glpat-$(printf '%s%s' x9Kq2LmN7p Rt4VwY8zAb)"   # assembled at runtime; no literal in source
+  ( cd "$pc" && git reset -q && git clean -fdq && cp "$HOOKS/../.gitleaks.toml" .gitleaks.toml \
+      && printf 'TOKEN=%s\n' "$gl_tok" >config.env && git add -A ) >/dev/null 2>&1
+  check "token que sólo detecta gitleaks blocked con la configuración del repo" block bash -c "cd '$pc' && '$HOOKS/pre-commit'"
+else
+  printf '  - gitleaks ausente: caso de gitleaks omitido\n'
+fi
 pc_case "clean file passes"           allow "notes.md"             "just some notes"
 pc_case "path embedding IPv4 blocked" block "nmap_10.1.2.3"        "nmap scan output"
 pc_case "recon capture blocked"       block "scan.nmap"            "host up"
@@ -48,12 +70,16 @@ pc_case "nested html passes"          allow "kb/_graph/kb-graph.html" "<html>kb<
 # frontera de confianza ↔ spec viva (pc_case stagea 1 archivo; aquí se stagean varios)
 pc_multi() { # <desc> <block|allow> <files...>   (env GEKKO_SPEC_UNCHANGED se hereda)
   local desc="$1" want="$2"; shift 2
-  ( cd "$pc" && git reset -q && git clean -fdq && for f in "$@"; do mkdir -p "$(dirname "$f")"; echo x >"$f"; done && git add -A ) >/dev/null 2>&1
+  ( cd "$pc" && git reset -q && git clean -fdq && for f in "$@"; do write_fixture "$f"; done && git add -A ) >/dev/null 2>&1
   check "$desc" "$want" bash -c "cd '$pc' && '$HOOKS/pre-commit'"
 }
 pc_multi "boundary file alone blocked"            block "toolbox/gekko-guard.ts"
+pc_multi "optional setup blocked without spec"    block "tools/setup_onboarding.py"
+pc_multi "extension pins blocked without spec"    block "tools/setup-pi-lock.json"
 pc_multi "web test module alone blocked"          block ".claude/tools/findings_web_ratings_selftest.py"
 pc_multi "web test package alone blocked"         block ".claude/tools/findings_web_tests/pdf.py"
+pc_multi "boundary glob cruza subdirectorios"     block "toolbox/guard/deep/x.ts"
+pc_multi ".github glob cruza subdirectorios"      block ".github/workflows/ci.yml"
 pc_multi "boundary + spec allowed"                allow "toolbox/gekko-guard.ts" "specs/SECURITY-GUARDRAILS-SPEC.md"
 pc_multi "boundary + area spec allowed"           allow "toolbox/gekko-guard.ts" "specs/guardrails/guard.md"
 pc_multi "boundary + feature spec blocked"        block "toolbox/gekko-guard.ts" "specs/001-x/spec.md"
@@ -64,11 +90,12 @@ pc_multi "non-boundary file allowed"              allow "toolbox/other.ts"
 pc_hist() { # <desc> <block|allow> <base files, space-separated> <change snippet>
   local desc="$1" want="$2" base="$3" change="$4" r; r="$(mktemp -d -p "$TMP")"
   ( cd "$r" && git init -q && git config user.email t@t && git config user.name t \
-    && for f in $base; do mkdir -p "$(dirname "$f")"; seq 1 40 >"$f"; done \
+    && for f in $base; do write_fixture "$f"; done \
     && git add -A && git commit -q --no-verify -m base && eval "$change" && git add -A ) >/dev/null 2>&1
   check "$desc" "$want" bash -c "cd '$r' && '$HOOKS/pre-commit'"
 }
 S=specs/SECURITY-GUARDRAILS-SPEC.md
+pc_case "spec con encabezados incrustados bloqueada" block "$S" "nothing # SECURITY-GUARDRAILS-SPEC ## 1. ## 3. ## 4."
 pc_case "non-ASCII engagements/ path blocked"      block "engagements/cliénte/ñ.txt" "loot"
 pc_case "non-ASCII *.ovpn path blocked"            block "ñ/cliente.ovpn"            "remote"
 pc_hist "engagements/ deletion allowed"            allow "engagements/a.txt" 'git rm -q engagements/a.txt'
@@ -82,13 +109,40 @@ GEKKO_SPEC_UNCHANGED=1 pc_hist "spec delete blocked even with override" block "$
 GEKKO_SPEC_UNCHANGED=1 pc_hist "spec rename blocked even with override" block "$S" "git mv $S specs/x.md"
 GEKKO_SPEC_UNCHANGED=1 pc_hist "area spec delete blocked even with override" block "specs/guardrails/red.md" "git rm -q specs/guardrails/red.md"
 GEKKO_SPEC_UNCHANGED=1 pc_hist "area spec rename blocked even with override" block "specs/guardrails/red.md" "git mv specs/guardrails/red.md specs/guardrails/x.md"
+GEKKO_SPEC_UNCHANGED=1 pc_hist "trust boundary delete blocked even with override" block ".githooks/trust-boundary.txt" "git rm -q .githooks/trust-boundary.txt"
+GEKKO_SPEC_UNCHANGED=1 pc_hist "trust boundary rename blocked even with override" block ".githooks/trust-boundary.txt" "git mv .githooks/trust-boundary.txt .githooks/x.txt"
+pc_bad_spec() {
+  local desc="$1" f="$2" kind="$3" r; r="$(mktemp -d -p "$TMP")"
+  ( cd "$r" && git init -q && git config user.email t@t && git config user.name t && write_fixture "$f" && git add -A && git commit -q --no-verify -m base
+    case "$kind" in empty) : >"$f" ;; text) echo x >"$f" ;; link) rm "$f"; ln -s /dev/null "$f" ;; esac
+    git add -A ) >/dev/null 2>&1
+  check "$desc" block env GEKKO_SPEC_UNCHANGED=1 bash -c "cd '$r' && '$HOOKS/pre-commit'"
+}
+for f in "$S" specs/guardrails/red.md; do
+  pc_bad_spec "$f vacío bloqueado con override" "$f" empty
+  pc_bad_spec "$f inválido bloqueado con override" "$f" text
+  pc_bad_spec "$f symlink bloqueado con override" "$f" link
+done
+pc_bad_spec "trust-boundary staged vacío bloqueado" .githooks/trust-boundary.txt empty
+pc_bad_spec "trust-boundary staged symlink bloqueado" .githooks/trust-boundary.txt link
+pc_hook_boundary() { # <desc> <missing|empty|link>
+  local desc="$1" kind="$2" r h; r="$(mktemp -d -p "$TMP")"; h="$r/hooks"
+  mkdir -p "$h"; cp "$HOOKS/pre-commit" "$h/pre-commit"; cp "$HOOKS/trust-boundary.txt" "$h/trust-boundary.txt"
+  case "$kind" in missing) rm "$h/trust-boundary.txt" ;; empty) : >"$h/trust-boundary.txt" ;; link) rm "$h/trust-boundary.txt"; ln -s /dev/null "$h/trust-boundary.txt" ;; esac
+  ( cd "$r" && git init -q repo && cd repo && git config user.email t@t && git config user.name t && echo x >notes.md && git add notes.md ) >/dev/null 2>&1
+  check "$desc" block bash -c "cd '$r/repo' && '$h/pre-commit'"
+}
+pc_hook_boundary "hook sin trust-boundary falla cerrado" missing
+pc_hook_boundary "hook con trust-boundary vacío falla cerrado" empty
+pc_hook_boundary "hook con trust-boundary symlink falla cerrado" link
 pc_hist "rename adding a token blocked"            block "notes.md"               "git mv notes.md n2.md && echo \"T=$tok\" >>n2.md"
 GEKKO_SPEC_UNCHANGED=0 pc_multi "override=0 blocked"   block "toolbox/gekko-guard.ts"
 GEKKO_SPEC_UNCHANGED=yes pc_multi "override=yes blocked" block "toolbox/gekko-guard.ts"
-for b in toolbox/gekko-panel-selftest.ts toolbox/pi-core-selftest.ts \
+for b in toolbox/gekko-panel-selftest.ts toolbox/pi-core-selftest.ts toolbox/workspace/containers.ts toolbox/panel/admission.ts toolbox/guard/decide.ts \
          .claude/tools/findings_web.py .claude/tools/findings_pkg/io_safe.py .claude/tools/findings_web_pkg/core.py \
          tools/report-test.sh tools/toolbox-test.sh \
-         tools/gekko-op.sh tools/gekko-op-socks.py tools/gekko-op-socks-selftest.py; do
+         tools/gekko-op.sh tools/gekko-op-bin.sh tools/gekko-op-go/main.go \
+         tools/gekko-endpoint.sh toolbox/gekko-endpoint-cli.ts toolbox/workspace/endpoints.ts toolbox/guard/tui-endpoint.ts; do
   pc_multi "boundary $b alone blocked" block "$b"
 done
 
@@ -97,7 +151,7 @@ done
 pc_rt() {
   local desc="$1" want="$2" code="$3" marker="$4" r; shift 4; r="$(mktemp -d -p "$TMP")"
   ( cd "$r" && git init -q && git config user.email t@t && git config user.name t \
-    && for f in "$@"; do mkdir -p "$(dirname "$f")"; echo x >"$f"; done \
+    && for f in "$@"; do write_fixture "$f"; done \
     && if [ "$code" != none ]; then mkdir -p tools && printf 'touch "%s/ran"\nexit %s\n' "$r" "$code" >tools/report-test.sh; fi \
     && git add -A "$@" ) >/dev/null 2>&1
   check "$desc" "$want" bash -c "cd '$r' && '$HOOKS/pre-commit'"
@@ -120,7 +174,7 @@ pc_rt "logo solo, stub ok allowed"             allow 0    yes .claude/tools/repo
 
 echo "pre-push (AI attribution in commits):"
 pp="$TMP/pp"; git init -q "$pp"; git -C "$pp" config user.email t@t; git -C "$pp" config user.name t
-( cd "$pp"
+( cd "$pp" || exit
   echo a >a && git add a && git commit -q -m "clean one"
   git rev-parse HEAD >"$TMP/clean"
   echo b >b && git add b && printf 'bad\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n' | git commit -q -F -

@@ -17,7 +17,8 @@ if git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
     git -C "$root" status --porcelain --untracked-files=all -- toolbox tools .pi .githooks .claude/tools .claude/agents .claude/rules .claude/skills | sed -E 's/^.{3}//'
     git -C "$root" ls-files --others --ignored --exclude-standard -- .pi
   } 2>/dev/null | grep -v '^$' | sort -u)"
-  if printf '%s\n' "$changed" | grep -qx 'toolbox/gekko-guard.ts'; then echo "el guard difiere de HEAD: toolbox/gekko-guard.ts"; fi
+  guard="$(printf '%s\n' "$changed" | grep -Ex 'toolbox/(gekko-guard\.ts|guard/.*)' | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
+  if [ -n "$guard" ]; then echo "el guard difiere de HEAD: $guard"; fi
   if [ -n "$changed" ]; then
     echo "$(printf '%s\n' "$changed" | grep -c .) archivos del arnés (toolbox/ tools/ .pi/ .githooks/ .claude/) difieren de HEAD o están sin trackear: $(printf '%s\n' "$changed" | head -3 | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
   fi

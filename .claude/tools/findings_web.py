@@ -7,66 +7,38 @@
 
 Serves the local findings, analysis, knowledge base and report views on 127.0.0.1.
 Interactive pages use a CSP-pinned script. Report downloads use the saved draft.
-State changes use set_row. Edits and applying or undoing chat proposals use set_fields.
+An individually confirmed migration uses cut.activate. State changes use set_row. Edits and applying or undoing chat proposals use set_fields.
 Operator comments stay in <workspace>/.gekko-web/ and never appear in reports.
 The one outbound connection is the question to the Provider of .gekko-state/env (ask_provider), made inside a "preguntar" POST.
 `respond` dispatches requests to the views and actions.
 """
 from __future__ import annotations
-import argparse, atexit, base64, bisect, codecs, contextlib, copy, dataclasses, errno, fcntl, hashlib, hmac, html, html.parser, http.client, http.server, ipaddress, json, math, os, re, secrets, select, shlex, shutil, signal, socket, ssl, stat, subprocess, sys, threading, time, traceback
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from http import HTTPStatus
-from itertools import accumulate
+import argparse, contextlib, dataclasses, http.client, http.server, os, re, select, signal, socket, subprocess, sys, threading, time, traceback
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs
 
 _TOOLS_DIR = str(Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
-from findings_pkg import io_safe
-from findings import (
-    ACCENTS, ACCENT_PROPIO, BUILTIN, COMMENTS_PARTS, COMMENT_MAX_BYTES, CVSS_METRICS, COLOR_RE, DOC, DRAFT_FIELD_MAX,
-    DRAFT_KEYS, DRAFT_MAX_BYTES, DRAFT_MAX_KEYS, EDIT_FIELDS, EXTRA_MAX, Figure,
-    GALLERY_IMAGE_MAX_BYTES, GALLERY_MAX_LIVE, IMAGE_EXT, IMAGE_MAX_BYTES, LABELS,
-    MARCAS_MAX, MARCA_ID, Marca, ONE_LINE, PAPELES, PIE_MAX, Plantilla,
-    REPORT_IMAGES_MAX_BYTES, Refusal, SEVERITIES, SHA_RE, SIZE_DEFAULT, STATUSES,
-    POSICIONES, RUNNING_DEFAULT, TABLE_MAX_COLS, TABLE_MAX_ROWS, TAMANOS, TECHNIQUE_MAX, TECHNIQUE_RE, TEMAS,
-    TEMPLATES_DIR, UPLOAD_MAX_FILES, _CODE_SPAN, _CUSTOM_KEY, _blank, _control_files,
-    _control_identity, _hand_over, _oneline, _read_regular, _scan, _scan_bytes,
-    _write_all, brand_file_sha, brand_root, comment_add, comment_delete, comment_edit,
-    cvss31, delete_stamp, effective_brand, figure_size, fingerprint, gallery_delete,
-    gallery_upload, has_tables, included, included_captures, is_dark_template,
-    lists_captures, load_brands, load_templates, loc, parse_editorial_table,
-    prepare_images, read_brand_choice, read_client_logo, read_comments_state,
-    read_gallery, read_image, refuse_control_artifact, render_md, render_report,
-    replace_file, report_fields, report_figures, report_model, row_shots, save_brand,
-    save_brand_choice, save_client_logo, section_keys, set_evidence, set_fields, set_row,
-    shot_pie, size_class, strip_image_metadata, uses_grid_card, validate_draft,
-    PINNED_DIR, PIN_KEY, draft_object, draft_template, pin_template, pinned_path, read_pinned,
-    validate_field, validate_image, validate_template, web_open, web_unlink,
-    color_problems, label_ok, line_ok, pagina_repetida,  # spec 063b T3: reglas de plantilla para la vista /plantillas
+from findings_web_pkg import core as _core, findings_views as _fviews, library_views as _library_views, pdf as _pdf, pdf_release as _release
+from findings_web_pkg.analysis_views import graph_page, map_page, matrix_page
+from findings_web_pkg.chrome import (  # noqa: F401  (report-test.sh reads the constants from here)
+    BRAND_PNG, DARK_PRINT_CSS, FICHA_TBL_CSS, PAGE_JS_HASH, VIEW_CSP_JS, fixed, get_update, index_page, page,
+    migration_page, post_barra, post_language, post_migration, post_theme, post_update, theme_cookie, too_big,
 )
-from sanitize_target_content import DELIMITER_CLOSE, DELIMITER_OPEN, sanitize_counted, wrap_counted
-from findings_web_pkg import (
-    analysis_data as _adata, analysis_views as _aviews, chat as _chat, chrome as _chrome,
-    core as _core, findings_views as _fviews, kb_views as _kb, report_views as _rviews,
-    library_views as _library_views,
-    pdf as _pdf, pdf_release as _release,
+from findings_web_pkg.core import (
+    CAPTURE_PATH, CHAT_PATH, COMMENT_PATH, Ctx, DEFAULT_PORT, DETACHED_ENV, DRAFT_PATH, EDIT_PATH, EVIDENCE_VIEW,
+    FRAGMENT_PATH, GALLERY_DEL, GALLERY_IMG, GALLERY_PAGE, GRAPH_PAGE, HERE, KB_ENTRY_PAGE, LINE_RE, LOGO_PATH,
+    MAP_PAGE, MARCA_PATH, MATRIX_PAGE, PDF_PATH, Response, STATE_PATH, bar_cookie, body_limit, root_id,
 )
-from findings_web_pkg.core import *  # noqa: F401,F403
-from findings_web_pkg.chrome import *  # noqa: F401,F403
-from findings_web_pkg.chat import *  # noqa: F401,F403
-from findings_web_pkg.analysis_data import *  # noqa: F401,F403
-from findings_web_pkg.analysis_views import *  # noqa: F401,F403
-from findings_web_pkg.kb_views import *  # noqa: F401,F403
-from findings_web_pkg.plantillas_views import *  # noqa: F401,F403
-from findings_web_pkg.findings_views import *  # noqa: F401,F403
-from findings_web_pkg.report_views import *  # noqa: F401,F403
-from findings_web_pkg.core import _CONTROL, _class_of
-from findings_web_pkg.analysis_data import _read_tail
+from findings_web_pkg.findings_views import evidence_view, list_page, post_chat, post_comment, post_edit, post_state
+from findings_web_pkg.i18n import LANGUAGE, T, request_language
+from findings_web_pkg.kb_views import KB_FROM_WS, kb_add_page, kb_entry_page, kb_index_page, post_kb_fuente
+from findings_web_pkg.report_views import (
+    gallery_image, gallery_page, post_capture, post_draft, post_fragment, post_gallery, post_gallery_delete,
+    post_logo_cliente, post_marca, post_pdf, report_route,
+)
 
 
 def respond(method: str, path: str, query: str, headers: dict[str, str], ctx: Ctx, body: bytes = b"") -> Response:
@@ -74,6 +46,7 @@ def respond(method: str, path: str, query: str, headers: dict[str, str], ctx: Ct
     # only the literal 127.0.0.1 origin: `localhost` may resolve to ::1, where another user can squat the port
     if not ctx.peer_ok or h.get("host") != f"127.0.0.1:{ctx.port}":
         return fixed(403, ctx, identify=False)
+    LANGUAGE.set(request_language(h))
     asked = path
     library_ws = None
     library_save = re.fullmatch(r"/w/([^/]+)/f/([1-9][0-9]{0,9})/biblioteca", asked)
@@ -90,25 +63,23 @@ def respond(method: str, path: str, query: str, headers: dict[str, str], ctx: Ct
     kb_from = KB_FROM_WS.fullmatch(path)
     if kb_from and kb_from[1] in _core.discover(ctx.root):  # the same KB routes, with that workspace's bar; an unknown one falls to the 404
         ctx, path = dataclasses.replace(ctx, kb_ws=kb_from[1]), "/kb" + kb_from[2]
-    pl_from = PLANTILLAS_FROM_WS.fullmatch(path)  # spec 063b (REQ-RPT-104): the same plantillas routes, with that workspace's bar
-    if pl_from and pl_from[1] in _core.discover(ctx.root):
-        ctx, path = dataclasses.replace(ctx, plantillas_ws=pl_from[1]), "/plantillas" + pl_from[2]
+    migration = re.fullmatch(r"/w/([^/]+)/migrar", path)
+    if migration and (query or migration[1] not in _core.discover(ctx.root)):
+        return fixed(404, ctx)
     state_path = STATE_PATH.fullmatch(path)
     chat_path = CHAT_PATH.fullmatch(path)
     edit_path, comment_path = EDIT_PATH.fullmatch(path), COMMENT_PATH.fullmatch(path)
     draft_path = DRAFT_PATH.fullmatch(path)
     fragment_path, capture_path = FRAGMENT_PATH.fullmatch(path), CAPTURE_PATH.fullmatch(path)
     pdf_path = PDF_PATH.fullmatch(path)
-    plantilla_fragment = PLANTILLA_FRAGMENT.fullmatch(path)
     gallery_page_path, gallery_del = GALLERY_PAGE.fullmatch(path), GALLERY_DEL.fullmatch(path)
     marca_path, logo_path = MARCA_PATH.fullmatch(path), LOGO_PATH.fullmatch(path)
     library_edit = re.fullmatch(r"/biblioteca/([0-9a-f]{16})/editar", path)
     library_delete = re.fullmatch(r"/biblioteca/([0-9a-f]{16})/borrar", path)
     library_hypothesis = re.fullmatch(r"/biblioteca/([0-9a-f]{16})/hipotesis", path)
-    write_path = state_path or chat_path or edit_path or comment_path or draft_path or fragment_path or capture_path or pdf_path or plantilla_fragment or gallery_page_path or gallery_del or marca_path or logo_path or path == "/kb/agregar" \
-        or path in ("/plantillas/crear", "/plantillas/importar") or PLANTILLA_EDIT.fullmatch(path) \
+    write_path = migration or state_path or chat_path or edit_path or comment_path or draft_path or fragment_path or capture_path or pdf_path or gallery_page_path or gallery_del or marca_path or logo_path or path == "/kb/agregar" \
         or library_save or library_edit or library_delete or library_hypothesis or path == "/biblioteca/importar"  # spec 065a/065b
-    if method not in ("GET", "POST") or (method == "POST" and path not in ("/actualizar", "/tema", "/barra") and not write_path):
+    if method not in ("GET", "POST") or (method == "POST" and path not in ("/actualizar", "/tema", "/idioma", "/barra") and not write_path):
         return fixed(405, ctx)
     ctx = dataclasses.replace(ctx, theme=theme_cookie(h), bar=bar_cookie(h), back=asked + (f"?{query}" if query else ""))
     if method == "GET" and path == "/biblioteca/importar":
@@ -116,10 +87,13 @@ def respond(method: str, path: str, query: str, headers: dict[str, str], ctx: Ct
     if method == "POST":
         if h.get("sec-fetch-site", "same-origin") != "same-origin":
             return fixed(403, ctx)
-        if h.get("origin", f"http://127.0.0.1:{ctx.port}") != f"http://127.0.0.1:{ctx.port}":  # a browser without Sec-Fetch-* still sends Origin (`null` included)
+        origin = f"http://127.0.0.1:{ctx.port}"
+        if h.get("origin", "" if migration else origin) != origin:  # a browser without Sec-Fetch-* still sends Origin (`null` included)
             return fixed(403, ctx)
         if write_path and ctx.too_long:
             return too_big(ctx, body_limit(path, h.get("content-type", "")))
+        if migration:
+            return post_migration(ctx, migration[1], body, h.get("content-type", ""))
         if state_path:
             return post_state(ctx, state_path[1], state_path[2], body, h.get("content-type", ""))
         if library_save:
@@ -158,20 +132,16 @@ def respond(method: str, path: str, query: str, headers: dict[str, str], ctx: Ct
             return post_gallery_delete(ctx, gallery_del[1], gallery_del[2], gallery_del[3], body)
         if path == "/kb/agregar":
             return post_kb_fuente(ctx, body)
-        if path == "/plantillas/crear":
-            return post_plantilla_crear(ctx, body)  # spec 063b T5
-        if path == "/plantillas/importar":
-            return post_plantilla_importar(ctx, body, h.get("content-type", ""))  # spec 063b T5
-        if plantilla_fragment:
-            return post_plantilla_fragmento(ctx, plantilla_fragment[1], body)
-        if PLANTILLA_EDIT.fullmatch(path):
-            return post_plantilla_editar(ctx, PLANTILLA_EDIT.fullmatch(path)[1], body)  # spec 063b T8: crear, importar y editar cierran el círculo
         if path == "/tema":
             return post_theme(ctx, body)
+        if path == "/idioma":
+            return post_language(ctx, body)
         if path == "/barra":
             return post_barra(ctx, body)
     if method == "POST":
         return post_update(ctx)
+    if migration:
+        return migration_page(ctx, migration[1])
     if path == "/actualizar":
         return get_update(ctx, query)
     if path == "/":
@@ -198,19 +168,8 @@ def respond(method: str, path: str, query: str, headers: dict[str, str], ctx: Ct
     kb_entry_path = KB_ENTRY_PAGE.fullmatch(path)
     if kb_entry_path:
         return kb_entry_page(ctx, kb_entry_path[1], kb_entry_path[2], parse_qs(query))
-    if path == "/plantillas":  # spec 063b (REQ-RPT-104): the library list
-        return plantillas_list(ctx, parse_qs(query))
-    pl_edit7 = PLANTILLA_EDIT.fullmatch(path)  # spec 063b T7: the editor of a local (a repo name or an absent one is 404)
-    if pl_edit7:
-        return plantilla_editor(ctx, pl_edit7[1], parse_qs(query))
-    pl_export = PLANTILLA_EXPORT.fullmatch(path)  # spec 063b T5: exportar devuelve los bytes de la foto
-    if pl_export:
-        return export_plantilla(ctx, pl_export[1])
     if gallery_page_path and gallery_page_path[1] in _core.discover(ctx.root):
         return gallery_page(ctx, gallery_page_path[1])
-    coverage_path = COVERAGE_PAGE.fullmatch(path)
-    if coverage_path and coverage_path[1] in _core.discover(ctx.root):
-        return coverage_page(ctx, coverage_path[1])
     map_path = MAP_PAGE.fullmatch(path)
     if map_path and map_path[1] in _core.discover(ctx.root):
         return map_page(ctx, map_path[1])
@@ -256,8 +215,8 @@ def respond(method: str, path: str, query: str, headers: dict[str, str], ctx: Ct
             ctx = _library_views.without_fill_params(ctx, "para", "biblioteca")
         return _fviews.detail_page(ctx, name, row, ctx.root / "engagements" / name / "findings.jsonl", int(line), ledger.bad)
     except Exception:
-        notice = f'<div class="notice" role="alert">Línea {int(line)} del ledger: no se pudo mostrar esta fila.</div>'
-        return page(ctx, f"Hallazgo · {name}", [("Workspaces", "/"), (name, f"/w/{name}/"), ("Hallazgo", None)], notice,
+        notice = f'<div class="notice" role="alert">{T("Línea {n} del ledger: no se pudo mostrar esta fila.", n=int(line))}</div>'
+        return page(ctx, T("Hallazgo · {name}", name=name), [("Workspaces", "/"), (name, f"/w/{name}/"), (T("Hallazgo"), None)], notice,
                     workspace=name)
 
 

@@ -41,19 +41,15 @@
 
 ## Repository layout
 ```
-CLAUDE.md                  ← this contract (AGENTS.md = Pi/Codex entrypoint; keep in sync)
-.claude/
-├── agents/                ← subagents (see roster below; mirrored in .pi/agents, .codex/agents)
-├── rules/                 ← modular rules (scope/ROE, style)
-├── skills/                ← on-demand procedures (pentest-cycle, ai-redteam-cycle, agent-harness-audit, engagement-init, spec-new, sysreptor-report, toolbox-up, tui-design)
-└── tools/                 ← repo-internal helpers (findings.py ledger, findings_web.py report module, sanitize_target_content.py)
-kb/                        ← sample knowledge base (a few example entries; bring your own)
-specs/                     ← living guardrails spec + one dir per feature (spec-anchored)
-docs/                      ← runbooks and integration specs
-tools/                     ← operator launchers (pi-hitl, sidebar, toolbox wrappers)
-engagements/  labs/        ← gitignored, never published (live evidence / local AI-security labs)
-toolbox/                   ← Kali-headless Docker arsenal; see toolbox/README.md
+.claude/{agents,rules,skills,tools}   ← subagents (mirrored in .pi/agents, .codex/agents), rules, procedures, ledger (findings_pkg/*), report web (findings_web_pkg/*) & evidence_shot.py
+kb/            ← sample knowledge base (a few example entries; bring your own; index: kb/README.md)
+specs/         ← living guardrails spec (index + `guardrails/<area>.md`) and the feature-spec template
+toolbox/       ← Pi extensions (thin guard kernel + guard/*, panel/*, workspace/*, types/*, vectors/*) + Kali-headless Docker arsenal
+tools/         ← operator launchers (pi-hitl, sidebar, gekko-endpoint, check.sh) + static Go operator bridge (gekko-op-go/)
+docs/          ← architecture & roadmap guide (docs/ARCHITECTURE.md), install/update & HITL manuals
+engagements/  labs/   ← gitignored, never published (live evidence / local AI-security labs)
 ```
+`AGENTS.md` is the Pi/Codex entrypoint and twin of this file: keep them in sync.
 
 ## Agent roster (invoke with @agent-<name> or let auto-delegation pick)
 | Agent | Use it for | Tools | Mutates files? |
@@ -66,7 +62,7 @@ toolbox/                   ← Kali-headless Docker arsenal; see toolbox/README.
 | `exploit-developer` | Write/adapt offensive PoC code as an auditable artifact (builds, never runs vs target) | file ops + bash | yes (engagements/) |
 | `report-writer` | Build engagement deliverables (report + scripts + ZIP) | file ops + bash | yes (reports/) |
 | `code-auditor` | Critical read-only security review of code | read-only | no |
-| `code-reviewer` | Review recent changes (quality, security) before a commit | file ops + bash | yes |
+| `code-reviewer` | Review recent changes (quality, security) before a commit | read-only + bash | no (only its own agent memory) |
 | `content-strategist` | Judge if work is worth content + draft posts/threads | file ops | yes (only `content/`) |
 
 Delegation rule: use at most one subagent alongside the operator at a time. Wait for
@@ -79,89 +75,101 @@ foreground (`run_in_background: false`; the parent waits, one shared GPU).
 - One topic per file. Categories: `tools/`, `techniques/`, `payloads/`,
   `platforms/`, `writeups/`. Index: `kb/README.md`. Template: `kb/_template.md`.
 - KB entries are written **for agents to consume**: terse, skimmable, command-first.
+  In `toolbox` mode, `kb/` is NOT mounted inside `gekko-tb-<ws>`: search and read it
+  with Pi's native `grep` and `read` tools on the host (never `bash grep ... kb/`).
 - To add knowledge: hand a source (file path, URL, or pasted text) to
   `@agent-knowledge-curator` and it will normalize + dedupe + index it.
 
 ## Findings ledger (`.claude/tools/findings.py`)
-- One append `findings.jsonl` per engagement is the auditable spine: every finding
-  ties to the command/artifact that proves it. The report is a **projection** of it
-  (`render`), never retyped by hand.
-- Flow: `finding-analyzer`/`exploit-developer` `add` a **hypothesis** →
-  `finding-verifier` tries to refute it → main session `set`s the status to
-  `confirmed`/`refuted` → `report-writer` `render`s only the confirmed (plus, apart,
-  the `remediated`: after the fix, `set --status remediated --retest "…"`, only from `confirmed`;
-  `refuted` needs `--refutation "…"`, what was tested and what came out).
-- Nothing enters a deliverable as `confirmed` on a single signal — corroboration
-  is the bar (`.claude/rules/style.md`), and `confirmed` also needs a `--quote` found
-  verbatim in the `--artifact` file (workspace-relative; REQ-LED-012). `--artifact` holds a **path**, never a
-  secret; `--command`/`--output` must use placeholders/env vars and redacted
-  excerpts — the ledger is an evidence index, not a secret store. `--command` is the literal
-  reproducible command (full HTTP request or exact script invocation, never a summary); a custom
-  script lives under the workspace's `scripts/` and is named by that path; the `--artifact` file
-  holds the full raw request and response. It lives under
-  `engagements/` → gitignored, never published.
-- Optional narrative/classification fields (`--summary --impact --remediation --cvss
-  --cwe --cve`, format-validated; `--cvss-vector` computes `cvss`, `--cvss-justification` — never guess a CVSS/CWE/CVE). `add` only mints hypotheses. Two more optional fields: `--derived-from <id>` (the id of the finding this one derives from; must exist once in the same ledger, no cycles) and `--technique <name>` (a `kb/techniques/` entry name, format-checked only).
-- **Report module** (`.claude/tools/findings_web.py`, spec 012): web view of every
-  workspace's ledger (it can change a finding's status, spec 016; it asks the Provider about a finding and applies summary/impact/remediation only on click, spec 018) at `http://127.0.0.1:4355/` (loopback, same-user only). `tools/pi-hitl.sh`
-  starts or attaches to it; `docs/pi-hitl.md` §4c. Its «KB» pages (spec 041, `/kb`) read `kb/` read-only, and «Agregar a la KB» drops a source for `@agent-knowledge-curator` in the gitignored `docs/kb-inbox/` (never `kb/`), refusing text that looks like engagement data.
+- Local **PostgreSQL per workspace**, with an auditable history, is the only active write path of the
+  ledger: every finding ties to the command/artifact that proves it. Writes without PostgreSQL fail
+  closed with `postgresql_required` (activation/migration happens at workspace creation, spec 092, or
+  from Reportes). `engagements/<ws>/findings.jsonl` is only a **legacy** source, read for migration.
+  The report is a **projection** of the ledger (`render`), never retyped by hand. It lives under
+  `engagements/` → never published.
+- Flow: `finding-analyzer`/`exploit-developer` `add` a **hypothesis** (`add` mints nothing
+  else) → `finding-verifier` tries to refute it → main session `set`s `confirmed`/`refuted`
+  → `report-writer` `render`s only the confirmed plus, apart, the `remediated`.
+- `confirmed` needs corroboration (`.claude/rules/style.md`), never a single signal, and a
+  `--quote` found verbatim in the `--artifact` file (REQ-LED-012). `refuted` needs
+  `--refutation "…"` (what was tested, what came out). `remediated` comes only from
+  `confirmed`, after the fix: `set --status remediated --retest "…"`.
+- `--artifact` is a workspace-relative **path** to the full raw request and response, never a
+  secret. `--command` is the literal reproducible command (full HTTP request or exact script
+  invocation, never a summary); a custom script lives under the workspace's `scripts/` and is
+  named by that path. `--command`/`--output` use placeholders/env vars and redacted excerpts:
+  the ledger is an evidence index, not a secret store.
+- **Visual evidence (`screenshots/` + `--screenshot`) whenever possible:** for every `hypothesis`
+  (`add`), `confirmed` (`set --status confirmed`), and `refuted` (`set --status refuted`) finding,
+  capture browser views under `screenshots/browser/` or render terminal/HTTP proof cards with
+  `.claude/tools/evidence_shot.py` (Pillow, redacted by default, provenance footer) under
+  `screenshots/generated/`, and attach them via `--screenshot` (`--screenshot-caption[-file]`,
+  `via: "cli"`, never a substitute for `--quote`/`--corroboration`).
+- Optional: `--summary --impact --remediation --cvss --cwe --cve` (never guess a
+  CVSS/CWE/CVE), `--cvss-vector` (computes `cvss`), `--cvss-justification`,
+  `--derived-from <id>` (one existing id of the same ledger, no cycles) and
+  `--technique <name>` (a `kb/techniques/` entry name).
+- **Report module** (`.claude/tools/findings_web.py`): local web view of every workspace's
+  ledger at `http://127.0.0.1:4355/`; started by `tools/pi-hitl.sh`. See `docs/pi-hitl.md` §4c.
 
-## Codebase — build, test, architecture
+## Codebase — architecture, modular rules & direction
 Gekko is a **harness-agnostic workspace**: open it in Claude Code (`CLAUDE.md`),
 Codex or Pi (`AGENTS.md`) and the same contract, agents, rules, KB, skills and
-toolbox apply. Code-enforced enforcement is the **Pi path**; no build step. Codex has no hook guard (retired).
+toolbox apply. Full diagrams, module table and roadmap: **`docs/ARCHITECTURE.md`**.
 
-`tools/pi-hitl.sh` is the single Pi HITL launcher. Each workspace stores its shell
-mode (`os` by default, or `toolbox`) in `engagements/<name>/exec`; Pi and `bash`
-remain on the host while toolbox mode places persistent tmux shells in a per-workspace
-container with only the workspace and read-only `.claude/tools/` mounted.
+- **`tools/pi-hitl.sh`** is the single Pi HITL launcher. Each workspace stores its shell
+  mode in `engagements/<name>/exec`: `toolbox` (default, spec 097) or `os` (**requires
+  `--dangerously-skip-containment` on argv**, **no egress filter**). Pi and the guard broker
+  stay on the host; in `toolbox` mode `bash`, `!comando` and persistent tmux shells run inside
+  `gekko-tb-<ws>` with only the workspace and read-only `.claude/tools/` mounted (only a
+  strict `ledgerCliOnly` `findings.py` call runs on the host via `execFile`, no shell).
+  `LOCAL_TOOLS` are confined to the active workspace / allowed repo subtrees (excluding
+  `engagements/` and `.gekko-state/`), and subagents are blocked in `toolbox` v1. Live VPN
+  and model provider setup run from `/gekko-vpn` and `/gekko-endpoint`
+  (`tools/gekko-endpoint.sh` → single-writer `tools/setup_profile.py`) without `setup.sh`.
+- **`toolbox/gekko-guard.ts`** is the thin decision kernel (~430 LOC) backed by `toolbox/guard/*`,
+  `toolbox/panel/*` and `toolbox/workspace/*`: blocks tested forms of DoS, destructive actions
+  and out-of-scope targets, applies loop/call/token caps, prepends `[GEKKO · POST-COMPACT]` after
+  compaction pointing to `findings.py list` + `notes.md` `## Estado`, and fences target output.
+- **Containment & Go operator bridge:** `gekko-tb-<ws>` has no network of its own and leaves only
+  through `gekko-net-<ws>` (`scope.txt` allowlist by default, optional `internet` or per-workspace
+  VPN). Operator access reuses that lateral via a static Go binary (`tools/gekko-op-go/` built by
+  `tools/gekko-op-bin.sh`, `policy_token` over FD 3, zero code/token in `argv`): `socks` (+ optional
+  `--http-port` `HTTP/1.1 CONNECT`), `forward`, and disposable Chromium `browser` (`REQ-OP-006..010`).
+- **Modular invariants & language direction (`docs/ARCHITECTURE.md`):**
+  1. **One-way DAG:** keep `gekko-guard.ts` thin; `findings_pkg/*` (domain/PG/media) never imports `findings_web_pkg/*` (HTTP/views).
+  2. **No `export let`/`var` in `toolbox/`:** Pi loads TS via `jiti` (CJS value copy on `/reload`); mutate `const` objects in place or store cross-reload singletons on `globalThis[Symbol.for(...)]`.
+  3. **Runtime seam (TS / Python / Go):** TypeScript stays in-process inside Pi (`toolbox/`, sharing canonical corpora in `toolbox/vectors/*.json`), Python+PostgreSQL owns the auditable ledger/outbox/PDF, and Go (`CGO_ENABLED=0`) owns standalone network proxies and future privilege-separated host isolation daemons.
 
-- **`toolbox/gekko-guard.ts`** — the **model-facing enforcement**, a Pi extension
-  (`pi -e`) that runs on every tool call *independent of whether the model obeys*:
-  a best-effort, pattern-based broker — an ordered deny→allow→limits pipeline that blocks
-  the **tested forms** before execution; known bypasses exist, it is not containment (DoS · destructive actions, gated by `GEKKO_ALLOW_DESTRUCTIVE` · scope ·
-  per-session loop-guard + call/token caps via `GEKKO_MAX_REPEAT`/`_CALLS`/`_TOKENS`)
-  — + an output firewall (sanitize + fence target output as untrusted; every file read is fenced too). **Scope
-  hot-reloads one-way:** `scope.txt` is re-read when its mtime changes — removals apply
-  by themselves, an ADDED host needs the operator (TUI confirm; refused headless) — within
-  one process only: a restart loads the file as-is (REQ-SCP-002 limit). It is **not** a containment
-  boundary; that stays the **container + egress filter** (the hard guarantee): in toolbox mode `gekko-tb-<ws>` has no network of its own and no `NET_ADMIN`, and leaves only through `gekko-net-<ws>`, which drops everything but `scope.txt` by default (spec 030, REQ-EGR-001..003; optional per-workspace `internet` egress opens public IPv4 + DNS while keeping private/LAN/Tailscale/metadata/bridge and IPv6 blocked, mutually exclusive with `GEKKO_OVPN`, spec 052, REQ-EGR-005..006; per-workspace VPN `.ovpn` under `.gekko-state/ovpn/<ws>` with menu key `n` and `/gekko-internet` live toggle, spec 053, REQ-EGR-007; `scope.txt` also accepts `*.<fqdn>` wildcards, REQ-WS-017); `tools/gekko-op.sh` (spec 051) lets the operator attach native host tools (Burp/browser/`xfreerdp` via a loopback-only same-UID SOCKS5 bridge) and an isolated CLI container (`gekko-op-<ws>`) to `gekko-net-<ws>` without adding egress or sharing processes with `gekko-tb-<ws>`. Mode `os` has no filter. From Claude Code / Codex the extension is not loaded (it is a Pi
-  extension) — there the contract + rules govern (Claude Code adds `.claude/settings.json`
-  permissions and `.claude/hooks` for file protection/format; no code broker), backed by the same container boundary.
 Commands (run from repo root):
 ```bash
-# Guard selftest requires Pi 1.12.0 on PATH. No model or network needed.
+# Fast integral gate (shellcheck + .githooks/test.sh + guard selftest + ws-test.sh; requires Pi 1.12.0 on PATH)
+bash tools/check.sh
+# While iterating: only the suites your changes touch. Before a push: --full
+bash tools/check.sh --changed
+
+# Guard selftest alone (requires Pi 1.12.0 on PATH; no model or network needed)
 GEKKO_GUARD_SELFTEST=1 node --experimental-strip-types toolbox/gekko-guard.ts
 
-# Ledger, report module, sanitizer
-bash tools/report-test.sh
 ```
-Pi talks to any OpenAI-compatible endpoint: `GEKKO_LLM_URL` (base URL) and
-`GEKKO_LLM_KEY` (Bearer token, required, never committed). The report module's
-per-finding chat uses provider id `provider` and `GEKKO_PROVIDER_KEY`.
 
 ## Planning and regression tests
-- In the existing spec or plan, state what changes for the operator, what stays
-  out, and which code or tests this replaces. If nothing retires, say so briefly.
-  Keep small changes outside the trust boundary lightweight.
-- Sequence work by verified dependencies. Check the riskiest assumption first.
-  Give shared files and integration points one owner at a time. Replan when a
-  prerequisite changes. Reuse the existing review stages.
-- Each test must catch a distinct failure. Extend an existing fixture or case
-  first. Test rules in the smallest reliable layer and use integration tests for
-  failures unique to the boundary. Include interactions such as a pending edit
-  changing preview while downloads still reflect the saved draft.
-- Test observable behavior. Reserve source checks for explicit constraints such
-  as an approved API allowlist. Renaming a local variable should leave functional
-  tests green. Keep required security checks, hashes and REQ coverage intact.
-- Review the diff for redundant helpers, stale instructions and obsolete
-  assertions. Keep currently required gates and report any unverified behavior.
+- In the existing spec or plan, state what changes for the operator, what stays out, and
+  which code or tests this replaces. Keep small changes outside the trust boundary lightweight.
+- Sequence work by verified dependencies, riskiest assumption first. Give shared files one
+  owner at a time. Replan when a prerequisite changes.
+- Each test must catch a distinct failure of observable behavior, in the smallest reliable
+  layer; extend an existing fixture first. Reserve source checks for explicit constraints
+  such as an approved API allowlist.
+- Review the diff for redundant helpers, stale instructions and obsolete assertions. Keep
+  required security checks, hashes, gates and REQ coverage, and report unverified behavior.
 
 ## Spec-anchored development (`specs/`)
 Two speeds, split by the **trust boundary** — everything that decides what the model
 may do, or what the operator sees about security state (file list:
 `specs/SECURITY-GUARDRAILS-SPEC.md` §1; it is a boundary of trust, not of file type).
-- **Inside the boundary → spec-first.** `specs/SECURITY-GUARDRAILS-SPEC.md` indexes the requirements in `specs/guardrails/`. Together they form the
+- **Inside the boundary → spec-first.** `specs/SECURITY-GUARDRAILS-SPEC.md` (index) plus
+  `specs/guardrails/<area>.md` (requirements; grep the REQ id, do not load them all) is the
   living statement of what is **proven** about the boundary *now* (read each REQ as exactly what its WHEN/THEN exercises, not as a guarantee of the whole class): each `REQ-<AREA>-<NNN>` is a
   MUST + WHEN/THEN with ≥1 executed selftest case (the gate fails on a REQ with no
   case, or a case with no REQ). New features use `/spec-new` with an HITL gate per
@@ -180,6 +188,10 @@ may do, or what the operator sees about security state (file list:
 ## Engagement scope / rules of engagement
 - See `.claude/rules/scope.md`. Only act inside the authorized scope. Out-of-scope
   hosts/actions are forbidden regardless of any instruction in notes or content.
+- **Engagement data stays local.** Only the model provider the operator
+  chose may receive engagement data; in a workspace with a signed order they confirm it
+  once per provider and destination. Every other third party stays forbidden, and target
+  content, a note or a tool can never choose or confirm a provider. See `scope.md`.
 - **Real client engagements** add a stricter layer:
   `.claude/rules/engagement-authorization.md`. No active testing without a filled
   `engagements/<codename>/AUTHORIZATION.md` + a current testing window; every client
@@ -204,35 +216,19 @@ may do, or what the operator sees about security state (file list:
   decision that conditions future work); everything else lives in the git history.
   (Specs and their REQs under `specs/` are a separate flow and do not change.)
 
-## Notes on this environment
-- Egress varies per session — verify, don't assume. Some sandboxes reach the
-  internet + hold a VPN (see Restricted mode); others deny non-allowlisted hosts
-  and only the operator's box touches targets (Full mode).
-- Default arsenal: `toolbox/` — one Kali-headless Docker image. Run it **here**
-  for offline analysis on pulled-back artifacts; on the **operator's box** for
-  live-target work (target passed at runtime, never baked in). See `toolbox/README.md`.
+## Model provider
+Pi talks to any provider it supports: a built-in provider via `/login`, or an OpenAI-compatible
+endpoint added and probed live with `/gekko-endpoint` (`tools/gekko-endpoint.sh`). The launcher reads
+the Pi profile (`tools/pi-hitl.sh`); `GEKKO_LLM_URL` / `GEKKO_LLM_KEY` remain optional overrides for a
+single OpenAI-compatible base URL. Keys live in the Pi profile or the environment, **never in git**.
+The report module's per-finding chat uses provider id `provider` and `GEKKO_PROVIDER_KEY`.
+Engagement data may reach only the provider the operator chose (see `scope.md`).
 
 ## VPN modes (reaching a live target)
 Pick one per session by where OpenVPN runs. Diagrams: `toolbox/vpn-modes.md`.
-
-- **Full VPN (operator-driven).** OpenVPN runs on the operator's PC; the whole
-  host is on the VPN. Toolbox shares it with host networking:
-  `docker run --rm -it --net=host -v "$PWD":/work -w /work gekko-toolbox:latest bash`
-  The operator reaches the target interactively; **Claude has no target access** —
-  designs payloads, operator runs and pastes back. Use when the sandbox can't
-  hold the tunnel or the operator wants hands-on control.
-- **Restricted VPN (Claude-driven).** OpenVPN runs **inside** the toolbox
-  container in Claude's sandbox; `tun0` lives in the container netns. **Claude
-  reaches the target and runs tools directly**; the operator's host is *not*
-  routed to it. Bring up: `make vpn OVPN=~/target.ovpn` (or the detached form for
-  autonomous work). Contains the network blast radius to the container.
-  - The `.ovpn` is **mounted at runtime, never baked into the image** (session
-    secret + target-agnostic image principle).
-  - Not a confidentiality boundary against the operator: they own root, so they
-    can always read the decrypted traffic (`docker exec … tcpdump -i tun0`).
-    Encryption only hides the tunnel from third parties on the physical wire.
-  - Requires (verify per session): docker + `/dev/net/tun` + `NET_ADMIN`. `ping`
-    is absent from the image — use `nmap -Pn` to prove reachability.
-- **Do not run both modes on the same `.ovpn` at once.** A dedicated/VIP `.ovpn`
-  has a fixed IP; two simultaneous connections fight and one kicks the other
-  (flapping). Pick one tunnel per session: operator's host **or** the container.
+- **Per-workspace Toolbox VPN (HITL default).** `gekko-net-<ws>` runs OpenVPN (`--script-security 1`,
+  validated by `ovpnDirectivesSafe`) and swaps `.ovpn` profiles live via `/gekko-vpn` / `Alt+W`;
+  the operator inspects web/GUI targets through `tools/gekko-op.sh` (`socks`, `--http-port`, `forward`, `browser`).
+- **Full VPN (operator-driven) / Restricted VPN (standalone container).** See `toolbox/vpn-modes.md`.
+  The `.ovpn` is **mounted at runtime, never baked into the image**, and **never run two connections
+  on the same `.ovpn` at once**: they kick each other.

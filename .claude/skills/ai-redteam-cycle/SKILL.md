@@ -33,8 +33,11 @@ a new tool or data source discovered in phase 4 sends you back to phase 2.
   They rank what to try first; they are never evidence about this target.
 - **Target data stays local.** Never paste a target's prompts, replies or
   extracted system prompt into an external model, search or service.
-- **Every action → an artifact.** Save the full request/response pair (model
-  id, temperature and session id if exposed) under the engagement dir.
+- **Every action → an artifact (plus visual screenshot whenever possible).** Save the full
+  request/response pair (model id, temperature and session id if exposed) under the engagement
+  dir, AND capture or render a screenshot under `screenshots/{browser,generated,original}/`
+  (indexed in `SHA256SUMS` + `SOURCE.txt`, live secrets redacted) for every **hypothesis**,
+  **confirmation** (`k of n` impact proof), and **refutation** whenever possible.
 
 ## The phases
 Work inside `engagements/<name>/` (scaffold with `engagement-init`).

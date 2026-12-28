@@ -9,8 +9,17 @@ entries, written from their own work, and sanitised of any target data.
 
 Entries are written for agents to consume: terse, command-first, placeholders
 instead of real hosts or credentials. Start from `_template.md`.
-From the report module, «KB» → «Agregar a la KB» leaves a source in the gitignored
-`docs/kb-inbox/` (never in `kb/`); hand that path to `@agent-knowledge-curator`, then delete it.
+
+## Workflow
+- **Reading.** In `toolbox` mode `kb/` is not mounted inside the container: agents
+  search and read it with Pi's native `grep` and `read` tools on the host. The
+  launcher seals the playbook with `kb_manifest.py` and warns in the banner if a
+  note was flagged or omitted. The report module lists the entries under `/kb`.
+- **Adding.** From the report module, «KB» → «Agregar a la KB» (the literal UI label
+  in the Spanish catalog; shown in English by default) leaves a source in the gitignored
+  `docs/kb-inbox/` (never in `kb/`). Hand that path to `@agent-knowledge-curator`
+  (or pass a file, pasted text or a URL directly); it distils and sanitises the
+  source, writes one file under `kb/`, and updates the index by hand. Then delete the inbox file.
 
 ## Categories
 - `tools/` — one file per tool or toolset (flags, invocation, gotchas)

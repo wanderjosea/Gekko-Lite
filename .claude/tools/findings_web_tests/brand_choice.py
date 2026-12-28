@@ -110,8 +110,8 @@ def selftest_brand_choice_web(ok, tmp: Path) -> None:
     ws_logos = make_workspace(root, "ws-logos", [row])
     save_brand_choice(ws_logos, id_a, "ninguno")
     save_client_logo(ws_logos, selftest_png(40, 20), "ninguno")
-    ok("REQ-RPT-021", id_chip(clicked[2]) == (" open", "Marca propia") and id_chip(first_raw[2]) == (None, "Logo por defecto") and id_chip(page("ws-logos", raw=True)[2]) == (None, "Marca propia + cliente"),
-       "the Identidad chip names what is shown in fixed words (spec 029 D9: «Logo por defecto», «Marca propia», «Marca propia + cliente»); «Marca sin guardar» opens the panel, a plain GET leaves it closed")
+    ok("REQ-RPT-021", id_chip(clicked[2]) == (" open", "Marca propia") and id_chip(first_raw[2]) == (None, "Gekko") and id_chip(page("ws-logos", raw=True)[2]) == (None, "Marca propia + cliente"),
+       "the Identidad chip names what is shown in fixed words (spec 029 D9: «Gekko», «Marca propia», «Marca propia + cliente»); «Marca sin guardar» opens the panel, a plain GET leaves it closed")
     both = request("/w/ws-a/reporte/borrador", method="POST", body=urlencode({**form_with(page("ws-a")[2], "/reporte/borrador")["fields"], "elegir": id_a, "accion": "guardar"}).encode())
     saved = save("ws-a", marca=id_a)
     ok("REQ-RPT-048", both[0] == 400 and saved[0] == 303 and saved_choice("ws-a") == id_a and (wss["ws-a"] / "findings.jsonl").read_bytes() == ledger_bytes["ws-a"]

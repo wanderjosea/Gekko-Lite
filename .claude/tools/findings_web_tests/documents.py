@@ -46,10 +46,10 @@ def spec029_baseline(tmp: Path) -> dict[str, str]:
     return shas
 
 
-SPEC029_BASELINE = {"indice": "ce084eb553dbf132372ed55d3de9e0a06f829ff297088a8b53648b992433acab", "lista": "d2c0ae72d521a2ac34142159ab1873041f0515f09510c6f36fd7f128dd5ba82d",
-                    "detalle": "de70690d47e1b4a4c8d250046926ade84ad703482fbb5fafd19685fdb04a7dbc", "adjuntos": "87493f48b8def09bab24fc4e159f3369f8a2330fbe4777590a066a1cc5b59dc2",
-                    "md": "fed6f49a88f45c4fc6647046f2f10f91cccea3f458dbe58ac1d3e2f666c5b98e", "html": "2caf5031399b9c7e1d25b23b9e244a069587f85dce659ff98cad729a19d4eb1f",
-                    "imprimir": "2caf5031399b9c7e1d25b23b9e244a069587f85dce659ff98cad729a19d4eb1f"}  # Gekko-Lite: md/html/imprimir re-pinned for the neutral author and placeholder logo; spec 029 T0; `indice`, `lista`, `detalle`, `adjuntos` updated by spec 074 T2/T4
+SPEC029_BASELINE = {"indice": "e0a614de99b21584f8df0356b886946ffef07f9bf705194b75f59b3f00ae5a7d", "lista": "f7396800ca966293c1857f7368b5e4eeaaea3bff463b1e7a3f4e72b277f7c7b4",
+                    "detalle": "7f09477293dcf8a1be2b6bb2914c6a44c58397b06f6616f4860357d9d529af62", "adjuntos": "a7325d5386a7a49f6f0acb5080abea1e551ef7d5992b085bef39c988b3251a64",
+                    "md": "fed6f49a88f45c4fc6647046f2f10f91cccea3f458dbe58ac1d3e2f666c5b98e", "html": "455220b00bc715522a75f70b52db8842206cee99b6cd297638ca053f2d4bf586",
+                    "imprimir": "455220b00bc715522a75f70b52db8842206cee99b6cd297638ca053f2d4bf586"}  # Gekko-Lite: neutral author and placeholder logo
 
 
 def check_render_baselines(ok) -> None:
@@ -71,23 +71,23 @@ def check_render_baselines(ok) -> None:
                  "resumen": "Borrador\nHOSTILE </style>", "alcance": "Alcance", "metodologia": "Método", "limitaciones": "Límites", "recomendaciones": "Recomendación"}
     ac1_ids = {r.get("id", r["title"]) for r in included(ac1_rows)}
     ok("REQ-RPT-056", ac1_ids == {"F-BASE-A", "F-BASE-B", "Missing id", "F-BASE-MIN", "F-BASE-HOSTILE"}, "021-AC1 rich fixture includes exactly its intended rows")
-    ac1_hashes = {  # Gekko-Lite baselines: neutral author («Equipo de seguridad»/«Security team») and the placeholder logo
-        "tecnico/es/ricas/sin-borrador": ("1f880ee9067664aebab83050c61a27c3282b35a3f291e2a53d4c976d4f5cd167", "c7aeac16427d345b9bfb1ca3641144a0e1ca6edd24de34f1acff4fd1cb545a76"),
-        "tecnico/es/ricas/borrador": ("cab994ebc8bb09f552117b10ff226428054e294a0bfd6a23e02f95aee1843fec", "5c4583f0e1670aa08635b1e282caa3d87ed89caef891e259f562af7b165e5f24"),
-        "tecnico/es/vacias/sin-borrador": ("56e181996fa1af93f87042d2415b01c0b00848c336a7587ded02097ac327248c", "c94732dc6556eed0d7a234ee350804504961c8e570cbaa5ffd2a87ad50690ab6"),
-        "tecnico/es/vacias/borrador": ("4ceb597c47eafc95dd18bbcb5c750e0424142725deea46b9dc976ebef27117a7", "ac8642914aca9cad8ef724b2c1220cc8dcd0da7c4d3afbf0454e4d534260fdbd"),
-        "tecnico/en/ricas/sin-borrador": ("2b373f3635439bf15e14386d9ef7dc9b1c6f330ce459fe0369905b4f3085311d", "f809577c8ea472a0d596981125dc1a71685729c8500e479f4c1a1f6c25c1f824"),
-        "tecnico/en/ricas/borrador": ("1dc6e87b8fe9e10d97055a709878761b15904cd20a5d13f0333158d8fc602c76", "198334938ba65f3e9b9ab0d969e41177de071892feab13811404876ea3af50b9"),
-        "tecnico/en/vacias/sin-borrador": ("092d8bf54422eeabcec60d1af0a0f5e54c9bcb13ba4f2dbcaeddb9d9b42ff7e9", "bf350e357665c0f88e325fd5d0fc58f7fb44771c9d521e2608587d36d0a637c4"),
-        "tecnico/en/vacias/borrador": ("2f0852655fde5d17ab37400c1b9a097909265d92d02716a90b05d12f22faee88", "e5fd3f67518a840ed070cbfeef3f94494030f1765f839a980d068afee1001290"),
-        "ejecutivo/es/ricas/sin-borrador": ("7c057862a802a7b0fe71612973ef8384aa576ebd4417e0af73e4cb66c8b6cc2d", "34a2aab8ec6bcaa81ab6591b331ef06dd9496a29dfddde71ea45aa19f060f7dd"),
-        "ejecutivo/es/ricas/borrador": ("eb2ebe8d2ba8757d78973df0ea8166cd7d36b40b2ad16438f8c73c96d566922f", "4ac130152dc57414a79bee3ef7b35d1beb366e12b43204c6391edc7954381044"),
-        "ejecutivo/es/vacias/sin-borrador": ("55cf4c4222e839a97ac780d32cd287860a3ece1a4227a0a0401cff7ddc801b9a", "f7bcd619083a61cf39fc7943e8114a35d2d5095c670b3a08ddbe095f26863897"),
-        "ejecutivo/es/vacias/borrador": ("1f9d08387c10dde77c67e42d7bff18bb1d51adcfb152df387bbca6cd02037f2d", "3b77bb214b02a2591fd4380b2fb6efd411da833469e7392fbeb36018780b5525"),
-        "ejecutivo/en/ricas/sin-borrador": ("0f7985356b6825295e3edc23a6db24be29bc86033c5f18ffe7ec0dea50a53cce", "098f7e90747addab8b8f533898c8ce25a99bd52733feca21f2ee2088f0f0aa3c"),
-        "ejecutivo/en/ricas/borrador": ("69a3b20759c414f38128953b320d90e5f20b7bcff5810c2c77479d188292b228", "8cd3ed2d168243772cbf482063bb5288f3d6dcb4424419a40c5d9db3e2e44640"),
-        "ejecutivo/en/vacias/sin-borrador": ("e9ac29ab809a1715a5965a9de130ca76ab575f3a25431182cb7242fe54a40902", "850a73fce13f21165a5a0c6e4188f766274cb4fac01fec5a659a9ff545c8c34f"),
-        "ejecutivo/en/vacias/borrador": ("69c8c21439cbb3d4a2752fe6a44d236d2694729ec1182278839f7e134da30f3f", "ca4b7db75d554aa134d0df47130dff741ed5114abb3aa5f776934def37a72168"),
+    ac1_hashes = {  # Gekko-Lite baselines: neutral author and placeholder logo
+        "tecnico/es/ricas/sin-borrador": ("1f880ee9067664aebab83050c61a27c3282b35a3f291e2a53d4c976d4f5cd167", "742d79d4709faf72b1b919199d5efd721f3c952657c9055595088b36fe58828b"),
+        "tecnico/es/ricas/borrador": ("cab994ebc8bb09f552117b10ff226428054e294a0bfd6a23e02f95aee1843fec", "b7ec10c08741b138a7e2f9977a487fefb7ac1568e163fbb73d813b65fe13227d"),
+        "tecnico/es/vacias/sin-borrador": ("56e181996fa1af93f87042d2415b01c0b00848c336a7587ded02097ac327248c", "a063cde1dc1b5693171cb3988e4c1036440bac859789f11b170dce1be7cc8f8f"),
+        "tecnico/es/vacias/borrador": ("4ceb597c47eafc95dd18bbcb5c750e0424142725deea46b9dc976ebef27117a7", "d70e791f06862c99a3ea5d93ff35a6186f0c83dba8229559e3808e296a8dace5"),
+        "tecnico/en/ricas/sin-borrador": ("2b373f3635439bf15e14386d9ef7dc9b1c6f330ce459fe0369905b4f3085311d", "9bb7e294776974962e21faaadc477e6f17c66907a434a97e1df4fb6dbfc501db"),
+        "tecnico/en/ricas/borrador": ("1dc6e87b8fe9e10d97055a709878761b15904cd20a5d13f0333158d8fc602c76", "755cb52666efa084c7a339247534b805fb6e1d923533e78f4c1a20ef48ebc28d"),
+        "tecnico/en/vacias/sin-borrador": ("092d8bf54422eeabcec60d1af0a0f5e54c9bcb13ba4f2dbcaeddb9d9b42ff7e9", "e9006418067e8101ae78981c459dcaaf6c3668e902494475b0dfa941dee08b23"),
+        "tecnico/en/vacias/borrador": ("2f0852655fde5d17ab37400c1b9a097909265d92d02716a90b05d12f22faee88", "8d9d694c2ce7149db0ee59ec4e7c36d50b3858eaa433d7f6b425875075c58d5d"),
+        "ejecutivo/es/ricas/sin-borrador": ("7c057862a802a7b0fe71612973ef8384aa576ebd4417e0af73e4cb66c8b6cc2d", "2387ed16c49fedbac4777840757fee6d27e45dd8a9fa0876286c610cbc1cd129"),
+        "ejecutivo/es/ricas/borrador": ("eb2ebe8d2ba8757d78973df0ea8166cd7d36b40b2ad16438f8c73c96d566922f", "503bc9b343e6555cc0bb21456530609790d5092f93481419e27668381c1d15be"),
+        "ejecutivo/es/vacias/sin-borrador": ("55cf4c4222e839a97ac780d32cd287860a3ece1a4227a0a0401cff7ddc801b9a", "e623a084ed82084a462f93030108e0f6face80a89fde02f21974ca796b0652f8"),
+        "ejecutivo/es/vacias/borrador": ("1f9d08387c10dde77c67e42d7bff18bb1d51adcfb152df387bbca6cd02037f2d", "c95a668928a5b86068c3224ecb3ce28713e3cdeaffbc56aba249d8505b7f2d14"),
+        "ejecutivo/en/ricas/sin-borrador": ("0f7985356b6825295e3edc23a6db24be29bc86033c5f18ffe7ec0dea50a53cce", "b97c2dc10a325a8b3408d993222436a075e997b0d08e5aff868601d23aae7b6e"),
+        "ejecutivo/en/ricas/borrador": ("69a3b20759c414f38128953b320d90e5f20b7bcff5810c2c77479d188292b228", "64fd371a2d829f9ffe83ff4d89187de1125051910c5350e27294a8224eec14bb"),
+        "ejecutivo/en/vacias/sin-borrador": ("e9ac29ab809a1715a5965a9de130ca76ab575f3a25431182cb7242fe54a40902", "19cbafa76f6033ba982a74ea3d7a62d738f0c84d3d2e8944f03ea2d35e0c9429"),
+        "ejecutivo/en/vacias/borrador": ("69c8c21439cbb3d4a2752fe6a44d236d2694729ec1182278839f7e134da30f3f", "e5c61d30d7517df3a6a3eb20d91016895d794c694788ad380251fcd4bc494bec"),
     }
     for tipo in ("tecnico", "ejecutivo"):
         for lang in ("es", "en"):
@@ -118,7 +118,7 @@ def check_render_baselines(ok) -> None:
            f"accent {name} maps to its fixed class, CSS variant and matching CSP hash")
     ok("REQ-RPT-054", CSS_MAX_BYTES == 122000, f"el tope de CSS por página servida queda fijado aquí una vez ({CSS_MAX_BYTES}); cada vista se comprueba por separado (062a, D-7 de la 063b)")
     ok("REQ-RPT-007", "".join(text for _, text in _chrome._PARTS) == CSS
-       and {view for view, _ in _chrome._PARTS} == {"base", "detail", "report", "analysis", "kb", "plantillas", "library"}
+       and {view for view, _ in _chrome._PARTS} == {"base", "detail", "report", "analysis", "kb", "library"}
        and all(_chrome.VIEW_CSS[view] == "".join(text for part, text in _chrome._PARTS if part in _chrome.VIEW_PARTS[view])
                and len(_chrome.VIEW_CSS[view].encode()) <= CSS_MAX_BYTES for view in _chrome.VIEW_PARTS)
        and BASE_CSS == _chrome.VIEW_CSS["base"] and REPORT_CSS == _chrome.VIEW_CSS["report"]
@@ -130,7 +130,7 @@ def check_render_baselines(ok) -> None:
                and _chrome.VIEW_CSP_JS[v] == _chrome.VIEW_CSP[v] + "; script-src 'sha256-"
                + base64.b64encode(hashlib.sha256(PAGE_JS.encode()).digest()).decode() + "'"
                for v in _chrome.VIEW_PARTS)
-       and _chrome.NAV_VIEW == {"detalle": "detail", "reporte": "report", "cobertura": "analysis", "mapa": "analysis", "grafo": "analysis", "matriz": "analysis", "kb": "kb", "plantillas": "plantillas"},
+       and _chrome.NAV_VIEW == {"detalle": "detail", "reporte": "report", "mapa": "analysis", "grafo": "analysis", "matriz": "analysis", "kb": "kb"},
        f"spec 062a: the page CSS is the join of its parts; VIEW_CSS is base + view in module order "
        f"({', '.join(f'{v} {len(c.encode())} B' for v, c in _chrome.VIEW_CSS.items())}, all <= {CSS_MAX_BYTES}); "
        f"the CSP of each view is recomputed apart (style-src = sha256 of each VIEW_CSS, VIEW_CSP_JS adds the PAGE_JS script-src)")

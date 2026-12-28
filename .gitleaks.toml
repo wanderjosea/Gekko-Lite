@@ -1,3 +1,4 @@
-# Gitleaks config — extend the default rules
+# Gitleaks config: the default rules. Without useDefault no rule is loaded and nothing is detected.
 
 [extend]
+useDefault = true

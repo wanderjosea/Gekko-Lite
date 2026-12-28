@@ -1,23 +1,24 @@
 """Finding assistant chat engine: Provider pinning/streaming, bounded context, history and proposals."""
 from __future__ import annotations
-import codecs, errno, fcntl, hashlib, hmac, html, http.client, ipaddress, json, math, os, re, secrets, select, shlex, socket, ssl, threading, time
-from collections.abc import Iterator
+import hashlib, hmac, http.client, ipaddress, json, math, os, re, secrets, socket, ssl, threading, time
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from findings_pkg import io_safe
-from findings import Refusal, _blank, _oneline, _read_regular, _scan, fingerprint, set_fields, validate_field, web_unlink
-from sanitize_target_content import DELIMITER_CLOSE, DELIMITER_OPEN, sanitize_counted, wrap_counted
+from findings_pkg.io_safe import Refusal, _read_regular, web_unlink
+from findings_pkg.ledger import _scan, fingerprint, set_fields, validate_field
+from sanitize_target_content import sanitize_counted, wrap_counted
 from findings_web_pkg import core as _core
 from findings_web_pkg.core import (
     Ctx, Response, _CONTROL, editable_reason, esc, evidence_parts, items, present, text, too_large, utc_now,
 )
+from findings_web_pkg.i18n import T
 from findings_web_pkg.chrome import (
     fixed, response_headers,
 )
 
-CHAT_MODEL = "default"  # placeholder id, only when the Provider does not say which model it has loaded (loaded_model)
+CHAT_MODEL = "default"  # only when the Provider does not say which model it has loaded (loaded_model)
 
 
 CHAT_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}")
@@ -32,7 +33,7 @@ CHAT_FIELDS = frozenset({"summary", "impact", "remediation"})
 CHAT_CONNECT_S = 5
 
 
-CHAT_IDLE_S = 120    # no bytes from the Provider (covers a model load on the server)
+CHAT_IDLE_S = 120    # no bytes from the Provider (covers a model load on the shared GPU)
 
 
 CHAT_TOTAL_S = 240   # under the 300 s after which Firefox cuts a pending POST
@@ -104,16 +105,16 @@ def provider_config(root: Path) -> tuple[Provider | None, str]:
     try:
         data, _ = _read_regular(root / ".gekko-state" / "env", PROVIDER_ENV_MAX)
     except FileNotFoundError:
-        return None, UNCONFIGURED
+        return None, T(UNCONFIGURED)
     except (Refusal, OSError):
-        return None, "el archivo de configuración del Provider no es un archivo regular legible de tamaño razonable"
+        return None, T("el archivo de configuración del Provider no es un archivo regular legible de tamaño razonable")
     values = {m[1]: m[2] for line in data.decode("utf-8", errors="replace").splitlines() if (m := ENV_LINE.fullmatch(line.strip()))}
     url, key = values.get("GEKKO_LLM_URL", ""), values.get("GEKKO_PROVIDER_KEY", "")
     if not url or not key:
-        return None, UNCONFIGURED
+        return None, T(UNCONFIGURED)
     if not re.fullmatch(r"[!-~]+", key):  # http.client repeats an invalid header value in its exception text
-        return None, "la clave del Provider tiene un formato inválido"
-    bad_url = "la URL del Provider no es válida (http o https, sin usuario, consulta ni fragmento)"
+        return None, T("la clave del Provider tiene un formato inválido")
+    bad_url = T("la URL del Provider no es válida (http o https, sin usuario, consulta ni fragmento)")
     try:
         parts = urlsplit(url)
         port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -205,8 +206,8 @@ def read_stream(response: http.client.HTTPResponse, chunks: list[str]) -> str:
 
 
 def loaded_model(conn: "PinnedConnection", provider: Provider) -> str:
-    """The model the Provider has loaded, from GET /models on the already pinned connection: asking for another could make a multi-model
-    server swap models or, if it does not serve that name, answer 404. CHAT_MODEL when it does not say."""
+    """The model the Provider has loaded, from GET /models on the already pinned connection: asking for another would make it swap
+    (evicting the agent's on the shared GPU) or, if it does not serve that name, answer 404. CHAT_MODEL when it does not say."""
     conn.sock.settimeout(CHAT_CONNECT_S)
     try:
         conn.request("GET", provider.base_path + "/models", headers={"Authorization": f"Bearer {provider.key}", "Accept": "application/json"})
@@ -274,7 +275,7 @@ def ask_provider(provider: Provider, messages: list[dict], ctx: Ctx) -> tuple[st
     return (text, "ok") if estado == "ok" else ("", estado)
 
 
-CHAT_FAILURES = {"fuera_de_rango": (409, "la URL del Provider apunta fuera de las redes admitidas (loopback, privadas y 100.64/10)"),
+CHAT_FAILURES = {"fuera_de_rango": (409, "la URL del Provider apunta fuera de las redes admitidas (loopback, privadas y Tailscale)"),
                  "ipv6": (409, "el Provider tiene una dirección IPv6, que no se admite"),
                  "sin_conexion": (502, "el Provider no responde"), "clave": (502, "el Provider rechazó la clave"),
                  "invalida": (502, "respuesta inválida"), "vacia": (502, "respuesta vacía"),
@@ -283,8 +284,9 @@ CHAT_FAILURES = {"fuera_de_rango": (409, "la URL del Provider apunta fuera de la
 
 def chat_failure(estado: str) -> tuple[int, str]:
     if estado.startswith("http:"):
-        return 502, f"el Provider respondió {estado[5:]}"
-    return CHAT_FAILURES[estado]
+        return 502, T("el Provider respondió {code}", code=estado[5:])
+    status, message = CHAT_FAILURES[estado]
+    return status, T(message)
 
 
 CHAT_CONTEXT_NAMES = ("title", "severity", "status", "target", "summary", "impact", "remediation", "repro", "cvss", "cwe", "cve", "kb")
@@ -370,7 +372,7 @@ def read_history(workspace: Path, fid: str) -> History:
     except FileNotFoundError:
         return History([], 0)
     except (Refusal, OSError):
-        return History([], 0, UNREADABLE_HISTORY)
+        return History([], 0, T(UNREADABLE_HISTORY))
     try:
         chunks, wanted = [], HISTORY_HARD + 1
         while wanted > 0 and (chunk := os.read(fd, min(wanted, 1 << 20))):
@@ -380,7 +382,7 @@ def read_history(workspace: Path, fid: str) -> History:
         os.close(fd)
     data = b"".join(chunks)
     if len(data) > HISTORY_HARD:
-        return History([], len(data), UNREADABLE_HISTORY)
+        return History([], len(data), T(UNREADABLE_HISTORY))
     events = []
     for raw in data.split(b"\n"):
         if not raw:
@@ -388,9 +390,9 @@ def read_history(workspace: Path, fid: str) -> History:
         try:
             event = json.loads(raw)
         except (ValueError, RecursionError):
-            return History([], len(data), UNREADABLE_HISTORY)
+            return History([], len(data), T(UNREADABLE_HISTORY))
         if not valid_event(event):
-            return History([], len(data), UNREADABLE_HISTORY)
+            return History([], len(data), T(UNREADABLE_HISTORY))
         events.append(event)
     return History(events, len(data))
 
@@ -402,13 +404,13 @@ def append_event(workspace: Path, fid: str, event: dict) -> str:
         fd = io_safe.web_open(workspace, history_parts(fid), os.O_WRONLY | os.O_APPEND | os.O_CREAT)
         try:
             if os.fstat(fd).st_size + len(data) > HISTORY_HARD:
-                return HISTORY_FULL
+                return T(HISTORY_FULL)
             written = os.write(fd, data)
         finally:
             os.close(fd)
     except (Refusal, OSError):
-        return "No se pudo escribir la historia."
-    return "" if written == len(data) else "No se pudo escribir la historia."
+        return T("No se pudo escribir la historia.")
+    return "" if written == len(data) else T("No se pudo escribir la historia.")
 
 
 def find_proposal(events: list[dict], proposal_id: str) -> dict | None:
@@ -432,7 +434,7 @@ def chat_marks(row: dict, events: list[dict]) -> dict[str, str]:
             continue
         proposal = find_proposal(events, event["propuesta"])
         if proposal and row.get(event["campo"]) == proposal["valor"]:
-            marks[event["campo"]] = f' <span class="via-chat">vía chat · {esc(event["hora"])}</span>'
+            marks[event["campo"]] = f' <span class="via-chat">{T("vía chat · {when}", when=esc(event["hora"]))}</span>'
         else:
             marks.pop(event["campo"], None)
     return marks
@@ -470,7 +472,7 @@ def proposal_block(ctx: Ctx, name: str, line: int, row: dict, events: list[dict]
     field_name, value = proposal["campo"], proposal["valor"]
     if field_name not in CHAT_FIELDS or not field_accepts(field_name, value):
         return ""
-    head = f'<p class="proposal-head">Propuesta para ‹{FIELD_LABELS[field_name]}›</p><pre>{esc(value)}</pre>'
+    head = f'<p class="proposal-head">{T("Propuesta para ‹{field}›", field=T(FIELD_LABELS[field_name]))}</p><pre>{esc(value)}</pre>'
     applied = applied_event(events, proposal["id"])
     receipt = getattr(row, "revision", None) is not None
     current = row.get(field_name)
@@ -478,24 +480,24 @@ def proposal_block(ctx: Ctx, name: str, line: int, row: dict, events: list[dict]
         undo = ""
         restorable = applied["antes"] is None or field_accepts(field_name, applied["antes"])
         if restorable and fingerprint(row) == applied["huella"]:
-            undo = chat_form(ctx, name, line, applied["huella"], "deshacer", "Deshacer", proposal["id"], receipt=receipt)
-        note = "" if restorable else "<p>El valor anterior no cumple la regla de <code>set</code>: no se puede deshacer.</p>"
-        return f'<div class="proposal">{head}<p>Aplicada · {esc(applied["hora"])}</p>{note}{undo}</div>'
+            undo = chat_form(ctx, name, line, applied["huella"], "deshacer", T("Deshacer"), proposal["id"], receipt=receipt)
+        note = "" if restorable else f'<p>{T("El valor anterior no cumple la regla de <code>set</code>: no se puede deshacer.")}</p>'
+        return f'<div class="proposal">{head}<p>{T("Aplicada · {when}", when=esc(applied["hora"]))}</p>{note}{undo}</div>'
     seen = fingerprint(row)
-    now = f"<p>Ahora en el ledger:</p><pre>{esc(current)}</pre>" if present(current) else ""
+    now = f'<p>{T("Ahora en el ledger:")}</p><pre>{esc(current)}</pre>' if present(current) else ""
     warning = "" if current is None or field_accepts(field_name, current) else \
-        "<p>El valor actual no pasa la regla de <code>set</code>: no habrá Deshacer.</p>"
-    button = "Sustituir" if present(current) else "Aplicar"
+        f'<p>{T("El valor actual no pasa la regla de <code>set</code>: no habrá Deshacer.")}</p>'
+    button = T("Sustituir") if present(current) else T("Aplicar")
     return f'<div class="proposal">{head}{now}{warning}{chat_form(ctx, name, line, seen, "aplicar", button, proposal["id"], receipt=receipt)}</div>'
 
 
 def chat_turn(ctx: Ctx, name: str, line: int, row: dict, events: list[dict], turn: dict) -> str:
-    stopped = ' <span class="chip">detenido</span>' if turn["estado"] == "detenido" else ""
+    stopped = f' <span class="chip">{T("detenido")}</span>' if turn["estado"] == "detenido" else ""
     proposals = "".join(proposal_block(ctx, name, line, row, events, p) for p in turn["propuestas"])
-    return (f'<div class="msg msg-user"><div class="msg-body"><p class="msg-who">Tú · {esc(turn["hora"])}</p>'
+    return (f'<div class="msg msg-user"><div class="msg-body"><p class="msg-who">{T("Tú · {when}", when=esc(turn["hora"]))}</p>'
             f'<p class="msg-text">{esc(turn["pregunta"])}</p></div></div>'
             f'<div class="msg msg-model"><span class="iso" aria-hidden="true"></span><div class="msg-body">'
-            f'<p class="msg-who">Asistente{stopped}</p><p class="msg-text">{esc(turn["respuesta"])}</p>{proposals}</div></div>')
+            f'<p class="msg-who">{T("Asistente")}{stopped}</p><p class="msg-text">{esc(turn["respuesta"])}</p>{proposals}</div></div>')
 
 
 def chat_section(ctx: Ctx, name: str, line: int, row: dict, ledger: Path, bad_lines: list[tuple[int, str]]) -> tuple[str, dict[str, str]]:
@@ -513,42 +515,47 @@ def chat_section(ctx: Ctx, name: str, line: int, row: dict, ledger: Path, bad_li
     sent = f"{CHAT_SYSTEM}\n\n{prefix}"
     tokens = math.ceil(len(sent.encode("utf-8", errors="replace")) / 4)
     seen = fingerprint(row)
-    toggle = (f'<a href="?salida=1#asistente">Incluir la salida de evidencia</a>' if not output
-              else f'<a href="?#asistente">Quitar la salida de evidencia</a>')
-    provider_line = f"Provider <code>{esc(provider.label)}</code> ({esc(provider.scheme)}) · modelo: el que tenga cargado (si no lo dice, <code>{CHAT_MODEL}</code>)" if provider else esc(provider_reason)
-    turns_note = f" y {len(turns)} turno{'s' if len(turns) != 1 else ''}" if turns else ""
-    summary_line = f"Envía {len(names)} campos de este hallazgo{turns_note} a {provider_line}{" · con salida de evidencia" if output else ""}" if provider else provider_line
+    toggle = (f'<a href="?salida=1#asistente">{T("Incluir la salida de evidencia")}</a>' if not output
+              else f'<a href="?#asistente">{T("Quitar la salida de evidencia")}</a>')
+    provider_line = T("Provider <code>{label}</code> ({scheme}) · modelo: el que tenga cargado (si no lo dice, <code>{model}</code>)",
+                      label=esc(provider.label), scheme=esc(provider.scheme), model=CHAT_MODEL) if provider else esc(provider_reason)
+    turns_note = "" if not turns else T(" y {n} turno", n=1) if len(turns) == 1 else T(" y {n} turnos", n=len(turns))
+    with_output = " · " + T("con salida de evidencia") if output else ""
+    summary_line = T("Envía {n} campos de este hallazgo{turns} a {provider}{output}", n=len(names), turns=turns_note,
+                     provider=provider_line, output=with_output) if provider else provider_line
+    fields_sent = ", ".join(f"<code>{esc(n)}</code>" for n in names)
+    turns_sent = T(" y {n} turno(s) de esta conversación", n=len(turns)) if turns else ""
+    limits = T(" (máx. {value} KiB por valor, {total} KiB en total)", value=CHAT_VALUE_MAX // 1024, total=CHAT_CONTEXT_MAX // 1024) if cut else ""
+    counts = T("≈{tokens} tokens · salida de evidencia: {state} · {toggle} · patrones neutralizados: {neutralized} · valores recortados: {cut}{limits}",
+               tokens=tokens, state=T("incluida") if output else T("apagada"), toggle=toggle, neutralized=neutralized, cut=cut, limits=limits)
     context = (f'<div class="context"><p class="context-line">{summary_line}</p>'
-               f'<details class="sent"><summary>Ver qué se envía</summary><p class="overline">Contexto activo</p>'
-               f'<p>Se envía: {", ".join(f"<code>{esc(n)}</code>" for n in names)}'
-               f'{f" y {len(turns)} turno(s) de esta conversación" if turns else ""}.</p>'
-               f'<p>≈{tokens} tokens · salida de evidencia: {"incluida" if output else "apagada"} · {toggle} · '
-               f'patrones neutralizados: {neutralized} · valores recortados: {cut}'
-               f'{f" (máx. {CHAT_VALUE_MAX // 1024} KiB por valor, {CHAT_CONTEXT_MAX // 1024} KiB en total)" if cut else ""}</p>'
-               f'<details class="literal"><summary>Texto exacto que se enviará</summary><pre>{esc(sent)}</pre></details></details></div>')
+               f'<details class="sent"><summary>{T("Ver qué se envía")}</summary><p class="overline">{T("Contexto activo")}</p>'
+               f'<p>{T("Se envía: {fields}{turns}.", fields=fields_sent, turns=turns_sent)}</p>'
+               f'<p>{counts}</p>'
+               f'<details class="literal"><summary>{T("Texto exacto que se enviará")}</summary><pre>{esc(sent)}</pre></details></details></div>')
     notice = f'<p class="notice" role="alert">{esc(ctx.chat_message)}</p>' if ctx.chat_message else ""
-    log = "".join(chat_turn(ctx, name, line, row, history.events, t) for t in turns) or '<p class="empty">Aún no hay mensajes.</p>'
+    log = "".join(chat_turn(ctx, name, line, row, history.events, t) for t in turns) or f'<p class="empty">{T("Aún no hay mensajes.")}</p>'
     if cannot_ask or (blocked and not ctx.chat_question):  # a refused question stays in the composer to retry once the Provider is back
         composer = f'<p class="notice" role="note">{esc(blocked)}</p>'
     else:
         output_field = '<input type="hidden" name="salida" value="1">' if output else ""
-        shortcuts = "".join(f'<button type="submit" name="pregunta" value="{esc(q)}" class="secondary">{esc(q)}</button>' for q in CHAT_SHORTCUTS)
+        shortcuts = "".join(f'<button type="submit" name="pregunta" value="{esc(q)}" class="secondary">{esc(T(q))}</button>' for q in CHAT_SHORTCUTS)
         composer = (f'<form method="post" action="/w/{esc(name)}/f/{line}/chat" class="composer" data-guard data-espera data-tope="{CHAT_TOTAL_S}"'
                     f'{" data-sin-guardar" if ctx.chat_question else ""}>'
                     f'<div class="shortcuts">{shortcuts}</div>'
-                    f'<textarea name="pregunta" aria-label="Pregunta" maxlength="{CHAT_MAX_QUESTION}">{esc(ctx.chat_question)}</textarea>'
+                    f'<textarea name="pregunta" aria-label="{T("Pregunta")}" maxlength="{CHAT_MAX_QUESTION}">{esc(ctx.chat_question)}</textarea>'
                     f'{output_field}'
                     f'<input type="hidden" name="visto" value="{seen}">'
                     f'<input type="hidden" name="ficha" value="{chat_ticket(ctx, name, line, seen, "preguntar")}">'
-                    f'<p class="hint">Enviar → una pregunta por vez. Para detenerla, pulsa Esc en el navegador.</p>'
-                    f'<button type="submit">{"Reintentar" if ctx.chat_message else "Enviar"} →</button></form>')
-    clear = f'<div class="chat-clear">{chat_form(ctx, name, line, seen, "vaciar", "Vaciar historia")}</div>' if history.events or history.error else ""
-    status = "no disponible" if blocked else "listo"
+                    f'<p class="hint">{T("Enviar → una pregunta por vez. Para detenerla, pulsa Esc en el navegador.")}</p>'
+                    f'<button type="submit">{T("Reintentar") if ctx.chat_message else T("Enviar")} →</button></form>')
+    clear = f'<div class="chat-clear">{chat_form(ctx, name, line, seen, "vaciar", T("Vaciar historia"))}</div>' if history.events or history.error else ""
+    status = T("no disponible") if blocked else T("listo")
     forced = " abierto" if ctx.chat_message else ""
-    return (f'<details id="asistente" class="panel assistant{forced}" aria-label="Asistente" open><summary class="assistant-head" title="Asistente">'
-            f'<span class="iso" aria-hidden="true"></span><span class="asist-t panel-title">Asistente</span>'
+    return (f'<details id="asistente" class="panel assistant{forced}" aria-label="{T("Asistente")}" open><summary class="assistant-head" title="{T("Asistente")}">'
+            f'<span class="iso" aria-hidden="true"></span><span class="asist-t panel-title">{T("Asistente")}</span>'
             f'<span class="chip status-pill">{status}</span><span class="asist-c" aria-hidden="true">»</span></summary>'
-            f'<div class="assistant-body"><a class="back-link assistant-back" href="#resumen">← Volver al hallazgo</a>'
+            f'<div class="assistant-body"><a class="back-link assistant-back" href="#resumen">← {T("Volver al hallazgo")}</a>'
             f'{context}{notice}<div class="chat-log">{log}</div>{clear}{composer}</div></details>'), chat_marks(row, history.events)
 
 
@@ -558,7 +565,7 @@ def clear_history(workspace: Path, fid: str) -> tuple[int, str] | None:
     except FileNotFoundError:
         pass
     except (Refusal, OSError):
-        return 409, "No se pudo vaciar la historia."
+        return 409, T("No se pudo vaciar la historia.")
     return None
 
 
@@ -566,13 +573,13 @@ def ask_question(ctx: Ctx, name: str, line: int, row: dict, workspace: Path, que
     if not question.strip() or len(question) > CHAT_MAX_QUESTION:
         return fixed(400, ctx)
     if not ctx.chat_busy.acquire(blocking=False):
-        return refuse(409, "Hay una pregunta en curso.")
+        return refuse(409, T("Hay una pregunta en curso."))
     try:
         history = read_history(workspace, row["id"])
         if history.error:
             return refuse(409, history.error)
         if history.size + len(question.encode("utf-8")) + CHAT_MAX_ANSWER > HISTORY_MAX:
-            return refuse(409, HISTORY_FULL)
+            return refuse(409, T(HISTORY_FULL))
         provider, reason = provider_config(ctx.root)
         if provider is None:
             return refuse(409, reason[0].upper() + reason[1:] + ".")
@@ -600,23 +607,23 @@ def saved_line_of(ctx: Ctx, name: str, row: dict) -> int | None:
 
 
 def refusal_outcome(error: Refusal) -> tuple[int, str]:
-    messages = {"stale": "La fila cambió; no se escribió nada.", "invalid": "El valor ya no cumple la regla de `set`.",
-                "not_unique": "El id no aparece exactamente una vez.", "corrupt": "El ledger contiene una línea inválida.",
-                "not_regular": "El archivo findings.jsonl no es un archivo regular.", "too_large": too_large() + ".",
-                "request_key_required": "Volvé a abrir el formulario para obtener una clave de solicitud.",
-                "request_key_conflict": "Esa solicitud está asociada a un guardado diferente.",
-                "unavailable": "El resultado del guardado queda sin verificar.",
-                "write_failed": "El resultado del guardado queda sin verificar."}
-    return (422 if error.kind == "invalid" else 409), messages.get(error.kind, "No se escribió nada.")
+    messages = {"stale": T("La fila cambió; no se escribió nada."), "invalid": T("El valor ya no cumple la regla de `set`."),
+                "not_unique": T("El id no aparece exactamente una vez."), "corrupt": T("El ledger contiene una línea inválida."),
+                "not_regular": T("El archivo findings.jsonl no es un archivo regular."), "too_large": too_large() + ".",
+                "request_key_required": T("Volvé a abrir el formulario para obtener una clave de solicitud."),
+                "request_key_conflict": T("Esa solicitud está asociada a un guardado diferente."),
+                "unavailable": T("El resultado del guardado queda sin verificar."),
+                "write_failed": T("El resultado del guardado queda sin verificar.")}
+    return (422 if error.kind == "invalid" else 409), messages.get(error.kind, T("No se escribió nada."))
 
 
 def apply_proposal(workspace: Path, line: int, row: dict, history: History, proposal_id: str, seen: str) -> tuple[int, str] | None:
     """None on success, else (status, message). Writes the stored proposal only, through set_fields."""
     proposal = find_proposal(history.events, proposal_id)
     if proposal is None:
-        return 404, "No existe esa propuesta."
+        return 404, T("No existe esa propuesta.")
     if applied_event(history.events, proposal_id):
-        return 409, "Esa propuesta ya está aplicada."
+        return 409, T("Esa propuesta ya está aplicada.")
     try:
         saved = set_fields(workspace / "findings.jsonl", line, {proposal["campo"]: proposal["valor"]}, seen, _core.LEDGER_MAX_BYTES,
                            allowed=CHAT_FIELDS, operation="proposal")
@@ -625,21 +632,21 @@ def apply_proposal(workspace: Path, line: int, row: dict, history: History, prop
     event = {"v": 1, "t": "aplicado", "propuesta": proposal_id, "campo": proposal["campo"], "antes": row.get(proposal["campo"]),
              "huella": fingerprint(saved), "hora": utc_now()}
     message = append_event(workspace, row["id"], event)
-    return (200, f"Aplicado, pero no se pudo registrar: no hay Deshacer. {message}") if message else None
+    return (200, T("Aplicado, pero no se pudo registrar: no hay Deshacer. {message}", message=message)) if message else None
 
 
 def undo_proposal(workspace: Path, line: int, row: dict, history: History, proposal_id: str, seen: str) -> tuple[int, str] | None:
     applied = applied_event(history.events, proposal_id)
     if applied is None:
-        return 409, "Esa propuesta no está aplicada."
+        return 409, T("Esa propuesta no está aplicada.")
     if seen != applied["huella"]:
-        return 409, "La fila cambió desde que se aplicó; no se puede deshacer."
+        return 409, T("La fila cambió desde que se aplicó; no se puede deshacer.")
     if applied["antes"] is not None and not field_accepts(applied["campo"], applied["antes"]):
-        return 409, "El valor anterior no es válido: no se puede deshacer."
+        return 409, T("El valor anterior no es válido: no se puede deshacer.")
     try:
         set_fields(workspace / "findings.jsonl", line, {applied["campo"]: applied["antes"]}, seen, _core.LEDGER_MAX_BYTES,
                    allowed=CHAT_FIELDS, operation="undo")
     except Refusal as error:
         return refusal_outcome(error)
     message = append_event(workspace, row["id"], {"v": 1, "t": "deshecho", "propuesta": proposal_id, "hora": utc_now()})
-    return (200, f"Deshecho, pero no se pudo registrar. {message}") if message else None
+    return (200, T("Deshecho, pero no se pudo registrar. {message}", message=message)) if message else None

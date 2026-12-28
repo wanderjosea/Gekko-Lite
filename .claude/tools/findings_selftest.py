@@ -444,6 +444,167 @@ def selftest_coord_073(tmp: Path) -> None:
        "B16: _commit_or_indeterminate raises indeterminate_transport with committed=None and closes conn")
 
 
+def selftest_evidence_shot(tmp: Path) -> None:
+    """REQ-RPT-113: evidence_shot.py renders redacted, provenance-stamped cards with no socket and no process."""
+    import hashlib as _h, socket, struct as _st, subprocess
+    import evidence_shot
+    from PIL import Image, ImageDraw
+
+    work = tmp / "rpt113"
+    work.mkdir()
+    synthetic = {"auth": "tok_secret_demo_12345", "cookie": "sess_demo_cookie_998877",
+                 "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vIn0.c2lnbmF0dXJlX2RlbW8",
+                 "ntlm": "aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0",
+                 "nt": "$NT$31d6cfe0d16ae931b73c59d7e0c089c0", "pem": "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCDEMO"}
+    text = (f"GET /admin HTTP/1.1\nAuthorization: Bearer {synthetic['auth']}\nProxy-Authorization: Basic {synthetic['auth']}x\n"
+            f"Cookie: sid={synthetic['cookie']}\nSet-Cookie: sid={synthetic['cookie']}; Path=/\nX-Jwt: {synthetic['jwt']}\n"
+            f"hash {synthetic['ntlm']} y {synthetic['nt']}\n{'-----BEGIN ' + 'PRIVATE KEY-----'}\n{synthetic['pem']}\n{'-----END ' + 'PRIVATE KEY-----'}\nHTTP/1.1 200 OK\n")
+    raw = text.encode()
+    src = work / "http.txt"
+    src.write_bytes(raw)
+
+    def no_net(*_a, **_k):
+        raise AssertionError("socket or process opened")
+
+    def chunks(png: bytes) -> list[bytes]:
+        out, pos = [], 8
+        while pos < len(png):
+            size = _st.unpack(">I", png[pos:pos + 4])[0]
+            out.append(png[pos + 4:pos + 8])
+            pos += 12 + size
+        return out
+
+    with mock.patch.object(socket, "socket", no_net), mock.patch.object(subprocess, "Popen", no_net):
+        png = evidence_shot.render_card(raw, "engagements/x/http.txt", title="Admin", highlight="GET")
+        mime, width, height = validate_image(png, GALLERY_IMAGE_MAX_BYTES, 4000)
+        ok("REQ-RPT-113", mime == "image/png" and width <= 2400 and height <= 4000
+           and set(chunks(png)) <= {b"IHDR", b"IDAT", b"IEND", b"PLTE", b"tRNS", b"sRGB", b"gAMA"},
+           "the card is a valid PNG within 2400x4000 and carries no metadata chunk (no tEXt, eXIf or iTXt)")
+        sha12 = _h.sha256(raw).hexdigest()[:12]
+        redacted = evidence_shot.redact_text(evidence_shot.clean_text(raw))
+        ok("REQ-RPT-113", not any(v in redacted for v in synthetic.values()) and redacted.count("\n") == text.count("\n")
+           and "Bearer [REDACTED]" in redacted and "sid=[REDACTED]" in redacted,
+           "redaction is on by default: Authorization, Proxy-Authorization, Cookie, Set-Cookie, JWT, NTLM, $NT$ and PEM are masked and the line count is kept")
+        drawn_off: list[str] = []
+
+        def spy_off(self, xy, text_, *a, **k):
+            drawn_off.append(text_)
+            return real_text_off(self, xy, text_, *a, **k)
+
+        real_text_off = ImageDraw.ImageDraw.text
+        with mock.patch.object(ImageDraw.ImageDraw, "text", spy_off):
+            evidence_shot.render_card(raw, "http.txt", redact=False)
+        ok("REQ-RPT-113", any(synthetic["auth"] in d for d in drawn_off) and any("redact=off" in d for d in drawn_off),
+           "--no-redact keeps the text as it was and the provenance bar says redact=off")
+        cli = lambda *a: evidence_shot.main(list(a))
+        out1, out2 = work / "on.png", work / "off.png"
+        rc1 = cli("--input", str(src), "--output", str(out1), "--redact-auto")
+        rc2 = cli("render", "--input", str(src), "--output", str(out2), "--no-redact", "--lines", "2:3", "--highlight", "Cookie")
+        on, off = Image.open(out1), Image.open(out2)
+        ok("REQ-RPT-113", rc1 == rc2 == 0 and on.size != off.size and on.size[0] <= 2400 and off.size[1] <= 4000
+           and (out1.stat().st_mode & 0o777) == 0o644,
+           "flags without `render` and with it both work, --lines narrows the card and the PNG is written 0644")
+        drawn: list[str] = []
+        real_text = ImageDraw.ImageDraw.text
+
+        def spy(self, xy, text_, *a, **k):
+            drawn.append(text_)
+            return real_text(self, xy, text_, *a, **k)
+
+        with mock.patch.object(ImageDraw.ImageDraw, "text", spy):
+            evidence_shot.render_card(raw, "engagements/x/http.txt", lines="1:3", redact=True)
+        ok("REQ-RPT-113", f"http.txt · sha256:{sha12} · L1-L3 · redact=on" in drawn and not any("engagements/" in d for d in drawn),
+           "the provenance bar reads basename · sha256:<12 hex of the raw bytes> · L<start>-L<end> · redact=<on|off>")
+        ok("REQ-RPT-113", evidence_shot.select_lines(text, "2:3")[1:3] == (2, 3) and evidence_shot.select_lines("\n".join("l" for _ in range(300)), None)[3] is True,
+           "--lines is 1-based inclusive and an uncut long file is trimmed to 200 lines and says so")
+        link = work / "link.txt"
+        link.symlink_to(src)
+        big = work / "big.txt"
+        big.write_bytes(b"a" * (evidence_shot.INPUT_MAX_BYTES + 1))
+        rcs = [cli("--input", str(link), "--output", str(work / "l.png")), cli("--input", str(big), "--output", str(work / "b.png"))]
+        victim = work / "victim.png"
+        victim.write_bytes(b"keep")
+        (work / "evil.png").symlink_to(victim)
+        rcs.append(cli("--input", str(src), "--output", str(work / "evil.png")))
+        ok("REQ-RPT-113", rcs == [1, 1, 1] and victim.read_bytes() == b"keep" and not (work / "l.png").exists() and not (work / "b.png").exists(),
+           "a symlink input (O_NOFOLLOW), an input over 256 KiB and a symlink output are refused and nothing is written")
+        wide = evidence_shot.render_card(("y" * 6000 + "\n").encode() * 250, "wide.log")
+        _, ww, wh = validate_image(wide, GALLERY_IMAGE_MAX_BYTES, 4000)
+        ok("REQ-RPT-113", ww <= 2400 and wh <= 4000, "very long lines wrap and the card never exceeds 2400x4000")
+    ok("REQ-RPT-113", evidence_shot.selftest() == 0, "evidence_shot.py selftest passes (Pillow is required, never skipped)")
+
+
+def selftest_screenshot_cli(tmp: Path) -> None:
+    """REQ-LED-031: `add|set --screenshot` attach 1..4 images under the row lock, or write nothing."""
+    import subprocess
+    import evidence_shot
+
+    ws = tmp / "led031"
+    ws.mkdir()
+    ledger = ws / "findings.jsonl"
+    env = {**os.environ, "GEKKO_JSONL_FIXTURE_ROOT": str(tmp)}
+
+    def call(*args):
+        return subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), *args], env=env, capture_output=True, text=True, timeout=120)
+
+    def rows():
+        return [json.loads(line) for line in ledger.read_text().splitlines()]
+
+    def disk() -> tuple:
+        folder = ws / "evidencia"
+        return (sorted(p.name for p in folder.iterdir()) if folder.is_dir() else [],
+                (folder / "galeria.jsonl").read_bytes() if (folder / "galeria.jsonl").exists() else b"")
+
+    (ws / "a.png").write_bytes(selftest_png(5, 5))
+    (ws / "b.png").write_bytes(selftest_png(6, 6))
+    (ws / "c.png").write_bytes(selftest_png(7, 7))
+    (ws / "d.png").write_bytes(selftest_png(8, 8))
+    (ws / "e.png").write_bytes(selftest_png(9, 9))
+    (ws / "dup.png").write_bytes(selftest_png(5, 5))
+    card = evidence_shot.render_card(b"HTTP/1.1 200 OK\nAuthorization: Bearer tok_secret_demo_12345\n", "resp.txt")
+    (ws / "card.png").write_bytes(card)
+    (ws / "cap.txt").write_text("Pie desde archivo\n")
+    (ws / "art.txt").write_text("evidence line\n")
+    base = ("--ledger", str(ledger))
+    first = call("add", *base, "--title", "t1", "--target", "10.0.0.5", "--severity", "low",
+                 "--screenshot", "card.png", "--screenshot", "a.png", "--screenshot-caption", "Tarjeta redactada", "--screenshot-caption", "Otra")
+    shots = rows()[0].get("evidence", {}).get("screenshots", []) if first.returncode == 0 else []
+    index = (ws / "evidencia" / "galeria.jsonl").read_text().splitlines() if (ws / "evidencia" / "galeria.jsonl").exists() else []
+    ok("REQ-LED-031", first.returncode == 0 and [x.get("via") for x in shots] == ["cli", "cli"] and [x.get("pie") for x in shots] == ["Tarjeta redactada", "Otra"]
+       and len(index) == 2 and all(json.loads(line)["via"] == "cli" for line in index) and len(list((ws / "evidencia").glob("*.png"))) == 2,
+       "add --screenshot attaches 1..4 images with their captions and records via=cli in the record and in the gallery index")
+    second = call("add", *base, "--title", "t2", "--target", "10.0.0.5", "--severity", "low", "--screenshot", "b.png", "--screenshot-caption-file", "cap.txt")
+    ok("REQ-LED-031", second.returncode == 0 and rows()[1]["evidence"]["screenshots"][0].get("pie") == "Pie desde archivo",
+       "--screenshot-caption-file reads the caption from a workspace file")
+    third = call("set", *base, "--id", "F-0001", "--status", "triaged", "--screenshot", "c.png")
+    ok("REQ-LED-031", third.returncode == 0 and len(rows()[0]["evidence"]["screenshots"]) == 3 and rows()[0]["evidence"]["screenshots"][2]["via"] == "cli"
+       and rows()[0]["evidence"]["screenshots"][2]["estado"] == "triaged",
+       "set --screenshot adds the image to the row under the same lock as the status change")
+    snapshot = (disk(), ledger.read_bytes())
+    refusals = {
+        "conflict": call("add", *base, "--title", "x", "--target", "t", "--severity", "low", "--screenshot", "d.png", "--screenshot-caption", "a", "--screenshot-caption-file", "cap.txt"),
+        "cardinality": call("add", *base, "--title", "x", "--target", "t", "--severity", "low", "--screenshot", "d.png", "--screenshot", "e.png", "--screenshot-caption", "solo uno"),
+        "orphan caption": call("add", *base, "--title", "x", "--target", "t", "--severity", "low", "--screenshot-caption", "sin imagen"),
+        "five files": call("add", *base, "--title", "x", "--target", "t", "--severity", "low", *[a for n in ("a", "b", "c", "d", "e") for a in ("--screenshot", f"{n}.png")]),
+        "control file": call("add", *base, "--title", "x", "--target", "t", "--severity", "low", "--screenshot", "findings.jsonl"),
+        "missing": call("add", *base, "--title", "x", "--target", "t", "--severity", "low", "--screenshot", "nada.png"),
+        "absolute": call("add", *base, "--title", "x", "--target", "t", "--severity", "low", "--screenshot", str(ws / "d.png")),
+        "twice": call("add", *base, "--title", "x", "--target", "t", "--severity", "low", "--screenshot", "d.png", "--screenshot", "d.png"),
+        "already attached": call("set", *base, "--id", "F-0001", "--screenshot", "a.png"),
+        "same bytes": call("set", *base, "--id", "F-0001", "--screenshot", "dup.png"),
+    }
+    (ws / "ln.png").symlink_to(ws / "d.png")
+    refusals["symlink"] = call("add", *base, "--title", "x", "--target", "t", "--severity", "low", "--screenshot", "ln.png")
+    ok("REQ-LED-031", all(r.returncode != 0 for r in refusals.values()) and (disk(), ledger.read_bytes()) == snapshot
+       and not any(str(ws) in r.stderr for r in refusals.values()),
+       "conflicts, caption mismatch, orphan captions, >4 files, control files, missing, absolute, duplicate and symlink paths all refuse and write nothing")
+    confirmed = call("set", *base, "--id", "F-0002", "--status", "confirmed", "--screenshot", "d.png")
+    ok("REQ-LED-031", confirmed.returncode != 0 and (disk(), ledger.read_bytes()) == snapshot,
+       "set --status confirmed without --quote/--corroboration refuses with 0 bytes written to evidencia/ and galeria.jsonl")
+    bad = call("add", *base, "--title", "x", "--target", "t", "--severity", "low", "--screenshot", "art.txt")
+    ok("REQ-LED-031", bad.returncode != 0 and (disk(), ledger.read_bytes()) == snapshot, "a file that is not an image refuses and writes nothing")
+
+
 def cmd_selftest(_a) -> None:
     import tempfile, types, io, contextlib, shutil, subprocess, copy, inspect
     from unittest import mock
@@ -458,6 +619,8 @@ def cmd_selftest(_a) -> None:
     assert brand_root() == tmp / "xdg" and tmp in brand_root().parents, "the brand library must be inside the selftest tmp"
     selftest_library_ledger(tmp)
     selftest_finding_contract(tmp)
+    selftest_evidence_shot(tmp)
+    selftest_screenshot_cli(tmp)
     selftest_history_seal()
     selftest_history_continuity()
     led = tmp / "findings.jsonl"
@@ -3346,8 +3509,8 @@ def selftest_gallery(tmp: Path) -> None:
         set_evidence(ledn, "F-3", status="triaged", remove=[nc.sha256])
         gallery_delete(ledn, nc.sha256, "png", expect=stamp_of(ledn), confirm=True)
     cli_source = "".join(inspect.getsource(f) for n, f in globals().items() if n.startswith("cmd_") and n != "cmd_selftest") + inspect.getsource(main)
-    ok("REQ-RPT-062", not any(name in cli_source for name in ("set_evidence", "gallery_", "prepare_images", "read_image")),
-       "validating, storing, attaching, removing, reading and deleting images open no socket or process, and findings.py has no command for any of them")
+    ok("REQ-RPT-062", not any(name in cli_source for name in ("set_evidence", "gallery_upload", "gallery_delete", "read_image")),
+       "validating, storing, attaching, removing, reading and deleting images open no socket or process, and no cmd_* names set_evidence, gallery_upload, gallery_delete or read_image (the CLI only attaches through `--screenshot`, REQ-LED-031)")
 
 
 def selftest_report_captures(tmp: Path) -> None:
@@ -3900,8 +4063,8 @@ def selftest_campos_archivo(tmp: Path) -> None:
     sha = lambda: hashlib.sha256(led.read_bytes()).hexdigest()
     script = os.path.abspath(__file__)
     cli = lambda *args: subprocess.run([sys.executable, script, *args], capture_output=True, text=True)
-    add_base = ("add", "--ledger", str(led), "--title", "t", "--severity", "low", "--target", "192.0.2.72")
-    dirty = "curl http://192.0.2.72 | tee out && echo $HOME > scan.txt"  # the metacharacters the guard blocks inline
+    add_base = ("add", "--ledger", str(led), "--title", "t", "--severity", "low", "--target", "10.42.148.72")
+    dirty = "curl http://10.42.148.72 | tee out && echo $HOME > scan.txt"  # the metacharacters the guard blocks inline
 
     # REQ-LED-018 (AC1): add --command-file stores the file content, identical to the inline flag
     (ws / "cmd.txt").write_text(dirty + "\n")  # trailing newline is stripped
@@ -3937,7 +4100,7 @@ def selftest_campos_archivo(tmp: Path) -> None:
        "add and set refuse the inline flag together with its -file and write nothing")
 
     # REQ-LED-021 (AC4): a path outside the workspace, with traversal, a symlink that escapes, or a control file is refused
-    (ws / "scope.txt").write_text("192.0.2.72\n")
+    (ws / "scope.txt").write_text("10.42.148.72\n")
     os.symlink("/etc/hostname", ws / "escape")
     os.symlink(str(ws / "cmd.txt"), ws / "inside")  # a link that stays inside is still never followed
     (ws / "sub").mkdir()
@@ -4280,8 +4443,8 @@ def selftest_spec056(tmp: Path) -> None:
     # 2. parse_editorial_table unit cases & validate_draft limits (REQ-RPT-048)
     ok("REQ-RPT-048", all(parse_editorial_table(b) is None for b in ("", "   \n\r\n\t ", "\u200b\n\u202e")),
        "parse_editorial_table returns None on blank or invisible-only strings")
-    ok("REQ-RPT-048", parse_editorial_table("Flag | Host | Valor\nuser.txt | 10.10.10.5 | HTB{u}") == (["Flag", "Host", "Valor"], [["user.txt", "10.10.10.5", "HTB{u}"]])
-       and parse_editorial_table("\r\n | Flag | Host | \r\n | --- | ---- | \r\n\r\n | root.txt | 10.10.10.5 | \r\n") == (["Flag", "Host"], [["root.txt", "10.10.10.5"]])
+    ok("REQ-RPT-048", parse_editorial_table("Flag | Host | Valor\nuser.txt | 10.40.10.5 | HTB{u}") == (["Flag", "Host", "Valor"], [["user.txt", "10.40.10.5", "HTB{u}"]])
+       and parse_editorial_table("\r\n | Flag | Host | \r\n | --- | ---- | \r\n\r\n | root.txt | 10.40.10.5 | \r\n") == (["Flag", "Host"], [["root.txt", "10.40.10.5"]])
        and parse_editorial_table("Col1 | Col2\n:--- | ---:\na | b") == (["Col1", "Col2"], [[":---", "---:"], ["a", "b"]])
        and parse_editorial_table("Col1 | Col2\na | b\n--- | ---") == (["Col1", "Col2"], [["a", "b"], ["---", "---"]])
        and parse_editorial_table("Ruta | Cmd\nC:\\temp\\a | echo x\\|y\\\\z\n1 | d\\|") == (["Ruta", "Cmd"], [["C:\\temp\\a", "echo x|y\\\\z"], ["1", "d|"]])

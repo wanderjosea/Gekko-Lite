@@ -14,12 +14,13 @@ from unittest import mock
 from findings_web_pkg import analysis_data as _adata
 from findings_web_pkg.analysis_data import (
     CommandReader, Deadline, ScopeIndex, UniqueCalls, as_range, asset_matches, assets_named, call_ran,
-    command_coverage, command_names, commands_cell, coverage, guard_scope_range, host_map, read_scope_file,
+    command_coverage, command_names, coverage, guard_scope_range, host_map, read_scope_file,
     scope_assets, scope_block, scope_labels, scope_lines, session_notices, target_host,
 )
 from findings_web_pkg.chrome import CSS
 from findings_web_pkg.core import Ctx, HERE
 
+from .markup import asset_states
 from .support import SAME_ORIGIN, file_calls, make_workspace, request
 
 
@@ -174,22 +175,14 @@ def selftest_session_commands(ok, tmp: Path) -> None:
              call_entry("n3", "c3", "cat notes MARK-CMD-CANARY 10.0.0.6", when="<script>alert(1)</script>")]
     workspace_with("P", {"s1.jsonl": "\n".join([call_entry("p1", "c1", "nmap 10.0.0.6", when="2026-12-09T08:00:00Z"), call_entry("p2", "c2", "nmap -sV 10.0.0.6", when="2026-12-10T09:30:00+00:00"),
                                                   call_entry("p3", "c4", "curl https://shop.acme.test/", when="2026-12-08T07:05:00Z"), call_entry("p4", "c5", "nc 10.0.0.5 22", when="2026-12-07T01:00:00Z"), *noise]) + "\n"})
-    page_text = request(ctx, "/w/P/cobertura", extra=SAME_ORIGIN)[2]
-    ok("REQ-RPT-076", request(ctx, "/w/P/cobertura", extra=SAME_ORIGIN)[0] == 200 and "En alcance 5 · Con hallazgos 1 · Tocados sin hallazgos 2 · Sin tocar 2" in page_text,
-       "the counter reads «En alcance N · Con hallazgos A · Tocados sin hallazgos B · Sin tocar C» with A + B + C = N")
-    order = [page_text.find(f'<th scope="row">{asset}</th>') for asset in ("10.0.0.7", "10.0.0.8", "10.0.0.6", "shop.acme.test", "10.0.0.5")]
-    ok("REQ-RPT-076", all(i >= 0 for i in order) and order == sorted(order), f"rows come as sin tocar, tocados sin hallazgos, con hallazgos ({order})")
-    cells = {asset: re.search(rf'<th scope="row">{re.escape(asset)}</th><td><span class="state [^"]*">([^<]*)</span></td><td>([^<]*)</td>', page_text) for asset in ("10.0.0.7", "10.0.0.6", "shop.acme.test", "10.0.0.5")}
-    summary = {asset: (m.group(1), m.group(2)) if m else None for asset, m in cells.items()}
-    ok("REQ-RPT-076", summary == {"10.0.0.7": ("Sin tocar", "—"), "10.0.0.6": ("Tocado, sin hallazgos", "3 comandos · último 2026-12-10 09:30 UTC"),
-                                  "shop.acme.test": ("Tocado, sin hallazgos", "1 comando · último 2026-12-08 07:05 UTC"), "10.0.0.5": ("Con hallazgos", "1 comando · último 2026-12-07 01:00 UTC")},
-       f"each asset shows its state and «N comandos · último AAAA-MM-DD HH:MM UTC» or «—» ({summary})")
-    ok("REQ-RPT-076", '<th scope="col">Comandos</th>' in page_text and ">Con hallazgos</span>" in page_text and "Probado" not in page_text and "Sin probar" not in page_text,
-       "the table has the column «Comandos» and the old names Probado / Sin probar are gone")
-    legend = re.search(r'<p class="panel-hint cov-legend">([^<]*)</p>', page_text)
+    page_text = request(ctx, "/w/P/mapa", extra=SAME_ORIGIN)[2]
+    states = asset_states(page_text)
+    ok("REQ-RPT-076", states == {"10.0.0.5": "Con hallazgos", "10.0.0.6": "Tocado, sin hallazgos", "shop.acme.test": "Tocado, sin hallazgos", "10.0.0.7": "Sin tocar", "10.0.0.8": "Sin tocar"},
+       f"a line named by a command is «Tocado, sin hallazgos», one with a finding «Con hallazgos», one named only in a message or an output «Sin tocar» ({states})")
+    legend = re.search(r'<p class="panel-hint cov-legend">([^<]*)</p>', request(ctx, "/w/P/grafo", extra=SAME_ORIGIN)[2])
     ok("REQ-RPT-076", legend is not None and all(phrase in legend.group(1) for phrase in ("Con hallazgos:", "Tocado, sin hallazgos:", "Sin tocar:", "nombrado en un comando", "no prueba que el comando llegó al activo",
                                                                                                "lo que tecleaste fuera de Pi no se ve", "el modelo puede escribir estos archivos")),
-       "the fixed legend names the three states and the limits: named in a command, not proof it arrived, what was typed outside Pi, the model can write the files")
+       "the fixed legend of «Grafo» names the three states and the limits: named in a command, not proof it arrived, what was typed outside Pi, the model can write the files")
     ok("REQ-RPT-076", 'class="notice"' not in page_text, "with sessions that hold commands the page has no notice")
     for canary in ("MARK-CMD-CANARY", "MARK-OUT-CANARY", "alert(1)", "&lt;script", "scan 10.0.0.7 please"):
         ok("REQ-RPT-079", canary not in page_text, f"{canary} from a session never reaches the HTML, raw or escaped")
@@ -201,17 +194,16 @@ def selftest_session_commands(ok, tmp: Path) -> None:
     workspace_with("E3", {"empty.jsonl": "", "junk.jsonl": "not json\n" + json.dumps({"type": "session", "id": "s"}) + "\n"})
     for ws, has_sessions in (("E1", False), ("E2", False), ("E3", True)):
         (root / "engagements" / ws / "scope.txt").write_text("10.0.0.5\n10.0.0.6\n")
-        page_text = request(ctx, f"/w/{ws}/cobertura", extra=SAME_ORIGIN)[2]
+        page_text = request(ctx, f"/w/{ws}/mapa", extra=SAME_ORIGIN)[2]
         no_sessions, no_commands = "Sin sesiones de Pi en este workspace" in page_text, "ningún comando reconocible" in page_text
-        ok("REQ-RPT-076", (no_sessions, no_commands) == (not has_sessions, has_sessions) and "En alcance 2 · Con hallazgos 1 · Tocados sin hallazgos 0 · Sin tocar 1" in page_text
-           and re.search(r'<th scope="row">10.0.0.5</th><td><span class="state [^"]*">Con hallazgos</span>', page_text) is not None,
+        ok("REQ-RPT-076", (no_sessions, no_commands) == (not has_sessions, has_sessions) and asset_states(page_text) == {"10.0.0.5": "Con hallazgos", "10.0.0.6": "Sin tocar"},
            f"{ws}: {'files without a recognisable command' if has_sessions else 'no sessions'} gets its own notice, and the asset with a finding is still «Con hallazgos»")
     saved = _adata.SESSIONS_FILES_MAX
     try:
         _adata.SESSIONS_FILES_MAX = 1
         workspace_with("T3", {"a.jsonl": call_entry("a", "c", "scan 10.0.0.5"), "b.jsonl": call_entry("b", "c", "scan 10.0.0.6")})
         (root / "engagements" / "T3" / "scope.txt").write_text("10.0.0.5\n")
-        partial_page = request(ctx, "/w/T3/cobertura", extra=SAME_ORIGIN)
+        partial_page = request(ctx, "/w/T3/mapa", extra=SAME_ORIGIN)
         ok("REQ-RPT-079", partial_page[0] == 200 and "Conteo parcial" in partial_page[2], "over a read cap the page answers 200 and says «Conteo parcial»")
     finally:
         _adata.SESSIONS_FILES_MAX = saved
@@ -262,7 +254,7 @@ def selftest_session_commands(ok, tmp: Path) -> None:
         _adata.SESSIONS_SCAN_MAX, _adata.SESSIONS_LISTING_MAX = old_limits[2], 3
         workspace_with("LC", {f"old{i}.txt": "" for i in range(6)})
         cov = command_coverage(root, "LC", five)
-        page_text = request(ctx, "/w/LC/cobertura", extra=SAME_ORIGIN)[2]
+        page_text = request(ctx, "/w/LC/mapa", extra=SAME_ORIGIN)[2]
         ok("REQ-RPT-079", cov.crowded and cov.found == 0 and "demasiadas entradas" in page_text and "Sin sesiones de Pi" not in page_text and "Conteo parcial" not in page_text,
            f"a directory with more entries than the listing limit gets its own notice, not «Sin sesiones» nor «Conteo parcial» ({cov})")
     finally:
@@ -272,7 +264,7 @@ def selftest_session_commands(ok, tmp: Path) -> None:
     try:
         if not os.access(folder / "a.jsonl", os.R_OK):  # root reads anything
             cov = command_coverage(root, "UR", five)
-            page_text = request(ctx, "/w/UR/cobertura", extra=SAME_ORIGIN)[2]
+            page_text = request(ctx, "/w/UR/mapa", extra=SAME_ORIGIN)[2]
             ok("REQ-RPT-079", cov.found == 1 and cov.files == 0 and cov.unreadable == 1 and "no se pudieron leer" in page_text and "Sin sesiones de Pi" not in page_text,
                f"a session file that cannot be read is «sesiones que no se pudieron leer», not «Sin sesiones de Pi» ({cov})")
     finally:
@@ -399,10 +391,10 @@ def selftest_session_commands(ok, tmp: Path) -> None:
        "the notice for a visit that ran out of time says so and does not blame the read caps")
     try:
         _adata.SESSIONS_SECONDS_MAX = 0
-        timed = {page: request(ctx, f"/w/N3/{page}", extra=SAME_ORIGIN)[2] for page in ("cobertura", "mapa")}
+        timed = {page: request(ctx, f"/w/N3/{page}", extra=SAME_ORIGIN)[2] for page in ("grafo", "mapa")}
     finally:
         _adata.SESSIONS_SECONDS_MAX = saved_seconds
-    ok("REQ-RPT-079", "Se alcanzó el tiempo máximo de lectura" in timed["cobertura"], "«Cobertura» shows the time notice when the visit runs out of time")
+    ok("REQ-RPT-079", "Se alcanzó el tiempo máximo de lectura" in timed["grafo"], "«Grafo» shows the time notice when the visit runs out of time")
     ok("REQ-RPT-081", "Se alcanzó el tiempo máximo de lectura" in timed["mapa"], "«Mapa» shows the same time notice when the visit runs out of time")
 
     # a session directory that cannot be read is not «Sin sesiones de Pi»
@@ -412,7 +404,7 @@ def selftest_session_commands(ok, tmp: Path) -> None:
         try:
             if not os.access(folder, os.X_OK):  # root reads anything
                 cov = command_coverage(root, label, five)
-                page_text = request(ctx, f"/w/{label}/cobertura", extra=SAME_ORIGIN)[2]
+                page_text = request(ctx, f"/w/{label}/mapa", extra=SAME_ORIGIN)[2]
                 ok("REQ-RPT-079", cov.unreadable >= 1 and "no se pudieron leer" in page_text and "Sin sesiones de Pi" not in page_text,
                    f"a sessions directory with mode {mode:03o} is «sesiones que no se pudieron leer», not «Sin sesiones de Pi» ({cov})")
         finally:
@@ -502,18 +494,11 @@ console.log(JSON.stringify(cases.map((text) => text.split("\\n").map((raw) => ra
     from_guard = [[None if r is None else tuple(r) for r in lines] for lines in json.loads(regenerated.stdout)] if regenerated.returncode == 0 else regenerated.stderr[-200:]
     ok("REQ-RPT-078", from_guard == [expected for _, expected in guard_table],
        "the table is what the guard answers NOW: if its rule changes (spec 034 touches parseScopeLine) this fails until the Python port and the table follow")
-    # the whole FILE, through the guard's own reader (not exported: a copy of the guard that exports it, next to the real sibling modules)
+    # the whole FILE, through the guard's own reader
     whole_dir = tmp / "whole_file"
-    guard_copy = whole_dir / "guard"
-    guard_copy.mkdir(parents=True)
-    for sibling in (HERE.parent.parent / "toolbox").glob("*.ts"):
-        if sibling.name != "gekko-guard.ts":
-            (guard_copy / sibling.name).symlink_to(sibling)
-    (guard_copy / "gekko-guard.ts").write_text((HERE.parent.parent / "toolbox" / "gekko-guard.ts").read_text()
-                                            # the reader's name depends on the guard's version: `loadScope(path)`, or `scopeFromHosts(scopeHosts(path))` once the file is read in one place (REQ-SCP-004)
-                                            + '\nexport const wholeFile = (file: string) => (typeof loadScope === "function" ? loadScope(file) : scopeFromHosts(scopeHosts(file)));\n')
-    (guard_copy / "load.mjs").write_text('const { wholeFile } = await import(process.argv[2]);\n'
-                                         'console.log(JSON.stringify(process.argv.slice(3).map((file) => wholeFile(file).approved.map((e) => [e.net, (e.net | (~e.mask >>> 0)) >>> 0]))));\n')
+    whole_dir.mkdir()
+    (whole_dir / "load.mjs").write_text('const { loadScope } = await import(process.argv[2]);\n'
+                                        'console.log(JSON.stringify(process.argv.slice(3).map((file) => loadScope(file).approved.map((e) => [e.net, (e.net | (~e.mask >>> 0)) >>> 0]))));\n')
     scope_files = ["# alcance del cliente\r10.0.0.0/8\r# fin\r\n", "10.0.0.5\r\n10.0.0.0/24\r\n", "10.0.0.5 # a # b\n#c\r10.0.0.0/8 #\n", "\ufeff10.0.0.5\n",
                    "\u3000\n\xa0\n10.0.0.6\n", "10.0.0.7#x\n", "192.168.001.0/24\n010.0.5.7\n10.0.0.5/032\n", "10.0.0.5", "10.0.0.5#x\u202810.0.0.6\n10.0.0.8\u2028\n", "",
                    "host.test\n2001:db8::/32\n10.0.0.5:22\n10.0.0.5.\n10.0.0.0/33\n", "10.0.0.5\x00\n\x1c10.0.0.6\n10.0.0.9\x1c\n", "10.0.0.5\n10.0.0.5 # dup\n", "#\r#\r10.0.0.1\n10.0.0.2\r10.0.0.3\n",
@@ -523,7 +508,7 @@ console.log(JSON.stringify(cases.map((text) => text.split("\\n").map((raw) => ra
         folder.mkdir(parents=True)
         (folder / "scope.txt").write_bytes(content.encode("utf-8"))
     from_page = [list(dict.fromkeys(r for a in scope_assets(read_scope_file(whole_dir, f"F{n}").text) if (r := guard_scope_range(a)) is not None)) for n in range(len(scope_files))]
-    whole = subprocess.run(["node", "--experimental-strip-types", str(guard_copy / "load.mjs"), str(guard_copy / "gekko-guard.ts"), *(str(whole_dir / "engagements" / f"F{n}" / "scope.txt") for n in range(len(scope_files)))],
+    whole = subprocess.run(["node", "--experimental-strip-types", str(whole_dir / "load.mjs"), str(HERE.parent.parent / "toolbox" / "gekko-guard.ts"), *(str(whole_dir / "engagements" / f"F{n}" / "scope.txt") for n in range(len(scope_files)))],
                            capture_output=True, text=True, timeout=60, env={k: v for k, v in os.environ.items() if k != "GEKKO_GUARD_SELFTEST"})
     from_loader = [list(dict.fromkeys(tuple(r) for r in ranges)) for ranges in json.loads(whole.stdout)] if whole.returncode == 0 else whole.stderr[-300:]
     ok("REQ-RPT-078", from_loader == from_page and len(scope_files) >= 12 and any(from_page),
@@ -533,14 +518,14 @@ console.log(JSON.stringify(cases.map((text) => text.split("\\n").map((raw) => ra
        "a scope line is an address block only if the guard reads it (IPv4 or IPv4/0-32, leading zeros as it reads them) or it is plain IPv6; a trailing dot or /33 makes it a name")
     workspace_with("G1", {"s.jsonl": call_entry("g1", "c1", "nmap 198.51.100.9 10.0.0.5 10.0.0.6") + "\n"})
     (root / "engagements" / "G1" / "scope.txt").write_text("198.51.100.9.\n\ufeff10.0.0.5\n010.0.0.6\n")
-    guard_page = request(ctx, "/w/G1/cobertura", extra=SAME_ORIGIN)[2]
+    guard_page = request(ctx, "/w/G1/mapa", extra=SAME_ORIGIN)[2]
     ok("REQ-RPT-076", dict(re.findall(r'<th scope="row">([^<]+)</th><td><span class="state [^"]*">([^<]*)</span>', guard_page))
        == {"198.51.100.9.": "Sin tocar", "10.0.0.5": "Tocado, sin hallazgos", "010.0.0.6": "Tocado, sin hallazgos"} and guard_page.count("el guard no la aplica") == 1,
-       "«Cobertura» does not count a command as touching a line the guard ignores (198.51.100.9. with a final dot), reads a line with a BOM or leading zeros as the guard does, and marks the ignored line")
+       "the state does not count a command as touching a line the guard ignores (198.51.100.9. with a final dot), reads a line with a BOM or leading zeros as the guard does, and marks the ignored line")
 
     # spec 034: `192.0.2.10  # portal.ejemplo.com` names the line. The label rule is the launcher's (`scopePairs`), compared on whole files with the guard's own reader
-    (guard_copy / "pairs.mjs").write_text('const { wholeFile } = await import(process.argv[2]);\n'
-                                          'console.log(JSON.stringify(process.argv.slice(3).map((file) => wholeFile(file).pairs ?? [])));\n')
+    (whole_dir / "pairs.mjs").write_text('const { loadScope } = await import(process.argv[2]);\n'
+                                          'console.log(JSON.stringify(process.argv.slice(3).map((file) => loadScope(file).pairs ?? [])));\n')
     label_files = ["192.0.2.10  # Portal.Ejemplo.COM\n192.0.2.11  # web\n10.9.0.0/24  # red.ejemplo.com\n192.0.2.12 # dc01.corp.local otra cosa\n192.0.2.10  # portal.ejemplo.com\n"
                    "192.0.2.13  # api.ejemplo.com\n999.1.1.1  # mal.ejemplo.com\n",
                    "192.0.2.10  # a.b; rm -rf /\n192.0.2.10  # $(id).ejemplo.com\n192.0.2.10  # a.b\\nc.d\n192.0.2.10 # x.y # gekko-scope\n192.0.2.10  # ok.ejemplo.com\n",
@@ -552,7 +537,7 @@ console.log(JSON.stringify(cases.map((text) => text.split("\\n").map((raw) => ra
         folder.mkdir(parents=True)
         (folder / "scope.txt").write_bytes(content.encode("utf-8"))
     from_labels = [sorted([ip, name] for ip, names in scope_labels(read_scope_file(whole_dir, f"L{n}").text).items() for name in names) for n in range(len(label_files))]
-    launcher = subprocess.run(["node", "--experimental-strip-types", str(guard_copy / "pairs.mjs"), str(guard_copy / "gekko-guard.ts"),
+    launcher = subprocess.run(["node", "--experimental-strip-types", str(whole_dir / "pairs.mjs"), str(HERE.parent.parent / "toolbox" / "gekko-guard.ts"),
                                *(str(whole_dir / "engagements" / f"L{n}" / "scope.txt") for n in range(len(label_files)))],
                               capture_output=True, text=True, timeout=60, env={k: v for k, v in os.environ.items() if k != "GEKKO_GUARD_SELFTEST"})
     from_launcher = [sorted(pairs) for pairs in json.loads(launcher.stdout)] if launcher.returncode == 0 else launcher.stderr[-300:]
@@ -569,7 +554,7 @@ console.log(JSON.stringify(cases.map((text) => text.split("\\n").map((raw) => ra
     named_cov = command_coverage(root, "NM", named_assets, labels=scope_labels(labelled_scope))
     named_rows = [(1, named_row)]
     by_line, outside_rows = coverage(labelled_scope, named_rows)
-    named_page = request(ctx, "/w/NM/cobertura", extra=SAME_ORIGIN)[2]
+    named_page = request(ctx, "/w/NM/mapa", extra=SAME_ORIGIN)[2]
     named_states = dict(re.findall(r'<th scope="row">([^<]+)</th><td><span class="state [^"]*">([^<]*)</span>', named_page))
     ok("REQ-RPT-076", [len(hits) for _, hits in by_line] == [1, 0, 0, 0] and outside_rows == [] and coverage("192.0.2.10\n", named_rows)[1] == named_rows
        and named_states == {"192.0.2.10": "Con hallazgos", "192.0.2.13": "Tocado, sin hallazgos", "10.9.0.0/24": "Sin tocar", "192.0.2.12": "Sin tocar"},
@@ -584,13 +569,13 @@ console.log(JSON.stringify(cases.map((text) => text.split("\\n").map((raw) => ra
     (root / "engagements" / "SC1" / "scope.txt").write_text("".join(f"10.7.0.{n}\n" for n in range(1, 11)))
     try:
         _adata.SCOPE_LINES_MAX = 4
-        by_lines = request(ctx, "/w/SC1/cobertura", extra=SAME_ORIGIN)[2]
+        by_lines = request(ctx, "/w/SC1/grafo", extra=SAME_ORIGIN)[2]
         _adata.SCOPE_LINES_MAX, _adata.SCOPE_BYTES_MAX = saved_scope[1], 30
-        by_bytes, by_bytes_map = request(ctx, "/w/SC1/cobertura", extra=SAME_ORIGIN)[2], request(ctx, "/w/SC1/mapa", extra=SAME_ORIGIN)[2]
+        by_bytes, by_bytes_map = request(ctx, "/w/SC1/grafo", extra=SAME_ORIGIN)[2], request(ctx, "/w/SC1/mapa", extra=SAME_ORIGIN)[2]
     finally:
         _adata.SCOPE_BYTES_MAX, _adata.SCOPE_LINES_MAX = saved_scope
-    ok("REQ-RPT-079", "En alcance ≥ 4 ·" in by_lines and "no se miraron al menos 6 líneas" in by_lines and by_lines.count('<th scope="row">10.7.0.') == 4
-       and "En alcance ≥ 3 ·" in by_bytes and "no se miraron al menos 7 líneas" in by_bytes and by_bytes.count('<th scope="row">10.7.0.') == 3
+    ok("REQ-RPT-079", by_lines.count("no se miraron") == 1 and "no se miraron al menos 6 líneas" in by_lines and by_lines.count('<th scope="row">10.7.0.') == 4
+       and "no se miraron" in by_bytes and "no se miraron al menos 7 líneas" in by_bytes and by_bytes.count('<th scope="row">10.7.0.') == 3
        and "no se miraron al menos 7 líneas" in by_bytes_map and "En alcance ≥ 3 ·" in by_bytes_map,
        "past the line cap or the byte cap of scope.txt (the cut line is dropped) both pages say how many lines were not looked at and count the assets as «≥»")
     unreadable_scope = make_workspace(root, "SC2", [], scope=False)
@@ -598,19 +583,19 @@ console.log(JSON.stringify(cases.map((text) => text.split("\\n").map((raw) => ra
     (unreadable_scope / "scope.txt").symlink_to(tmp / "elsewhere-scope.txt")
     make_workspace(root, "SC3", [], scope=False)
     (root / "engagements" / "SC3" / "scope.txt").write_text("# only a comment\n")
-    texts = {ws: [request(ctx, f"/w/{ws}/{view}", extra=SAME_ORIGIN)[2] for view in ("cobertura", "mapa")] for ws in ("SC2", "SC3")}
+    texts = {ws: [request(ctx, f"/w/{ws}/{view}", extra=SAME_ORIGIN)[2] for view in ("grafo", "mapa")] for ws in ("SC2", "SC3")}
     ok("REQ-RPT-079", all("No se pudo leer scope.txt" in t and "scope.txt no tiene activos" not in t and "No se leyó ningún activo" in t for t in texts["SC2"])
-       and all("No se pudo leer scope.txt" not in t and "scope.txt no tiene activos" in t for t in texts["SC3"]) and all("En alcance sin leer" in t for t in texts["SC2"]),
+       and all("No se pudo leer scope.txt" not in t and "scope.txt no tiene activos" in t for t in texts["SC3"]) and "En alcance sin leer" in texts["SC2"][1],
        "a scope.txt that cannot be read (a symlink is refused) is not «scope.txt no tiene activos»; one with only comments is")
     real_index, built = _adata.scope_index, []
     try:
         _adata.scope_index = lambda lines, labels=None: (built.append(len(lines)), real_index(lines, labels))[1]
         request(ctx, "/w/P/mapa", extra=SAME_ORIGIN)
         for_map = len(built)
-        request(ctx, "/w/P/cobertura", extra=SAME_ORIGIN)
+        request(ctx, "/w/P/grafo", extra=SAME_ORIGIN)
     finally:
         _adata.scope_index = real_index
-    ok("REQ-RPT-079", for_map == 1 and len(built) == 2, f"each visit builds the scope index once, not once per consumer ({for_map} for the map, {len(built) - for_map} for the coverage page)")
+    ok("REQ-RPT-079", for_map == 1 and len(built) == 2, f"each visit builds the scope index once, not once per consumer ({for_map} for the map, {len(built) - for_map} for the graph)")
 
     mixed_rows = [(n, {"target": t}) for n, t in enumerate(("10.0.0.5", "http://10.0.1.9:80/x", "Shop.Acme.Test:443", "[2001:db8::5]:80", "10.0.0.7/24", "", "other.test", "fe80::1%eth0", "10.0.0.5", None, "shop.acme.test.", "10.0.0.255", "10.0.0.0", "10.0.1.0"), 1)]
     mixed_scope = "10.0.0.0/24\n10.0.1.9\nshop.acme.test\n2001:db8::/32\nother.test.\n10.0.0.5 # again\n0.0.0.0/0\nfe80::1%eth0\n"
@@ -624,7 +609,7 @@ console.log(JSON.stringify(cases.map((text) => text.split("\\n").map((raw) => ra
     real_tail = _adata._read_tail
     try:
         _adata.SESSIONS_SECONDS_MAX = 0
-        out_of_time = {view: request(ctx, f"/w/TP/{view}", extra=SAME_ORIGIN)[2] for view in ("cobertura", "mapa")}
+        out_of_time = {view: request(ctx, f"/w/TP/{view}", extra=SAME_ORIGIN)[2] for view in ("grafo", "mapa")}
     finally:
         _adata.SESSIONS_SECONDS_MAX = saved_seconds
     tail_hits = []
@@ -632,17 +617,17 @@ console.log(JSON.stringify(cases.map((text) => text.split("\\n").map((raw) => ra
         tail_hits.append(args)
         raise OSError("denied")
     with mock.patch("findings_web_pkg.analysis_data._read_tail", fail_tail):
-        cannot_open = {view: request(ctx, f"/w/TP/{view}", extra=SAME_ORIGIN)[2] for view in ("cobertura", "mapa")}
+        cannot_open = {view: request(ctx, f"/w/TP/{view}", extra=SAME_ORIGIN)[2] for view in ("grafo", "mapa")}
     assert tail_hits, "centinela R1: _read_tail fault injection nunca se disparó"
     ok("REQ-RPT-079", all("ningún comando reconocible" not in t and "el formato de Pi cambió" not in t and "no se llegó a leer ninguna sesión" in t for t in out_of_time.values())
-       and "Sin tocar ≤ 1" in out_of_time["cobertura"] and "Tocados sin hallazgos ≥ 0" in out_of_time["cobertura"] and "Sin tocar (lectura parcial)" in out_of_time["cobertura"]
-       and "Fuera del alcance ≥ 0 · Intentos no ejecutados ≥ 0" in out_of_time["mapa"] and "Ninguna dirección fuera del alcance apareció" not in out_of_time["mapa"]
+       and "Sin tocar (lectura parcial)" in out_of_time["grafo"]
+       and "Fuera del alcance ≥ 0 · Operator side ≥ 0 · Intentos no ejecutados ≥ 0" in out_of_time["mapa"] and "Ninguna dirección fuera del alcance apareció" not in out_of_time["mapa"]
        and "la lectura fue parcial" in out_of_time["mapa"] and "Sin tocar (lectura parcial)" in out_of_time["mapa"],
        "a visit that ran out of time before reading anything says so: no «ningún comando reconocible» or «el formato de Pi cambió», counters with ≥ / ≤, the states «lectura parcial», no «Ninguna dirección»")
     ok("REQ-RPT-079", all("no se pudieron leer" in t and "ningún comando reconocible" not in t and "Sin tocar (lectura parcial)" in t for t in cannot_open.values())
-       and "Ninguna dirección fuera del alcance apareció" not in cannot_open["mapa"] and "Sin tocar ≤ 1" in cannot_open["cobertura"],
+       and "Ninguna dirección fuera del alcance apareció" not in cannot_open["mapa"],
        "session files that cannot be opened (even as root: the reader is made to fail) leave the same partial wording, never «Ninguna dirección…» nor a plain «Sin tocar»")
-    ok("REQ-RPT-079", "Sin tocar</span>" in request(ctx, "/w/P/cobertura", extra=SAME_ORIGIN)[2] and "(lectura parcial)" not in request(ctx, "/w/P/cobertura", extra=SAME_ORIGIN)[2] and "≥" not in request(ctx, "/w/P/cobertura", extra=SAME_ORIGIN)[2],
+    ok("REQ-RPT-079", "Sin tocar</span>" in request(ctx, "/w/P/mapa", extra=SAME_ORIGIN)[2] and "(lectura parcial)" not in request(ctx, "/w/P/mapa", extra=SAME_ORIGIN)[2] and "≥" not in request(ctx, "/w/P/mapa", extra=SAME_ORIGIN)[2],
        "a complete read keeps the plain wording")
 
     # F8: a newer copy of a blocked call, saved without its result, does not hide the older blocked one
@@ -661,13 +646,13 @@ console.log(JSON.stringify(cases.map((text) => text.split("\\n").map((raw) => ra
     # ---- REQ-RPT-077: the page stays read-only and isolated
     tree_digest = lambda directory: {str(f.relative_to(directory)): hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(directory.rglob("*")) if f.is_file()}
     before_tree = tree_digest(root / "engagements" / "P")
-    page_again = request(ctx, "/w/P/cobertura", extra=SAME_ORIGIN)
-    ok("REQ-RPT-077", tree_digest(root / "engagements" / "P") == before_tree and ".pi-sessions/s1.jsonl" in before_tree and page_again[0] == 200 and request(ctx, "/w/P/cobertura", method="POST", extra=SAME_ORIGIN)[0] == 405,
+    page_again = request(ctx, "/w/P/mapa", extra=SAME_ORIGIN)
+    ok("REQ-RPT-077", tree_digest(root / "engagements" / "P") == before_tree and ".pi-sessions/s1.jsonl" in before_tree and page_again[0] == 200 and request(ctx, "/w/P/mapa", method="POST", extra=SAME_ORIGIN)[0] == 405,
        "requesting the page leaves every file of the workspace, the sessions included, with the same sha256, and a POST is refused with 405")
     make_workspace(root, "A", [])
     (root / "engagements" / "A" / "scope.txt").write_text("10.0.0.5\n")
     workspace_with("B", {"b.jsonl": call_entry("b1", "c1", "scan 10.0.0.5")})
-    ok("REQ-RPT-077", "Sin tocar</span>" in request(ctx, "/w/A/cobertura", extra=SAME_ORIGIN)[2] and "Tocado, sin hallazgos</span>" not in request(ctx, "/w/A/cobertura", extra=SAME_ORIGIN)[2],
+    ok("REQ-RPT-077", "Sin tocar</span>" in request(ctx, "/w/A/mapa", extra=SAME_ORIGIN)[2] and "Tocado, sin hallazgos</span>" not in request(ctx, "/w/A/mapa", extra=SAME_ORIGIN)[2],
        "the sessions of workspace B that name an asset of workspace A do not touch it")
 
 
@@ -723,11 +708,11 @@ def _check_session_lines(ok, call_entry, entry, result_entry, real, stamp) -> No
              ("2001:db8::/32", "curl -g http://[2001:db8::5]:8443/x"): True, ("2001:db8::5", "ping6 2001:db8::5"): True, ("10.0.0.5", "curl -g http://[2001:db8::5]:80/"): False,
              ("2001:db8::5", "nmap 10.0.0.0/8"): False, ("10.0.0.5", ""): False,
              # a URL host is one address (the /n after it is a path); the user part of a URL is not the host
-             ("10.10.10.5", "curl -s http://10.10.10.5/0"): True, ("10.10.10.6", "curl -s http://10.10.10.5/0"): False, ("172.16.9.9", "curl -s http://10.10.10.5/0"): False,
+             ("10.40.10.5", "curl -s http://10.40.10.5/0"): True, ("10.40.10.6", "curl -s http://10.40.10.5/0"): False, ("172.16.9.9", "curl -s http://10.40.10.5/0"): False,
              ("200.0.0.5", "curl http://10.0.0.5/1"): False, ("10.0.0.5", "curl -g http://[::ffff:10.0.0.5]/0"): False, ("2001:db8::5", "curl -g http://[2001:db8::5]:80/0"): True,
              ("acme.test", "curl http://acme.test@evil.io/"): False, ("evil.io", "curl http://acme.test@evil.io/"): True, ("acme.test", "curl http://user:pw@acme.test:8443/x"): True,
              # a command CIDR counts only from /16 (IPv4) or /48 (IPv6), or when it is the very network of the scope line
-             ("10.10.10.6", "sshuttle -r root@10.10.10.5 0.0.0.0/0"): False, ("10.10.10.5", "sshuttle -r root@10.10.10.5 0.0.0.0/0"): True, ("0.0.0.0/0", "ip route add 0.0.0.0/0"): True,
+             ("10.40.10.6", "sshuttle -r root@10.40.10.5 0.0.0.0/0"): False, ("10.40.10.5", "sshuttle -r root@10.40.10.5 0.0.0.0/0"): True, ("0.0.0.0/0", "ip route add 0.0.0.0/0"): True,
              ("2001:db8::5", "echo dead::beef/0"): False, ("10.0.0.7", "nmap 10.0.0.0/8"): False, ("10.0.0.0/8", "nmap 10.0.0.0/8"): True, ("10.0.0.0/8", "nmap 10.0.0.7"): True,
              ("10.0.0.7", "nmap 10.0.0.0/24"): True, ("10.0.9.9", "nmap 10.0.0.0/16"): True, ("10.1.9.9", "nmap 10.0.0.0/15"): False,
              ("2001:db8:1::5", "nmap 2001:db8:1::/48"): True, ("2001:db8:1::5", "nmap 2001:db8::/32"): False, ("2001:db8::/32", "nmap 2001:db8::/32"): True,
@@ -751,8 +736,6 @@ def _check_session_lines(ok, call_entry, entry, result_entry, real, stamp) -> No
     many_singles = _adata.scope_index([f"10.0.{n // 256}.{n % 256}" for n in range(1000)] + ["10.9.0.0/24", "10.9.0.128/25"])
     ok("REQ-RPT-078", len(assets_named(many_singles, {(4, 167772160, 167772160 + 255)}, set())) == 256 and assets_named(many_singles, {(4, 168362113, 168362113)}, set()) == {"10.9.0.0/24", "10.9.0.128/25"},
        "single-address scope lines are found by position (a command CIDR over 256 of them, a command address inside two nested scope CIDRs) without sweeping the scope")
-    year_999 = datetime(999, 6, 1, 0, 0, tzinfo=timezone.utc)
-    ok("REQ-RPT-076", commands_cell((1, year_999)) == "1 comando · último 0999-06-01 00:00 UTC", "a year below 1000 is shown with four digits")
     ok("REQ-RPT-079", file_calls(b'{"type":"message","id":"u","message":{"\\u0072ole":"bashExecution","command":"x"}}\n') == []
        and len(file_calls(call_entry("k", "c", "x").encode())) == 1, "a line without the bytes \"role\" is skipped before parsing, so an entry whose key is written with unicode escapes is not read")
 

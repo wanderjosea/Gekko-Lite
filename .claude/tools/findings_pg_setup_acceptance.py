@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -12,17 +13,14 @@ from pathlib import Path
 from unittest import mock
 
 from findings_pg_acceptance import seed
-from findings_pkg import cut, ledger
+from findings_pkg import cut, ledger, postgres
 from findings_web_pkg.core import HERE
 from findings_web_tests.acceptance import finding, inventory
 
 
-# Last Lite revision before the PostgreSQL cutover.
-LEGACY_REVISION = "ffe7c2ea622887343df1f259ff8e419e3465ef63"
-
-
 def _copy_installer(project, tree):
     for name in ("setup.sh", "tools/setup_profile.py", "tools/setup_compat.py", "tools/setup-capabilities.json",
+                 "tools/setup_onboarding.py", "tools/setup-pi-lock.json",
                  "toolbox/models.json", "toolbox/scope.txt.example", "toolbox/gekko-coord.ts",
                  ".claude/tools/findings.py", ".claude/tools/coord.py"):
         path = tree / name
@@ -74,30 +72,70 @@ def _fake_path(sandbox):
     return binaries, fake_curl, pi_template
 
 
+def _prepared_database(project, scratch):
+    """A prepared database needs neither role management nor a second installation."""
+    sys.path.insert(0, str(project / "tools"))
+    try:
+        import setup_onboarding as easy
+    finally:
+        sys.path.pop(0)
+    schema = "gekko_easy_" + secrets.token_hex(8)
+    root = scratch / "prepared"
+    root.mkdir()
+    with mock.patch.dict(os.environ, {"GEKKO_PG_SCHEMA": schema}), \
+            mock.patch.object(easy, "system", side_effect=AssertionError("unexpected elevated command")):
+        config = cut.config()
+        try:
+            with mock.patch("builtins.input", return_value="n"):
+                assert easy.database(root) == 0
+            assert not (root / cut.STATE).exists()
+            with postgres.connect(config) as conn:
+                assert conn.execute("SELECT to_regnamespace(%s)", (schema,)).fetchone() == (None,)
+            with mock.patch("builtins.input", side_effect=["s", "n", "n"]), \
+                    mock.patch.object(postgres.Store, "check", side_effect=postgres.StoreError("permission")):
+                assert easy.database(root) == 1
+            assert cut.compatibility_metadata(root) == {"state": "pending"}
+            with mock.patch.object(postgres, "provision", side_effect=AssertionError("repeated DDL")), \
+                    mock.patch("builtins.input", side_effect=["s", "n"]):
+                assert easy.database(root) == 0 and cut.status(root)["state"] == "ready"
+                initial = inventory(root)
+                assert easy.database(root) == 0 and inventory(root) == initial
+                with mock.patch.dict(os.environ, {"GEKKO_PG_DB": "other"}):
+                    assert easy.database(root) == 1 and inventory(root) == initial
+            with postgres.connect(cut.config(admin=True)) as conn:
+                assert conn.execute(f'SELECT count(*) FROM "{schema}".meta').fetchone() == (1,)
+            assert not (root / "engagements").exists()
+        finally:
+            with postgres.connect(cut.config(admin=True)) as conn:
+                conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
 def setup_acceptance():
     project = HERE.parents[1]
     with tempfile.TemporaryDirectory(prefix="gekko-setup-db-") as directory:
         scratch = Path(directory)
+        _prepared_database(project, scratch)
         tree, home, profile, older = (scratch / name for name in ("code", "home", "profile", "older"))
         home.mkdir(mode=0o700)
         _copy_installer(project, tree)
         historical_paths = ("setup.sh", "tools/pi-hitl.sh", "toolbox/models.json", "toolbox/gekko-panel.ts",
                             ".claude/tools/findings.py", ".claude/tools/findings_web.py",
                             ".claude/tools/findings_pkg", ".claude/tools/findings_web_pkg")
+        previous = "699648e"
         historical = subprocess.check_output(
-            ["git", "ls-tree", "-r", "--name-only", LEGACY_REVISION, "--", *historical_paths], cwd=project, text=True, timeout=15,
+            ["git", "ls-tree", "-r", "--name-only", previous, "--", *historical_paths], cwd=project, text=True, timeout=15,
         )
         for name in historical.splitlines():
             if name.endswith((".py", ".json", ".sh", ".ts")):
                 path = older / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(subprocess.check_output(["git", "show", f"{LEGACY_REVISION}:{name}"], cwd=project, timeout=15))
+                path.write_bytes(subprocess.check_output(["git", "show", f"{previous}:{name}"], cwd=project, timeout=15))
         binaries, fake_curl, pi_template = _fake_path(scratch)
         env = {key: value for key, value in os.environ.items() if key.startswith("GEKKO_PG_")}
         env.update(PATH=str(binaries), HOME=str(home), PI_CODING_AGENT_DIR=str(profile),
                    FIXTURE_CURL=str(fake_curl), FIXTURE_PYTHON=sys.executable, FIXTURE_BIN=str(binaries),
                    FIXTURE_PI_TEMPLATE=str(pi_template), GEKKO_LLM_URL="http://127.0.0.1:9/v1",
-                   GEKKO_LLM_KEY="synthetic-fixture-private-value", GEKKO_MODEL="fixture-base",
+                   GEKKO_LLM_KEY="synthetic-fixture-private-value",
                    GEKKO_PROVIDER_KEY="synthetic-fixture-other-value")
         command = ["/bin/bash", str(tree / "setup.sh")]
 
@@ -109,22 +147,59 @@ def setup_acceptance():
             return result.stdout
 
         cut.init(tree)
-        active = seed(tree, "setup-existing", [finding("F-0001", "Existing database fixture")])
-        (active.parent / "private-fixture.txt").write_text("synthetic-inventory-marker", encoding="utf-8")
-        private = inventory(active.parent)
-        status = json.loads(run("--postgres-status", "--workspace", active.parent.name))
-        assert status["state"] == "ready", status
+        assert json.loads(run("--postgres-status"))["state"] == "ready"
+        assert json.loads(run("--compat-check"))["state"] == "compatible"
+        initial = cut.compatibility_metadata(tree)
+        repo = cut.store(tree)
+        repo.check(restricted=True)
+        with postgres.connect(cut.config(admin=True)) as admin:
+            admin.execute(f'GRANT CREATE ON SCHEMA {repo.q} TO "{repo.config.user}"')
+        try:
+            try:
+                repo.check(restricted=True)
+            except postgres.StoreError as exc:
+                assert exc.code == "excess_privilege"
+            else:
+                raise AssertionError("operational role can change the schema")
+        finally:
+            with postgres.connect(cut.config(admin=True)) as admin:
+                admin.execute(f'REVOKE CREATE ON SCHEMA {repo.q} FROM "{repo.config.user}"')
+        cut.init(tree)
+        assert cut.compatibility_metadata(tree) == initial
         assert not (binaries / "pi").exists()
         assert "check-only" in run("--check-only") and not profile.exists() and not (binaries / "pi").exists()
         installed = run()
-        assert "detectado ausente" in installed and "Perfil y versión de Pi verificados" in installed
-        assert "extensiones de Pi administradas externamente" in installed and "Herdr ausente" in installed
+        assert "detected missing" in installed and "Profile and Pi version verified" in installed
+        assert "pi-subagents · skipped" in installed and "modealias · skipped" in installed and "Herdr not found" in installed
         assert (binaries / "pi").is_file()
         current_profile = inventory(profile)
         previous_state = inventory(tree / ".gekko-state")
         run("--update", "--yes", code=1, GEKKO_MODEL="switched", FIXTURE_SWITCH_PI="1")
         assert inventory(profile) == current_profile and inventory(tree / ".gekko-state") == previous_state
         (binaries / "pi").write_bytes(pi_template.read_bytes())
+        assert "unchanged" in run("--update", "--yes")
+        assert not (tree / "engagements").exists() and inventory(profile) == current_profile
+        space = tree / "engagements" / "setup-empty"
+        space.mkdir(parents=True)
+        empty = space / cut.LEDGER
+        empty.touch(mode=0o600)
+        old = inventory(space)
+        assert json.loads(run("--postgres-status", "--workspace", space.name))["state"] == "migration_pending"
+        assert "unchanged" in run("--update", "--yes") and inventory(space) == old
+        with mock.patch.object(cut, "_exchange", side_effect=cut.io_safe.Refusal("exchange_unavailable", "fixture")):
+            try:
+                cut.activate(tree, space.name, cut.check(tree, space.name)["source"])
+            except cut.io_safe.Refusal as exc:
+                assert exc.kind == "exchange_unavailable"
+            else:
+                raise AssertionError("unsupported exchange was accepted")
+        assert cut.compatibility_metadata(tree) == initial and empty.read_bytes() == b""
+        assert cut.store(tree).import_receipt(space.name) is None
+        active = seed(tree, "setup-existing", [finding("F-0001", "Existing database fixture")])
+        (active.parent / "private-fixture.txt").write_text("synthetic-inventory-marker", encoding="utf-8")
+        private = inventory(active.parent)
+        assert json.loads(run("--postgres-status", "--workspace", active.parent.name))["state"] == "ready"
+        run()
         assert current_profile and inventory(active.parent) == private
         assert json.loads(run("--compat-check"))["state"] == "compatible"
         old_check = json.loads(run("--compat-check", str(older), code=1))
@@ -172,7 +247,7 @@ def setup_acceptance():
                     process.wait()
 
         cut.activate(tree, workspace.name, "new")
-        assert "perfil actualizado" in run("--update", "--yes", GEKKO_MODEL="fixture-updated-model")
+        assert "profile updated" in run("--update", "--yes", GEKKO_MODEL="fixture-updated-model")
         assert inventory(profile) != current_profile and inventory(active.parent) == private
         assert "fixture-updated-model" in (profile / "models.json").read_text()
         print("acceptance OK: installer with existing PostgreSQL; old candidate and interrupted cut cannot activate")

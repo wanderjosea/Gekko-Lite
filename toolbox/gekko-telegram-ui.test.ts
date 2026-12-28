@@ -8,20 +8,28 @@ import guard, { createGekkoGuard } from "./gekko-guard.ts";
 import { makeSendApproval } from "./gekko-approval-client.ts";
 import { buildPanelState, newRuntime, parsePanelState, TELEGRAM_STATES } from "./gekko-panel.ts";
 import { readTelegramEnabled, writeTelegramEnabled } from "./gekko-workspace.ts";
+import { DEFAULT_APPEARANCE } from "./panel/appearance-schema.ts";
 
 // Telegram approval sockets live under XDG_RUNTIME_DIR: never depend on the ambient one.
 const originalRuntimeDir = process.env.XDG_RUNTIME_DIR;
+const originalAppearanceFile = process.env.GEKKO_APPEARANCE_FILE;
 const privateRuntimeDir = mkdtempSync("/tmp/gk-rt-");
 process.env.XDG_RUNTIME_DIR = privateRuntimeDir;
+process.env.GEKKO_APPEARANCE_FILE = join(privateRuntimeDir, "appearance.json");
+writeFileSync(process.env.GEKKO_APPEARANCE_FILE, JSON.stringify({ ...DEFAULT_APPEARANCE, language: "English" }));
 // Sin docker ni podman reales: Podman crea XDG_RUNTIME_DIR/libpod mientras la prueba borra su carpeta (ENOTEMPTY).
 for (const name of ["docker", "podman"]) writeFileSync(join(privateRuntimeDir, name), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
 process.env.PATH = `${privateRuntimeDir}:${process.env.PATH}`;
-after(() => { if (originalRuntimeDir === undefined) delete process.env.XDG_RUNTIME_DIR; else process.env.XDG_RUNTIME_DIR = originalRuntimeDir; rmSync(privateRuntimeDir, { recursive: true, force: true }); });
+after(() => {
+  if (originalRuntimeDir === undefined) delete process.env.XDG_RUNTIME_DIR; else process.env.XDG_RUNTIME_DIR = originalRuntimeDir;
+  if (originalAppearanceFile === undefined) delete process.env.GEKKO_APPEARANCE_FILE; else process.env.GEKKO_APPEARANCE_FILE = originalAppearanceFile;
+  rmSync(privateRuntimeDir, { recursive: true, force: true });
+});
 
 type Notifier = { probe: () => Promise<{ configured: boolean; running: boolean }>; ensure: (input: { root: string; ws: string }) => Promise<{ ok: boolean }> };
 type Registered = { commands: Record<string, any>; shortcuts: Record<string, any>; handlers: Record<string, any> };
 const activeGuards: Registered[] = [];
-afterEach(() => { for (const guard of activeGuards.splice(0)) guard.handlers.session_shutdown?.(); });
+afterEach(() => { for (const guard of activeGuards.splice(0)) guard.handlers.session_shutdown?.({ reason: "quit" }); });
 function registered(notifier?: Notifier): Registered {
   const commands: Record<string, any> = {}, shortcuts: Record<string, any> = {}, handlers: Record<string, any> = {};
   const pi = new Proxy({
@@ -61,6 +69,27 @@ test("085 S3: registers /gekko-telegram and Alt+T", () => {
   assert.equal(typeof shortcuts["alt+t"]?.handler, "function");
 });
 
+test("090: el perfil pendiente no abre Telegram con Alt+T ni inicia el notificador", async () => {
+  const dir = shortTemp("pending"), saved = savedEnv();
+  let probes = 0;
+  const notifier = {
+    probe: async () => { probes++; return { configured: true, running: false }; },
+    ensure: async () => { throw new Error("notificador en sesión pendiente"); },
+  };
+  try {
+    const wsDir = join(dir, "engagements", "alpha");
+    mkdirSync(wsDir, { recursive: true });
+    Object.assign(process.env, {
+      GEKKO_WS_ROOT: dir, GEKKO_WORKSPACE: "alpha", GEKKO_WORKSPACE_DIR: wsDir, GEKKO_EXEC: "pending",
+    });
+    const { shortcuts } = registered(notifier), view: { current?: any } = {}, { ctx } = tui(view);
+    await shortcuts["alt+t"].handler(ctx);
+    await settle();
+    assert.equal(view.current, undefined);
+    assert.equal(probes, 0);
+  } finally { restoreEnv(saved); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("085 S3 ii/d: native TUI opens; RPC and headless notify without writes", async () => {
   const dir = shortTemp("ui"), saved = savedEnv();
   const notifier: Notifier = { probe: async () => ({ configured: true, running: false }), ensure: async () => ({ ok: true }) };
@@ -70,7 +99,7 @@ test("085 S3 ii/d: native TUI opens; RPC and headless notify without writes", as
     mkdirSync(process.env.GEKKO_WORKSPACE_DIR!, { recursive: true });
     const { commands } = registered(notifier), view: { current?: any } = {}, { ctx } = tui(view);
     await commands["gekko-telegram"].handler("", ctx); await settle();
-    assert.match(view.current.render(80).join("\n"), /Estado: desactivado/);
+    assert.match(view.current.render(80).join("\n"), /Status: off/);
     const notices: unknown[][] = [];
     await commands["gekko-telegram"].handler("", { hasUI: true, mode: "rpc", ui: { notify(...args: unknown[]) { notices.push(args); } } });
     console.error = (...args: unknown[]) => { stderr.push(args.join(" ")); };
@@ -90,7 +119,7 @@ test("085 S3 e: configured workspace can deactivate while probe reports unconfig
       writeTelegramEnabled(dir, "alpha", true);
       const { commands } = registered({ probe, ensure: async () => ({ ok: true }) }), view: { current?: any } = {}, { ctx } = tui(view);
       await commands["gekko-telegram"].handler("", ctx); await settle();
-      assert.match(view.current.render(80).join("\n"), /Desactivar/);
+      assert.match(view.current.render(80).join("\n"), /Disable/);
       view.current.handleInput("\r"); await settle();
       assert.equal(readTelegramEnabled(dir, "alpha"), false);
     }
@@ -131,7 +160,7 @@ test("085 S3 f: activation queues a fresh post-ensure probe after an in-flight p
     const beforeSecond = renders.count;
     second.resolve({ configured: true, running: true }); await settle();
     assert.ok(renders.count > beforeSecond, "fresh probe repaints the overlay");
-    assert.match(view.current.render(80).join("\n"), /Estado: activo/);
+    assert.match(view.current.render(80).join("\n"), /Status: active/);
   } finally { restoreEnv(saved); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -144,7 +173,7 @@ test("085 S3: activation ensure failure shows a clear overlay error and repaints
     const view: { current?: any } = {}, renders = { count: 0 }, { ctx } = tui(view, renders);
     await commands["gekko-telegram"].handler("", ctx); await settle();
     view.current.handleInput("\r"); await settle();
-    assert.match(view.current.render(80).join("\n"), /No se pudo iniciar el notificador\./);
+    assert.match(view.current.render(80).join("\n"), /Could not start the notifier\./);
     assert.ok(renders.count > 0);
   } finally { restoreEnv(saved); rmSync(dir, { recursive: true, force: true }); }
 });
@@ -183,7 +212,7 @@ test("085 S3: live panel probe detects daemon loss, throttles calls, and republi
       ensure: async () => ({ ok: true }),
     };
     const { handlers } = registered(notifier), view: { current?: any } = {}, { ctx } = tui(view);
-    await handlers.session_start({}, ctx); await settle();
+    handlers.session_start({}, ctx); await settle();
     assert.equal(JSON.parse(readFileSync(process.env.GEKKO_PANEL_STATE!, "utf8")).indicators.telegram, "activo");
     const tickLivePanels = () => { for (const callback of intervals) callback(); };
     const before = probes;
@@ -238,6 +267,7 @@ test("085 S3 g: guard maps every probe/flag state into the panel and overlay", a
       ["sin configurar", false, { configured: false, running: false }], ["desactivado", false, { configured: true, running: false }],
       ["caído", true, { configured: true, running: false }], ["activo", true, { configured: true, running: true }],
     ];
+    const rendered = new Map([["sin configurar", "not configured"], ["desactivado", "off"], ["caído", "down"], ["activo", "active"]]);
     for (const [index, [expected, enabled, result]] of cases.entries()) {
       // Match pi-hitl.sh: a late refresh from another launch must write to its own panel.
       const panel = join(dir, `panel.alpha.${index + 1}.json`);
@@ -248,7 +278,7 @@ test("085 S3 g: guard maps every probe/flag state into the panel and overlay", a
       handlers.session_start({}, ctx); await settle();
       assert.equal(JSON.parse(readFileSync(panel, "utf8")).indicators.telegram, expected);
       await commands["gekko-telegram"].handler("", ctx); await settle();
-      assert.match(view.current.render(80).join("\n"), new RegExp(`Estado: ${expected}`));
+      assert.match(view.current.render(80).join("\n"), new RegExp(`Status: ${rendered.get(expected)}`));
     }
   } finally { restoreEnv(saved); rmSync(dir, { recursive: true, force: true }); }
 });
@@ -264,7 +294,7 @@ test("085 S3 h: ensure failures are audited without raw errors and leave TUI usa
       const view: { current?: any } = {}, { ctx } = tui(view);
       handlers.session_start({}, ctx); await settle();
       await commands["gekko-telegram"].handler("", ctx); await settle();
-      assert.match(view.current.render(80).join("\n"), /Estado:/);
+      assert.match(view.current.render(80).join("\n"), /Status:/);
     }
     const text = readFileSync(audit, "utf8");
     assert.match(text, /notificador no disponible/);
@@ -282,7 +312,7 @@ test("085 S3: unresolved workspace roots audit and render the fail-closed overla
     const { commands } = registered({ probe: async () => ({ configured: true, running: false }), ensure: async () => { ensures++; return { ok: true }; } });
     const view: { current?: any } = {}, { ctx } = tui(view);
     await commands["gekko-telegram"].handler("", ctx); await settle();
-    assert.match(view.current.render(100).join("\n"), /No se pudo resolver la raíz del workspace/);
+    assert.match(view.current.render(100).join("\n"), /Could not resolve the workspace root/);
     assert.equal(ensures, 0);
     assert.equal(readTelegramEnabled(join(dir, "missing-root"), "alpha"), false);
     assert.match(readFileSync(audit, "utf8"), /raíz de workspace inválida/);

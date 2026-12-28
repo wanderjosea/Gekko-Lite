@@ -26,6 +26,10 @@ role in `.claude/agents/` and every runtime (Claude / Codex / Pi) follows it.
    prompt: "…", run_in_background: false })` — foreground only. Also `@finding-analyzer …`
    mentions and `/agents`.
 
+The guard denies the subagent tools by default; enable them for a session with
+`GEKKO_ALLOW_SUBAGENTS=1` or `/gekko-agents on`. A subagent does not receive the
+guard, so read the warning in [`docs/pi-hitl.md`](../../docs/pi-hitl.md) first.
+
 ## Local-model constraints (why these differ from the Claude/Codex mirrors)
 
 - **One resident model, fixed 128k contexts, model-agnostic alias.** Subagents never

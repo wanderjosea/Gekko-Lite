@@ -90,6 +90,32 @@ RUN mkdir -p /opt/pocs \
  && rm -rf /opt/pocs/*/.git /opt/pocs/CVE-2023-36664/*.png /opt/pocs/CVE-2023-36664/*.jpg \
  && chmod -R a+rX /opt/pocs
 
+# AD/Kerberos tools the KB names and the image lacked. None of them upgrades
+# impacket, so the ADCS patch above survives. Windows binaries to serve to the
+# target land in /usr/share/windows-resources/{rubeus,runascs}; chisel's in
+# /usr/share/chisel-common-binaries.
+ARG RUNASCS_SHA256=88f826096be1ed1be32dd45dc2381189df7c5f349c7b808edb872e68be4a9350
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+      bloodyad krbrelayx krb5-user ntpsec-ntpdate faketime \
+      rubeus chisel-common-binaries \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSL -o /tmp/RunasCs.zip \
+      https://github.com/antonioCoco/RunasCs/releases/download/v1.5/RunasCs.zip \
+ && echo "${RUNASCS_SHA256}  /tmp/RunasCs.zip" | sha256sum -c - \
+ && python3 -m zipfile -e /tmp/RunasCs.zip /usr/share/windows-resources/runascs \
+ && rm /tmp/RunasCs.zip \
+ && ln -s bloodyad /usr/bin/bloodyAD \
+ && ln -s dnstool /usr/bin/dnstool.py
+
+# Evidence screenshots, run through gekko-shot. The Kali python3-playwright already here ships without
+# its driver, so the PyPI wheel (bundles it) is laid on top; the browser is Kali's chromium.
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+      chromium fonts-noto-color-emoji fonts-noto-cjk \
+ && pip install --break-system-packages --ignore-installed --no-deps playwright==1.55.0 \
+ && rm -rf /var/lib/apt/lists/*
+COPY --chmod=0755 gekko-shot /usr/local/bin/gekko-shot
+RUN gekko-shot 'data:text/html,<p>ok</p>' /tmp/smoke.png && rm /tmp/smoke.png
+
 # Manifest of what actually shipped — auditable/reproducible engagements.
 RUN { echo "# built: $(date -u +%FT%TZ)"; \
       echo "# base:  kalilinux/kali-rolling"; \

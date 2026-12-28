@@ -85,7 +85,103 @@ def connect(config: Config):
     return _connect(config)
 
 
-def provision(config: Config, *, install_id: str, admin: Config) -> None:
+def schema_header(config: Config, owner: str, *, exclusive: bool = False):
+    """DDL shared by the existing admin connection and local peer setup."""
+    config.checked()
+    if not _IDENT.fullmatch(owner):
+        raise StoreError("config_user")
+    conditional = "" if exclusive else "IF NOT EXISTS "
+    yield f'CREATE SCHEMA {conditional}"{config.schema}" AUTHORIZATION "{owner}"'
+    yield f'''CREATE TABLE IF NOT EXISTS "{config.schema}".meta (
+        install_id text PRIMARY KEY, schema_version integer NOT NULL)'''
+
+
+def schema_objects(config: Config):
+    config.checked()
+    yield f'REVOKE ALL ON SCHEMA "{config.schema}" FROM PUBLIC'
+    yield f'GRANT USAGE ON SCHEMA "{config.schema}" TO "{config.user}"'
+    yield f'''CREATE TABLE IF NOT EXISTS "{config.schema}".findings (
+        install_id text NOT NULL, workspace text NOT NULL, finding_id text NOT NULL,
+        ordinal bigint NOT NULL, revision bigint NOT NULL, payload text NOT NULL,
+        head bigint NOT NULL, seal text NOT NULL, contract_generation integer NOT NULL,
+        PRIMARY KEY (install_id, workspace, finding_id),
+        UNIQUE (install_id, workspace, ordinal))'''
+    yield f'''CREATE TABLE IF NOT EXISTS "{config.schema}".workspace_state (
+        install_id text NOT NULL, workspace text NOT NULL, revision bigint NOT NULL DEFAULT 0,
+        migration_id text, source_digest text,
+        PRIMARY KEY (install_id, workspace))'''
+    yield f'''CREATE TABLE IF NOT EXISTS "{config.schema}".history (
+        install_id text NOT NULL, workspace text NOT NULL, finding_id text NOT NULL,
+        seq bigint NOT NULL, occurred_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+        channel text NOT NULL, operation text NOT NULL, fields text NOT NULL,
+        old_status text, new_status text, generation integer NOT NULL,
+        previous_revision bigint, revision bigint NOT NULL,
+        author_kind text, actor_session_id text, actor_session_name text,
+        PRIMARY KEY (install_id, workspace, finding_id, seq))'''
+    yield f'''ALTER TABLE "{config.schema}".history
+        ADD COLUMN IF NOT EXISTS author_kind text,
+        ADD COLUMN IF NOT EXISTS actor_session_id text,
+        ADD COLUMN IF NOT EXISTS actor_session_name text'''
+    yield f'''CREATE TABLE IF NOT EXISTS "{config.schema}".receipts (
+        install_id text NOT NULL, workspace text NOT NULL, receipt_id text NOT NULL,
+        payload text NOT NULL, PRIMARY KEY (install_id, workspace, receipt_id))'''
+    yield f'''CREATE TABLE IF NOT EXISTS "{config.schema}".effects (
+        install_id text NOT NULL, workspace text NOT NULL, effect_id text NOT NULL,
+        payload text NOT NULL, PRIMARY KEY (install_id, workspace))'''
+    yield f'''CREATE TABLE IF NOT EXISTS "{config.schema}".coord_sessions (
+        install_id text NOT NULL, workspace text NOT NULL, session_id text NOT NULL,
+        session_name text NOT NULL, server_fingerprint text, model_tag text,
+        started_at timestamptz NOT NULL, heartbeat_until timestamptz NOT NULL,
+        ended_at timestamptz,
+        PRIMARY KEY (install_id, workspace, session_id))'''
+    yield f'''CREATE TABLE IF NOT EXISTS "{config.schema}".coord_tasks (
+        install_id text NOT NULL, workspace text NOT NULL, task_id text NOT NULL,
+        ordinal bigint NOT NULL, status text NOT NULL, title text NOT NULL,
+        description text, note text, group_ref text,
+        created_by_session_id text, created_by_name text,
+        assigned_session_id text, assigned_session_name text,
+        claim_seq bigint NOT NULL DEFAULT 0, lease_expires_at timestamptz,
+        created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL,
+        PRIMARY KEY (install_id, workspace, task_id),
+        UNIQUE (install_id, workspace, ordinal))'''
+    yield f'''CREATE TABLE IF NOT EXISTS "{config.schema}".coord_workspace (
+        install_id text NOT NULL, workspace text NOT NULL,
+        next_task_ordinal bigint NOT NULL DEFAULT 1,
+        next_claim_seq bigint NOT NULL DEFAULT 1,
+        next_message_seq bigint NOT NULL DEFAULT 1,
+        PRIMARY KEY (install_id, workspace))'''
+    yield f'''ALTER TABLE "{config.schema}".coord_workspace
+        ADD COLUMN IF NOT EXISTS next_message_seq bigint NOT NULL DEFAULT 1'''
+    yield f'''CREATE TABLE IF NOT EXISTS "{config.schema}".coord_messages (
+        install_id text NOT NULL, workspace text NOT NULL,
+        message_id text NOT NULL, msg_seq bigint NOT NULL,
+        sender_session_id text NOT NULL, sender_name text NOT NULL,
+        target_kind text NOT NULL, target_ref text NOT NULL,
+        body text NOT NULL, created_at timestamptz NOT NULL,
+        PRIMARY KEY (install_id, workspace, message_id),
+        UNIQUE (install_id, workspace, msg_seq))'''
+    yield f'''CREATE TABLE IF NOT EXISTS "{config.schema}".coord_deliveries (
+        install_id text NOT NULL, workspace text NOT NULL,
+        message_id text NOT NULL, msg_seq bigint NOT NULL,
+        recipient_session_id text NOT NULL, recipient_name text NOT NULL,
+        sender_session_id text NOT NULL, sender_name text NOT NULL,
+        target_kind text NOT NULL, created_at timestamptz NOT NULL,
+        claimed_at timestamptz, claim_token text,
+        turn_completed_at timestamptz, uncertain_notified_at timestamptz,
+        PRIMARY KEY (install_id, workspace, message_id, recipient_session_id))'''
+    yield f'''CREATE INDEX IF NOT EXISTS coord_deliveries_pending_idx
+        ON "{config.schema}".coord_deliveries
+        (install_id, workspace, recipient_session_id, claimed_at, msg_seq)'''
+    yield f'''CREATE INDEX IF NOT EXISTS coord_deliveries_claim_token_idx
+        ON "{config.schema}".coord_deliveries
+        (install_id, workspace, recipient_session_id, claim_token)'''
+    yield f'REVOKE ALL ON "{config.schema}".meta FROM "{config.user}"'
+    yield f'GRANT SELECT ON "{config.schema}".meta TO "{config.user}"'
+    for table in _RUNTIME_TABLES:
+        yield f'GRANT SELECT, INSERT, UPDATE, DELETE ON "{config.schema}".{table} TO "{config.user}"'
+
+
+def provision(config: Config, *, install_id: str, admin: Config, exclusive: bool = False) -> None:
     """Create namespaced schema/tables under admin credentials and grant runtime access."""
     _key(install_id, "install_id")
     config.checked()
@@ -95,102 +191,38 @@ def provision(config: Config, *, install_id: str, admin: Config) -> None:
     try:
         with _connect(admin) as conn:
             with conn.cursor() as cur:
-                cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{config.schema}" AUTHORIZATION "{admin.user}"')
-                cur.execute(f'''CREATE TABLE IF NOT EXISTS "{config.schema}".meta (
-                    install_id text PRIMARY KEY, schema_version integer NOT NULL)''')
+                for statement in schema_header(config, admin.user, exclusive=exclusive):
+                    cur.execute(statement)
                 cur.execute(f'SELECT EXISTS(SELECT 1 FROM "{config.schema}".meta WHERE schema_version NOT IN (1, 2, %s))',
                             (SCHEMA_VERSION,))
                 if cur.fetchone()[0]:
                     raise StoreError("schema_incompatible")
-                cur.execute(f'REVOKE ALL ON SCHEMA "{config.schema}" FROM PUBLIC')
-                cur.execute(f'GRANT USAGE ON SCHEMA "{config.schema}" TO "{config.user}"')
-                cur.execute(f'''CREATE TABLE IF NOT EXISTS "{config.schema}".findings (
-                    install_id text NOT NULL, workspace text NOT NULL, finding_id text NOT NULL,
-                    ordinal bigint NOT NULL, revision bigint NOT NULL, payload text NOT NULL,
-                    head bigint NOT NULL, seal text NOT NULL, contract_generation integer NOT NULL,
-                    PRIMARY KEY (install_id, workspace, finding_id),
-                    UNIQUE (install_id, workspace, ordinal))''')
-                cur.execute(f'''CREATE TABLE IF NOT EXISTS "{config.schema}".workspace_state (
-                    install_id text NOT NULL, workspace text NOT NULL, revision bigint NOT NULL DEFAULT 0,
-                    migration_id text, source_digest text,
-                    PRIMARY KEY (install_id, workspace))''')
-                cur.execute(f'''CREATE TABLE IF NOT EXISTS "{config.schema}".history (
-                    install_id text NOT NULL, workspace text NOT NULL, finding_id text NOT NULL,
-                    seq bigint NOT NULL, occurred_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-                    channel text NOT NULL, operation text NOT NULL, fields text NOT NULL,
-                    old_status text, new_status text, generation integer NOT NULL,
-                    previous_revision bigint, revision bigint NOT NULL,
-                    author_kind text, actor_session_id text, actor_session_name text,
-                    PRIMARY KEY (install_id, workspace, finding_id, seq))''')
-                cur.execute(f'''ALTER TABLE "{config.schema}".history
-                    ADD COLUMN IF NOT EXISTS author_kind text,
-                    ADD COLUMN IF NOT EXISTS actor_session_id text,
-                    ADD COLUMN IF NOT EXISTS actor_session_name text''')
-                cur.execute(f'''CREATE TABLE IF NOT EXISTS "{config.schema}".receipts (
-                    install_id text NOT NULL, workspace text NOT NULL, receipt_id text NOT NULL,
-                    payload text NOT NULL, PRIMARY KEY (install_id, workspace, receipt_id))''')
-                cur.execute(f'''CREATE TABLE IF NOT EXISTS "{config.schema}".effects (
-                    install_id text NOT NULL, workspace text NOT NULL, effect_id text NOT NULL,
-                    payload text NOT NULL, PRIMARY KEY (install_id, workspace))''')
-                cur.execute(f'''CREATE TABLE IF NOT EXISTS "{config.schema}".coord_sessions (
-                    install_id text NOT NULL, workspace text NOT NULL, session_id text NOT NULL,
-                    session_name text NOT NULL, server_fingerprint text, model_tag text,
-                    started_at timestamptz NOT NULL, heartbeat_until timestamptz NOT NULL,
-                    ended_at timestamptz,
-                    PRIMARY KEY (install_id, workspace, session_id))''')
-                cur.execute(f'''CREATE TABLE IF NOT EXISTS "{config.schema}".coord_tasks (
-                    install_id text NOT NULL, workspace text NOT NULL, task_id text NOT NULL,
-                    ordinal bigint NOT NULL, status text NOT NULL, title text NOT NULL,
-                    description text, note text, group_ref text,
-                    created_by_session_id text, created_by_name text,
-                    assigned_session_id text, assigned_session_name text,
-                    claim_seq bigint NOT NULL DEFAULT 0, lease_expires_at timestamptz,
-                    created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL,
-                    PRIMARY KEY (install_id, workspace, task_id),
-                    UNIQUE (install_id, workspace, ordinal))''')
-                cur.execute(f'''CREATE TABLE IF NOT EXISTS "{config.schema}".coord_workspace (
-                    install_id text NOT NULL, workspace text NOT NULL,
-                    next_task_ordinal bigint NOT NULL DEFAULT 1,
-                    next_claim_seq bigint NOT NULL DEFAULT 1,
-                    next_message_seq bigint NOT NULL DEFAULT 1,
-                    PRIMARY KEY (install_id, workspace))''')
-                cur.execute(f'''ALTER TABLE "{config.schema}".coord_workspace
-                    ADD COLUMN IF NOT EXISTS next_message_seq bigint NOT NULL DEFAULT 1''')
-                cur.execute(f'''CREATE TABLE IF NOT EXISTS "{config.schema}".coord_messages (
-                    install_id text NOT NULL, workspace text NOT NULL,
-                    message_id text NOT NULL, msg_seq bigint NOT NULL,
-                    sender_session_id text NOT NULL, sender_name text NOT NULL,
-                    target_kind text NOT NULL, target_ref text NOT NULL,
-                    body text NOT NULL, created_at timestamptz NOT NULL,
-                    PRIMARY KEY (install_id, workspace, message_id),
-                    UNIQUE (install_id, workspace, msg_seq))''')
-                cur.execute(f'''CREATE TABLE IF NOT EXISTS "{config.schema}".coord_deliveries (
-                    install_id text NOT NULL, workspace text NOT NULL,
-                    message_id text NOT NULL, msg_seq bigint NOT NULL,
-                    recipient_session_id text NOT NULL, recipient_name text NOT NULL,
-                    sender_session_id text NOT NULL, sender_name text NOT NULL,
-                    target_kind text NOT NULL, created_at timestamptz NOT NULL,
-                    claimed_at timestamptz, claim_token text,
-                    turn_completed_at timestamptz, uncertain_notified_at timestamptz,
-                    PRIMARY KEY (install_id, workspace, message_id, recipient_session_id))''')
-                cur.execute(f'''CREATE INDEX IF NOT EXISTS coord_deliveries_pending_idx
-                    ON "{config.schema}".coord_deliveries
-                    (install_id, workspace, recipient_session_id, claimed_at, msg_seq)''')
-                cur.execute(f'''CREATE INDEX IF NOT EXISTS coord_deliveries_claim_token_idx
-                    ON "{config.schema}".coord_deliveries
-                    (install_id, workspace, recipient_session_id, claim_token)''')
+                for statement in schema_objects(config):
+                    cur.execute(statement)
                 cur.execute(f'UPDATE "{config.schema}".meta SET schema_version = %s WHERE schema_version IN (1, 2)',
                             (SCHEMA_VERSION,))
                 cur.execute(f'INSERT INTO "{config.schema}".meta VALUES (%s,%s) ON CONFLICT (install_id) DO NOTHING',
                             (install_id, SCHEMA_VERSION))
-                cur.execute(f'REVOKE ALL ON "{config.schema}".meta FROM "{config.user}"')
-                cur.execute(f'GRANT SELECT ON "{config.schema}".meta TO "{config.user}"')
-                for table in _RUNTIME_TABLES:
-                    cur.execute(f'GRANT SELECT, INSERT, UPDATE, DELETE ON "{config.schema}".{table} TO "{config.user}"')
     except StoreError:
         raise
     except Exception:
         raise StoreError("provision_failed") from None
+
+
+def check_runtime_role(cur, config: Config) -> None:
+    """Easy setup must not turn a database owner into the day-to-day account."""
+    cur.execute("""
+        SELECT rolname = %s AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls
+          OR has_database_privilege(current_database(), 'CREATE')
+          OR EXISTS (SELECT FROM pg_database WHERE datname = current_database() AND datdba = r.oid)
+          OR EXISTS (SELECT FROM pg_auth_members WHERE member = r.oid)
+          OR EXISTS (SELECT FROM pg_namespace n WHERE n.nspname IN ('public', %s)
+                     AND (n.nspowner = r.oid OR has_schema_privilege(n.oid, 'CREATE')))
+          OR EXISTS (SELECT FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname = %s AND c.relowner = r.oid))
+        FROM pg_roles r WHERE rolname = current_user""", (config.user, config.schema, config.schema))
+    if cur.fetchone() != (True,):
+        raise StoreError("excess_privilege")
 
 
 def _key(value: str, code: str) -> str:
@@ -227,10 +259,12 @@ class Store:
         if meta[0] != SCHEMA_VERSION:
             raise StoreError("schema_incompatible")
 
-    def check(self) -> None:
+    def check(self, *, restricted: bool = False) -> None:
         try:
             with _connect(self.config) as conn, conn.cursor() as cur:
                 self._check_version(cur)
+                if restricted:
+                    check_runtime_role(cur, self.config)
                 for table in _RUNTIME_TABLES:
                     cur.execute(
                         "SELECT bool_and(has_table_privilege(%s, permission)) FROM unnest(%s::text[]) permission",

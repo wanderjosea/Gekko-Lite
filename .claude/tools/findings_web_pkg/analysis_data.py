@@ -1,18 +1,14 @@
 """Pure data engines for coverage, commands, host map, chains and session/scope parsing."""
 from __future__ import annotations
-import bisect, errno, hashlib, html, ipaddress, json, math, os, re, shlex, stat, time
+import bisect, errno, hashlib, ipaddress, json, math, os, re, shlex, stat, time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from itertools import accumulate
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from findings import SEVERITIES, _blank, _oneline, _read_regular
-from findings_web_pkg import core as _core
-from findings_web_pkg.core import (
-    NAME_RE, SEVERITY_TOKENS, dash, esc, field_text, kb_read, present, status_pill, text,
-)
+from findings_web_pkg.core import NAME_RE, SEVERITY_TOKENS, esc, kb_read, text
+from findings_web_pkg.i18n import T
 
 
 MARK_ABSENT, MARK_REPEATED, MARK_INVALID, MARK_CYCLE = "no está en el ledger", "id repetido en el ledger", "valor no válido", "ciclo"
@@ -972,7 +968,7 @@ class MapBuilder:
 
 def host_map(root: Path, name: str, assets: list[str], clock: Callable[[], float] = time.monotonic,
              labels: dict[str, tuple[str, ...]] | None = None) -> tuple[CommandCoverage, HostMap]:
-    """One walk of the workspace's sessions that gives the command counts of «Cobertura» and the addresses seen in what the commands printed."""
+    """One walk of the workspace's sessions that gives the command counts of each asset and the addresses seen in what the commands printed."""
     builder = MapBuilder(assets, scope_index(assets, labels), root=root, cwd=root / "engagements" / name)
     return command_coverage(root, name, assets, builder, clock, builder.index), builder.result()
 
@@ -1028,43 +1024,13 @@ def layered_svg(columns: list[tuple[str, list[tuple]]], edges: list[tuple[int, i
             f'<g class="st-hypothesis" fill="none" stroke="currentColor" stroke-opacity=".5">{curves}</g>{boxes}</svg>')
 
 
-COVERAGE_CELL_LINKS = 5  # findings listed under one asset, as in «Matriz»
-
-
-COVERAGE_LINKS_MAX = 1500  # findings listed in the whole page, spent in row order; 150 overlapping scope lines x 10 000 findings were 180 MiB
-
-
-COVERAGE_OUTSIDE_MAX = 100  # findings listed under «Fuera del alcance declarado»
-
-
-def coverage_finding(name: str, n: int, row: dict, show_target: bool = False) -> str:
-    note = f'<div class="cov-note">{field_text(row.get("refutation"))}</div>' if row.get("status") == "refuted" and present(row.get("refutation")) else ""
-    return f'<li><a href="/w/{esc(name)}/f/{n}">{dash(row.get("title"))}</a> {status_pill(row)}{f' <span class="cov-target">{dash(row.get("target"))}</span>' if show_target else ""}{note}</li>'
-
-
-def coverage_list(name: str, hits: list[tuple[int, dict]], rank_of: dict[int, int], links: int, show_target: bool = False) -> str:
-    """The findings of one asset (`hits` in ledger order): the first `links` of them, strongest status first, and what was left out as a count with a link to the list."""
-    ranked = sorted(hits, key=lambda hit: rank_of[hit[0]])
-    cut = len(ranked) - links
-    left_out = ("" if cut <= 0 else f'<li class="cov-more">y {cut} más (<a href="/w/{esc(name)}/">ver Hallazgos</a>)</li>' if links > 0
-                else f'<li class="cov-more">{len(ranked)} hallazgos sin listar (<a href="/w/{esc(name)}/">ver Hallazgos</a>)</li>')
-    return f'<ul class="cov-list">{"".join(coverage_finding(name, n, r, show_target) for n, r in ranked[:links])}{left_out}</ul>'
-
-
 COVERAGE_STATES = (("Sin tocar", "st-needs-validation"), ("Tocado, sin hallazgos", "st-triaged"), ("Con hallazgos", "st-other"))
 
 
 COVERAGE_LEGEND = ("Con hallazgos: algún hallazgo del ledger apunta al activo. Tocado, sin hallazgos: nombrado en un comando de Pi de este workspace "
                    "(del modelo o tuyo con !), sin hallazgos; no prueba que el comando llegó al activo. Sin tocar: ni hallazgos ni comandos. "
                    "Los comandos salen de las sesiones de Pi del workspace: lo que tecleaste fuera de Pi no se ve, y el modelo puede escribir estos archivos. "
-                   "Las líneas de scope.txt se leen como las lee el guard, y la que él ignora lleva una nota. Con lectura parcial, Sin tocar es un máximo y Tocados un mínimo.")
-
-
-def commands_cell(touched: tuple[int, datetime | None] | None) -> str:
-    if touched is None:
-        return "—"
-    count, latest = touched
-    return f'{count} {"comando" if count == 1 else "comandos"}' + (f' · último {latest.date().isoformat()} {latest:%H:%M} UTC' if latest else "")
+                   "Las líneas de scope.txt se leen como las lee el guard, y la que él ignora lleva una nota.")
 
 
 def read_incomplete(commands: CommandCoverage) -> bool:
@@ -1073,32 +1039,33 @@ def read_incomplete(commands: CommandCoverage) -> bool:
 
 
 def session_notices(led, commands: CommandCoverage, without_sessions: str) -> str:
-    """The notices «Cobertura» and «Mapa» share: a ledger that did not read, and what the session reader could not see."""
-    notices = f'<p class="notice" role="alert">{led.error}.</p>' if led.error else ""
+    """The notices «Mapa» and «Grafo» share: a ledger that did not read, and what the session reader could not see."""
+    notices = f'<p class="notice" role="alert">{T(led.error)}.</p>' if led.error else ""
     if commands.crowded:
-        notices += '<p class="notice" role="status">Directorio de sesiones con demasiadas entradas: sólo se miraron las primeras; puede haber sesiones sin leer.</p>'
+        notices += f'<p class="notice" role="status">{T("Directorio de sesiones con demasiadas entradas: sólo se miraron las primeras; puede haber sesiones sin leer.")}</p>'
     elif commands.found == 0 and not commands.unreadable:
-        notices += f'<p class="notice" role="status">Sin sesiones de Pi en este workspace: {without_sessions}.</p>'
+        notices += f'<p class="notice" role="status">{T("Sin sesiones de Pi en este workspace: {what}.", what=T(without_sessions))}</p>'
     if commands.unreadable:
-        notices += '<p class="notice" role="status">Hay sesiones de Pi que no se pudieron leer: el conteo es parcial.</p>'
+        notices += f'<p class="notice" role="status">{T("Hay sesiones de Pi que no se pudieron leer: el conteo es parcial.")}</p>'
     if commands.files > 0 and commands.commands == 0 and not commands.timed_out:
-        notices += ('<p class="notice" role="status">No se pudo leer todo: en lo que se leyó no se reconoció ningún comando.</p>' if read_incomplete(commands)
-                    else '<p class="notice" role="status">Hay sesiones de Pi pero ningún comando reconocible: sesiones sin comandos, o el formato de Pi cambió.</p>')
+        notices += (f'<p class="notice" role="status">{T("No se pudo leer todo: en lo que se leyó no se reconoció ningún comando.")}</p>' if read_incomplete(commands)
+                    else f'<p class="notice" role="status">{T("Hay sesiones de Pi pero ningún comando reconocible: sesiones sin comandos, o el formato de Pi cambió.")}</p>')
     if commands.timed_out:
-        notices += ('<p class="notice" role="status">Se alcanzó el tiempo máximo de lectura; conteo parcial: se leyeron las sesiones más nuevas.</p>' if commands.commands
-                    else '<p class="notice" role="status">Se alcanzó el tiempo máximo de lectura antes de leer ningún comando: no se llegó a leer ninguna sesión; conteo parcial.</p>')
+        notices += (f'<p class="notice" role="status">{T("Se alcanzó el tiempo máximo de lectura; conteo parcial: se leyeron las sesiones más nuevas.")}</p>' if commands.commands
+                    else f'<p class="notice" role="status">{T("Se alcanzó el tiempo máximo de lectura antes de leer ningún comando: no se llegó a leer ninguna sesión; conteo parcial.")}</p>')
     elif commands.partial:
-        notices += '<p class="notice" role="status">Conteo parcial: las sesiones pasan el tope de lectura; se leyeron las más nuevas.</p>'
+        notices += f'<p class="notice" role="status">{T("Conteo parcial: las sesiones pasan el tope de lectura; se leyeron las más nuevas.")}</p>'
     return notices
 
 
 def scope_notices(scope: ScopeRead) -> str:
     """What the page could not read of scope.txt: with lines left out, an address «outside the scope» may be inside one of them."""
     if scope.unreadable:
-        return '<p class="notice" role="alert">No se pudo leer scope.txt: no se sabe qué hay en el alcance, y lo que se muestra fuera de él no está contrastado.</p>'
+        return f'<p class="notice" role="alert">{T("No se pudo leer scope.txt: no se sabe qué hay en el alcance, y lo que se muestra fuera de él no está contrastado.")}</p>'
     if scope.skipped:
-        return (f'<p class="notice" role="status">scope.txt pasa el tope de lectura ({SCOPE_BYTES_MAX // 2**20} MiB, {SCOPE_LINES_MAX} líneas): no se miraron al menos {scope.skipped} líneas. '
-                'La lista de activos y lo que se muestra fuera del alcance son parciales.</p>')
+        notice = T("scope.txt pasa el tope de lectura ({mib} MiB, {lines} líneas): no se miraron al menos {skipped} líneas. "
+                   "La lista de activos y lo que se muestra fuera del alcance son parciales.", mib=SCOPE_BYTES_MAX // 2**20, lines=SCOPE_LINES_MAX, skipped=scope.skipped)
+        return f'<p class="notice" role="status">{notice}</p>'
     return ""
 
 
@@ -1126,28 +1093,24 @@ def ledger_gap(led) -> str:
 def state_label(state: int, partial: bool, gap: str = "") -> str:
     """The coverage state as a page prints it: with the sessions read in part, «Sin tocar» is only what the read did not find; with the ledger read in part, so is «sin hallazgos»."""
     reasons = (["lectura parcial"] if partial and state == 0 else []) + ([gap] if gap and state != 2 else [])
-    return COVERAGE_STATES[state][0] + (f" ({', '.join(reasons)})" if reasons else "")
+    return T(COVERAGE_STATES[state][0]) + (f" ({', '.join(T(reason) for reason in reasons)})" if reasons else "")
 
 
 def broken_lines_notice(led, uses: str) -> str:
-    return f'<p class="notice" role="alert">Ledger con {len(led.bad)} línea(s) rota(s): {uses} usa sólo las válidas; «Hallazgos» las lista.</p>' if led.bad else ""
-
-
-def outside_title(scope: ScopeRead) -> str:
-    """The heading of what no scope line names: «Fuera del alcance declarado» only when every line was read."""
-    return "Fuera del alcance declarado" if not (scope.unreadable or scope.skipped) else "Sin línea de alcance leída"
+    notice = T("Ledger con {n} línea(s) rota(s): {uses} usa sólo las válidas; «Hallazgos» las lista.", n=len(led.bad), uses=T(uses))
+    return f'<p class="notice" role="alert">{notice}</p>' if led.bad else ""
 
 
 def outside_label(scope: ScopeRead) -> str:
-    """What a finding that no scope line names is called: «fuera del alcance declarado» only when every line was read; otherwise an unread one may name it (or the file is unreadable)."""
-    return "alcance sin leer" if scope.unreadable else "sin activo entre las líneas leídas" if scope.skipped else "fuera del alcance declarado"
+    """What a finding that no scope line names is called: «sin coincidencia en scope.txt» only when every line was read; otherwise an unread one may name it (or the file is unreadable)."""
+    return "alcance sin leer" if scope.unreadable else "sin activo entre las líneas leídas" if scope.skipped else "sin coincidencia en scope.txt"
 
 
 def map_notices(found: HostMap) -> str:
     """What the address map could not follow: more text or addresses than its caps, and more attempts than it keeps."""
     notices = ""
     if found.capped:
-        notices += '<p class="notice" role="status">Conteo parcial: hay más texto o más direcciones de las que el mapa sigue; se muestran las de las sesiones más nuevas.</p>'
+        notices += f'<p class="notice" role="status">{T("Conteo parcial: hay más texto o más direcciones de las que el mapa sigue; se muestran las de las sesiones más nuevas.")}</p>'
     if found.attempts_capped:
-        notices += f'<p class="notice" role="status">Hay más de {MAP_BLOCKED_MAX} direcciones distintas en comandos que Pi no ejecutó: se muestran las de los más nuevos y faltan intentos más viejos.</p>'
+        notices += f'<p class="notice" role="status">{T("Hay más de {n} direcciones distintas en comandos que Pi no ejecutó: se muestran las de los más nuevos y faltan intentos más viejos.", n=MAP_BLOCKED_MAX)}</p>'
     return notices

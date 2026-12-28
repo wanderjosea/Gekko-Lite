@@ -50,8 +50,8 @@ test('S3 Telegram activation repairs owned state directories and verifies its re
   chmodSync(join(root, '.gekko-state', 'telegram'), 0o755);
   writeTelegramEnabled(root, ws, true);
   assert.equal(readTelegramEnabled(root, ws), true);
-  assert.throws(() => writeTelegramEnabled(root, ws, true, () => false as any), /no se pudo verificar la activación Telegram/);
-  assert.throws(() => writeTelegramEnabled(root, ws, false, () => false as any), /no se pudo verificar la activación Telegram/, 'off must verify exact on-disk content, not merely false');
+  assert.throws(() => writeTelegramEnabled(root, ws, true, () => false as any), /could not verify the Telegram activation/);
+  assert.throws(() => writeTelegramEnabled(root, ws, false, () => false as any), /could not verify the Telegram activation/, 'off must verify exact on-disk content, not merely false');
 });
 
 test('S3 Telegram activation canonicalizes only existing directories', t => {
@@ -87,7 +87,7 @@ test('S3 Telegram activation rejects a directory flag clearly and removes its te
   const root = fixture(t), ws = 'alpha', path = telegramEnabledPath(root, ws);
   mkdirSync(join(root, '.gekko-state', 'telegram'), { recursive: true, mode: 0o700 });
   mkdirSync(path, { mode: 0o700 });
-  assert.throws(() => writeTelegramEnabled(root, ws, true), /no es un archivo regular/);
+  assert.throws(() => writeTelegramEnabled(root, ws, true), /is not a regular file/);
   assert.deepEqual(readdirSync(join(root, '.gekko-state', 'telegram')).sort(), [ws]);
 
   const other = 'beta';

@@ -322,7 +322,7 @@ def validate_draft(tipo: str, data: bytes, plantillas=None) -> dict:
             if value not in ("en", "es"):
                 raise Refusal("invalid_draft", "idioma: debe ser en o es")
             continue
-        if key == "marca":  # spec 027: the id of the issuer brand chosen for this report; absent = the default logo
+        if key == "marca":  # spec 027: the id of the issuer brand chosen for this report; absent = Gekko
             if not isinstance(value, str) or not MARCA_ID.fullmatch(value):
                 raise Refusal("invalid_draft", "marca: debe ser el identificador de una marca (16 caracteres hexadecimales)")
             continue
@@ -459,7 +459,6 @@ _EXTRA_FINDING_FIELDS = ("references", "remediation_term")
 
 
 USER_TEMPLATES_DIR = ("gekko", "plantillas")
-PALETAS = {("grafito", "intensa"): "grafito", ("grafito", "suave"): "gris-claro", ("lima", "intensa"): "lima", ("lima", "suave"): "lima-claro", ("verde", "intensa"): "verde", ("verde", "suave"): "verde-claro", ("azul", "intensa"): "azul", ("azul", "suave"): "azul-claro", ("ambar", "intensa"): "ambar", ("ambar", "suave"): "ambar-claro"}
 
 
 class Marca(NamedTuple):
@@ -483,9 +482,8 @@ class Plantilla(NamedTuple):
 
 def _template_error(nombre: str, clave: str, motivo: str) -> Refusal:
     safe_name = repr(f"{nombre}.json")
-    r = Refusal("invalid_template", f"Plantilla {safe_name}: {clave}: {motivo}")
-    r.clave, r.motivo = clave, motivo  # spec 063b T3: la frase mostrada se elige por clave/motivo sin volver a parsear el texto
-    return r
+    detail = "".join(c if c.isprintable() else "?" for c in f"{clave[:120]}: {motivo[:240]}")  # both may quote a key of a file from someone else
+    return Refusal("invalid_template", f"Plantilla {safe_name}: {detail}")
 
 
 def validate_brand(campos) -> dict:
@@ -647,84 +645,6 @@ def save_brand(root: Path | None, marca_id: str | None, campos: dict | None, log
     return marca_id
 
 
-def repo_names(repo: Path = TEMPLATES_DIR) -> set[str]:
-    """spec 063b (REQ-RPT-104): the template names the repository owns: its *.json plus BUILTIN. With OSError, only BUILTIN."""
-    try:
-        return {n[:-5] for n in os.listdir(repo) if n.endswith(".json")} | set(BUILTIN)
-    except OSError:
-        return set(BUILTIN)
-
-
-def library_count(repo: Path = TEMPLATES_DIR, root: Path | None = None) -> int:
-    """spec 063b (REQ-RPT-104): how many *.json files the loader will consider: the repository's plus the local folder's.
-    It counts files, not templates that end up loading: a broken file still takes a slot (the loader caps files, too)."""
-    try:
-        total = sum(1 for n in os.listdir(repo) if n.endswith(".json"))
-    except OSError:
-        total = 0
-    try:
-        dir_fd = io_safe.web_open(brand_root() if root is None else Path(root), USER_TEMPLATES_DIR, os.O_RDONLY | os.O_DIRECTORY)
-    except (OSError, Refusal):
-        return total
-    try:
-        total += sum(1 for n in os.listdir(dir_fd) if n.endswith(".json"))
-    finally:
-        os.close(dir_fd)
-    return total
-
-
-def template_bytes(datos: dict) -> bytes:
-    """spec 063b: the bytes a template file is written with: json indent 2 plus the final newline."""
-    return (json.dumps(datos, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-
-
-def save_template(nombre: str, data: bytes, expect: str, *, repo: Path = TEMPLATES_DIR, root: Path | None = None) -> None:
-    """spec 063b (REQ-RPT-104): write a local template under gekko/plantillas with the same shape as save_brand:
-    one-level mkdir 0700, web_open O_CREAT of the folder, room() under the lock, replace_file with `expect`.
-    `room` refuses the repository's names, the TEMPLATES_MAX cap (only for a new file) and a repeated label."""
-    root = brand_root() if root is None else Path(root)
-    def room(dir_fd: int) -> None:
-        if nombre in repo_names(repo):
-            raise _template_error(nombre, "nombre", "no puede ser el nombre de una plantilla del repositorio")
-        if expect == "ninguno" and library_count(repo, root) >= TEMPLATES_MAX:
-            raise _template_error(nombre, "tope", f"la biblioteca ya tiene {TEMPLATES_MAX} plantillas; quita un archivo antes")
-        clave_etiqueta = _label_key(json.loads(data)["etiqueta"])
-        for otro, entrada in load_templates(repo, user_root=root)[0].items():
-            if otro != nombre and _label_key(entrada.datos["etiqueta"]) == clave_etiqueta:
-                raise _template_error(nombre, "etiqueta", f"repite la etiqueta de la plantilla {otro!r}")
-    try:
-        try:
-            os.mkdir(root, 0o700)  # a fresh install has no ~/.config: one level, never makedirs
-        except FileExistsError:
-            pass
-        except FileNotFoundError:
-            raise Refusal("not_regular", f"no existe la carpeta de configuración {str(root.parent)!r}") from None
-        dir_fd = io_safe.web_open(root, USER_TEMPLATES_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_CREAT)
-    except FileNotFoundError:
-        raise Refusal("stale", "la carpeta de plantillas ya no existe") from None
-    except OSError as error:
-        raise Refusal("not_regular", f"no se pudo abrir la carpeta de plantillas: {error.strerror}") from error
-    try:
-        replace_file(dir_fd, f"{nombre}.json", data, expect, TEMPLATE_MAX_BYTES, room, what="la plantilla")
-    finally:
-        os.close(dir_fd)
-
-
-def template_mtime(nombre: str, root: Path | None = None) -> float | None:
-    """spec 063b (REQ-RPT-104): la hora de una plantilla local sin leerla: se abre la carpeta y se hace stat con dir_fd, sin seguir enlaces. None si no está."""
-    root = brand_root() if root is None else Path(root)
-    try:
-        dir_fd = io_safe.web_open(root, USER_TEMPLATES_DIR, os.O_RDONLY | os.O_DIRECTORY)
-    except (OSError, Refusal):
-        return None
-    try:
-        return os.stat(f"{nombre}.json", dir_fd=dir_fd, follow_symlinks=False).st_mtime
-    except OSError:
-        return None
-    finally:
-        os.close(dir_fd)
-
-
 CLIENT_LOGO_PARTS = (".gekko-web", "logo-cliente")
 
 
@@ -781,11 +701,11 @@ def save_client_logo(workspace: Path, logo: bytes | None, expect: str) -> None:
 CHOICE_PARTS = (".gekko-web", "marca-elegida")
 
 
-CHOICE_MAX = 16  # the 16 hex of a MARCA_ID, or nothing (the default logo)
+CHOICE_MAX = 16  # the 16 hex of a MARCA_ID, or nothing (Gekko)
 
 
 def read_brand_choice(workspace: Path) -> tuple[str | None, str, str]:
-    """(the brand chosen for the report of one workspace: an id, "" for the default logo, None when nothing valid is chosen; the sha256 of the file seen or "ninguno"; a notice).
+    """(the brand chosen for the report of one workspace: an id, "" for Gekko, None when nothing valid is chosen; the sha256 of the file seen or "ninguno"; a notice).
     Absent is (None, "ninguno", ""). A regular file whose content has no valid form is (None, its sha256, a notice) so the page can still replace it; a link,
     a FIFO or a file over the cap is (None, "ninguno", a notice): it is fixed by hand and a save is a 409. Nothing is ever created."""
     try:
@@ -808,11 +728,11 @@ def read_brand_choice(workspace: Path) -> tuple[str | None, str, str]:
     text = raw.decode("ascii", "replace")
     if text == "" or MARCA_ID.fullmatch(text):
         return text, hashlib.sha256(raw).hexdigest(), ""
-    return None, hashlib.sha256(raw).hexdigest(), "La marca elegida no es válida: el archivo no trae un identificador. Las descargas dan 409 hasta que elijas otra o vuelvas al logo por defecto."
+    return None, hashlib.sha256(raw).hexdigest(), "La marca elegida no es válida: el archivo no trae un identificador. Las descargas dan 409 hasta que elijas otra o vuelvas a Gekko."
 
 
 def save_brand_choice(workspace: Path, ident: str, expect: str) -> None:
-    """Write the brand chosen for the workspace's report ("" = the default logo) only if the file is still the one the caller saw (`expect`: its sha256 or "ninguno")."""
+    """Write the brand chosen for the workspace's report ("" = Gekko) only if the file is still the one the caller saw (`expect`: its sha256 or "ninguno")."""
     if ident != "" and not MARCA_ID.fullmatch(ident):
         raise Refusal("invalid_brand", "Marca: identificador: no tiene la forma del módulo")
     try:
@@ -826,8 +746,8 @@ def save_brand_choice(workspace: Path, ident: str, expect: str) -> None:
 
 
 def effective_brand(choice: str | None, notice: str, draft: dict | None) -> str | None:
-    """The brand id a report shows: the workspace's choice file when valid, else the `marca` of an older draft, else "" (the default logo);
-    None when the file is there but not valid (the page says so, shows the default logo and the downloads are a 409)."""
+    """The brand id a report shows: the workspace's choice file when valid, else the `marca` of an older draft, else "" (Gekko);
+    None when the file is there but not valid (the page says so, shows Gekko and the downloads are a 409)."""
     if notice:
         return None
     return choice if choice is not None else (draft or {}).get("marca", "")
@@ -1022,22 +942,13 @@ def _label_key(etiqueta: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", etiqueta).casefold().split())
 
 
-class Aviso(str):
-    """spec 063b (REQ-RPT-104): a load notice that equals its text byte for byte and carries where it came from:
-    the file ("" for a folder problem), the refused key (only validate_template fills it) and a closed `motivo` word."""
-    def __new__(cls, texto: str, archivo: str = "", clave: str = "", motivo: str = "") -> "Aviso":
-        obj = str.__new__(cls, texto)
-        obj.archivo, obj.clave, obj.motivo = archivo, clave, motivo
-        return obj
-
-
-def _read_reason_motive(e) -> tuple[str, str]:
-    """(the wording today, the closed motivo word) for a file that never made it to validate_template."""
+def _read_reason(e) -> str:
+    """Why a file never made it to validate_template."""
     if isinstance(e, Refusal) and e.kind == "too_large":
-        return "supera 16384 bytes", "tamano"
+        return "supera 16384 bytes"
     if isinstance(e, Refusal) and e.kind == "not_regular":
-        return "no es un archivo regular sin enlace", "no_regular"
-    return "no se pudo leer", "no_legible"
+        return "no es un archivo regular sin enlace"
+    return "no se pudo leer"
 
 
 def load_templates(directory: Path = TEMPLATES_DIR, *, user_root: Path | None = None) -> tuple[dict[str, Plantilla], list[str]]:
@@ -1046,16 +957,16 @@ def load_templates(directory: Path = TEMPLATES_DIR, *, user_root: Path | None = 
     try:
         dst = os.lstat(directory)
         if not stat.S_ISDIR(dst.st_mode):
-            errors.append(Aviso(f"Directorio de plantillas {str(directory)!r}: directorio: debe ser una carpeta regular", "", "", "directorio"))
+            errors.append(f"Directorio de plantillas {str(directory)!r}: directorio: debe ser una carpeta regular")
             names = []
         else:
             names = sorted(n for n in os.listdir(directory) if n.endswith(".json"))
     except OSError as e:
-        errors.append(Aviso(f"Directorio de plantillas {str(directory)!r}: directorio: no se pudo listar ({e.strerror})", "", "", "directorio"))
+        errors.append(f"Directorio de plantillas {str(directory)!r}: directorio: no se pudo listar ({e.strerror})")
         names = []
     ordered = [f"{n}.json" for n in BUILTIN if f"{n}.json" in names]
     ordered += [n for n in names if n not in ordered]
-    for excess in ordered[TEMPLATES_MAX:]: errors.append(Aviso(f"Plantilla {excess!r}: archivo: excede el máximo de {TEMPLATES_MAX}; no se leyó", excess, "", "excede"))
+    for excess in ordered[TEMPLATES_MAX:]: errors.append(f"Plantilla {excess!r}: archivo: excede el máximo de {TEMPLATES_MAX}; no se leyó")
     seen_slots = 0
     for filename in ordered[:TEMPLATES_MAX]:
         seen_slots += 1
@@ -1063,17 +974,16 @@ def load_templates(directory: Path = TEMPLATES_DIR, *, user_root: Path | None = 
         try:
             raw, _ = _read_regular(directory / filename, TEMPLATE_MAX_BYTES)
         except (OSError, Refusal, ValueError, RecursionError) as e:
-            reason, motivo = _read_reason_motive(e)
-            errors.append(Aviso(f"Plantilla {filename!r}: archivo: {reason}", filename, "", motivo))
+            errors.append(f"Plantilla {filename!r}: archivo: {_read_reason(e)}")
             continue
         try:
             datos = validate_template(name, raw)
         except Refusal as e:
-            errors.append(Aviso(str(e), filename, getattr(e, "clave", ""), getattr(e, "motivo", "")))
+            errors.append(str(e))
             continue
         key = _label_key(datos["etiqueta"])
         if key in label_owners:
-            errors.append(Aviso(f"Plantilla {filename!r}: etiqueta: repite la etiqueta de la plantilla ya cargada {label_owners[key]!r}; no se cargó", filename, "", "etiqueta"))
+            errors.append(f"Plantilla {filename!r}: etiqueta: repite la etiqueta de la plantilla ya cargada {label_owners[key]!r}; no se cargó")
             continue
         label_owners[key] = name
         templates[name] = Plantilla(name, hashlib.sha256(raw).hexdigest(), datos, crudo=raw)
@@ -1085,34 +995,33 @@ def load_templates(directory: Path = TEMPLATES_DIR, *, user_root: Path | None = 
         except FileNotFoundError:
             user_fd = None
         except (OSError, Refusal):
-            errors.append(Aviso("La carpeta de plantillas locales no es una carpeta regular sin enlace; no se leyó ninguna.", "", "", "carpeta"))
+            errors.append("La carpeta de plantillas locales no es una carpeta regular sin enlace; no se leyó ninguna.")
             user_fd = None
         if user_fd is not None:
             try:
                 user_names = sorted(n for n in os.listdir(user_fd) if n.endswith(".json"))
                 remaining = max(0, TEMPLATES_MAX - seen_slots)
                 for excess in user_names[remaining:]:
-                    errors.append(Aviso(f"Plantilla {excess!r}: archivo: excede el máximo de {TEMPLATES_MAX}; no se leyó", excess, "", "excede"))
+                    errors.append(f"Plantilla {excess!r}: archivo: excede el máximo de {TEMPLATES_MAX}; no se leyó")
                 repo_slugs = {n[:-5] for n in names} | set(BUILTIN)
                 for filename in user_names[:remaining]:
                     name = filename[:-5]
                     if name in repo_slugs or name in templates:
-                        errors.append(Aviso(f"Plantilla {filename!r}: nombre: no puede reemplazar una plantilla del repositorio", filename, "", "sombra"))
+                        errors.append(f"Plantilla {filename!r}: nombre: no puede reemplazar una plantilla del repositorio")
                         continue
                     try:
                         raw, _ = _read_regular(filename, TEMPLATE_MAX_BYTES, dir_fd=user_fd)
                     except (OSError, Refusal, ValueError, RecursionError) as e:
-                        reason, motivo = _read_reason_motive(e)
-                        errors.append(Aviso(f"Plantilla {filename!r}: archivo: {reason}", filename, "", motivo))
+                        errors.append(f"Plantilla {filename!r}: archivo: {_read_reason(e)}")
                         continue
                     try:
                         datos = validate_template(name, raw)
                     except Refusal as e:
-                        errors.append(Aviso(str(e), filename, getattr(e, "clave", ""), getattr(e, "motivo", "")))
+                        errors.append(str(e))
                         continue
                     key = _label_key(datos["etiqueta"])
                     if key in label_owners:
-                        errors.append(Aviso(f"Plantilla {filename!r}: etiqueta: repite la etiqueta de la plantilla ya cargada {label_owners[key]!r}; no se cargó", filename, "", "etiqueta"))
+                        errors.append(f"Plantilla {filename!r}: etiqueta: repite la etiqueta de la plantilla ya cargada {label_owners[key]!r}; no se cargó")
                         continue
                     label_owners[key] = name
                     templates[name] = Plantilla(name, hashlib.sha256(raw).hexdigest(), datos, local=True, crudo=raw)
@@ -1120,7 +1029,7 @@ def load_templates(directory: Path = TEMPLATES_DIR, *, user_root: Path | None = 
                 os.close(user_fd)
     for name in BUILTIN:
         if f"{name}.json" not in names:
-            errors.append(Aviso(f"Plantilla {name}.json: archivo: falta la plantilla incorporada {name}.json", f"{name}.json", "", "falta"))
+            errors.append(f"Plantilla {name}.json: archivo: falta la plantilla incorporada {name}.json")
         elif name not in templates and not any(f"{name}.json" in e for e in errors):
-            errors.append(Aviso(f"Plantilla {name}.json: archivo: falta la plantilla incorporada {name}.json", f"{name}.json", "", "falta"))
+            errors.append(f"Plantilla {name}.json: archivo: falta la plantilla incorporada {name}.json")
     return templates, errors

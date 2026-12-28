@@ -11,10 +11,12 @@
  * synthetic. The real-TUI and real-tmux smokes (plan §6) COMPLEMENT this gate, not replace it.
  * Case names match the spec's "Test obligatorio" column.
  */
-import { readFileSync, mkdtempSync, writeFileSync, chmodSync, symlinkSync, rmSync, mkdirSync, copyFileSync } from "node:fs";
+import { language, loadLanguage, setLanguage, t } from "./panel/i18n.ts";
+import { existsSync, readFileSync, mkdtempSync, writeFileSync, chmodSync, symlinkSync, rmSync, mkdirSync, copyFileSync, cpSync, lstatSync, readlinkSync, readdirSync, unlinkSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   newMode, resetMode, requestMode, takeModeNotice, modeNotice,
   classifyChange, scriptRefs, isAttributable, authorizedFor, admitChange, policyRows, policyChecked, toggleTechnique, ALWAYS_CONFIRM, POLICY_TECHNIQUES, type Authorization,
@@ -674,7 +676,7 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
     let threw = false; try { mirrorDetachArgs(sock, sid, CID); } catch { threw = true; }
     ok(threw, `REQ-TMUX-017: el desadjuntado rehúsa un socket no absoluto o un id de sesión que no es \$<dígitos> (${sock}|${sid})`);
   }
-  ok(!/modo toolbox/.test(readFileSync(join(import.meta.dirname, "gekko-panel.ts"), "utf-8").split("export function mirrorDecision")[1].split("export function mirrorWindowName")[0]), "REQ-TMUX-017: mirrorDecision ya no tiene el motivo «modo toolbox»");
+  ok(!/modo toolbox/.test(readFileSync(join(import.meta.dirname, "panel", "mirrors.ts"), "utf-8").split("export function mirrorDecision")[1].split("export function mirrorWindowName")[0]), "REQ-TMUX-017: mirrorDecision ya no tiene el motivo «modo toolbox»");
   req("REQ-TMUX-012");
   ok(mirrorWindowName("recon") === "sh-recon" && mirrorWindowName("a_b-C9") === "sh-a_b-C9", "REQ-TMUX-012: un nombre válido sólo lleva el prefijo");
   ok(mirrorWindowName("") === "sh-", "REQ-TMUX-012: el nombre vacío da sólo el prefijo");
@@ -749,7 +751,7 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
   ok(redactSummary("found " + "aB3_".repeat(7) + "aB3 end") === "found " + "aB3_".repeat(7) + "aB3 end", "redactSummary control: una corrida de 31 no llega al umbral y queda igual");
   // controles: texto corriente del panel y de un pentest no se tapa
   for (const benign of ["nmap -sV -p445 192.0.2.10", "modo DEFAULT · guard ON", "kb [3] leídos · 7 consultas", "  ? password", "  ✓ account (192.0.2.10)",
-    "/home/op/Gekko/toolbox/gekko-guard.ts", "-".repeat(40), "bloqueo: GEKKO: límite de 5000 tokens/sesión alcanzado (GEKKO_MAX_TOKENS)."])
+    "/home/op/gekko-worktree/toolbox/gekko-guard.ts", "-".repeat(40), "bloqueo: GEKKO: límite de 5000 tokens/sesión alcanzado (GEKKO_MAX_TOKENS)."])
     ok(redactSummary(benign) === benign, `redactSummary: texto sin secretos queda igual (${benign.slice(0, 24)})`);
 
   // ── una entrada del detalle = una línea en pantalla (GAP-45) ──
@@ -759,7 +761,7 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
   ok(forged.length === pd("x", ["192.0.2.10"]).length && forged.join("\n").split("\n").length === forged.length, "panel detalle: un bloqueo o un host con saltos de línea no agrega líneas al panel");
   ok(!forged.some((l) => /[\x00-\x1f\x7f-\x9f]/.test(l)), "panel detalle: ninguna línea lleva CR, LF, TAB ni otro control");
   ok(forged.some((l) => l === "bloqueo: xmodo AGRESIVO guard ON z PASSWORD=[REDACTED]") && forged.some((l) => l === "scope (2): 192.0.2.10, a b"), "panel detalle: el texto hostil queda en SU línea, con el secreto tapado");
-  // revisión del merge de la spec 008: una clave o un valor partido por LF o TAB se lee de las dos formas (espacio / nada), como en origin/main
+  // revisión del merge de la spec 008: una clave o un valor partido por LF o TAB se lee de las dos formas (espacio / nada)
   for (const [lb, secret] of [["p\nassword=SuperSecret123", "SuperSecret123"], ["password=Zx9\nQv7Lm2 fin", "Qv7Lm2"], ["pwd:\tZx9\tQv7Lm2", "Qv7Lm2"], ["found " + "A".repeat(16) + "\n" + "B".repeat(16) + " end", "BBBB"]] as const)
     ok(!pd(lb, [lb]).join("\n").includes(secret) && pd(lb, [lb]).some((l) => l.startsWith("bloqueo: ")) && pd(lb, [lb]).length === forged.length, `panel detalle: una clave o un valor partido por LF/TAB no deja el secreto a la vista (${JSON.stringify(lb)})`);
   // hostile content is exercised through the admission path (the only place content is evaluated):
@@ -779,7 +781,7 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
 
   // ── AC16 launcher-panel-contract ── (invocation fixtures; no network, no live env)
   req("REQ-PNL-005");
-  const root = process.cwd();
+  const root = fileURLToPath(new URL("..", import.meta.url));
   const read = (p: string) => { try { return readFileSync(`${root}/${p}`, "utf-8"); } catch { return ""; } };
   const hitl = read("tools/pi-hitl.sh");
   const tbox = read("tools/gekko-toolbox.sh");
@@ -806,12 +808,13 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
   // ── panelDetailLines (/gekko-panel detail view) ──
   req("REQ-PNL-007");
   const detail = panelDetailLines({
-    scope: ["192.0.2.139", "198.51.100.2"], auth: [{ target: "192.0.2.139", action: "account", until: now + 1e6 }],
+    scope: ["10.42.229.139", "10.40.14.2"], auth: [{ target: "10.42.229.139", action: "account", until: now + 1e6 }],
     destructive: false, lastBlock: "brute-force sin autorización", shells: [], guard: { present: true, ok: true },
     kb: { uniqueFilesRead: 3, totalQueries: 7 }, mode: "aggressive",
     activity: { label: "ejecutando bash", durationMs: 3000 }, turns: 5,
   } as PanelDetail, now, 80);
   ok(detail.every((l) => l.length <= 80), "panel detalle: ≤80 columnas");
+  ok(detail[0].includes("/gekko-panel para cerrar"), "panel detalle: la primera línea permite descubrir cómo cerrarlo aunque Pi recorte el widget");
   ok(detail.some((l) => l.includes("scope (2)")) && detail.some((l) => l.includes("técnicas")) && detail.some((l) => l.includes("bloqueo: brute-force")), "panel detalle: scope/política/último bloqueo visibles");
   ok(detail.some((l) => l.includes("✓ account")) && detail.some((l) => l.includes("✗ bruteforce")) && detail.some((l) => l.includes("? lateral")), "panel detalle: tablero de técnicas con símbolos (✓auto/?pregunta/✗no)");
   ok(detail.some((l) => l.includes("turno 5") && l.includes("▸")), "panel detalle: turno + actividad visibles en el sidebar");
@@ -830,7 +833,12 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
     const rtC = newRuntime(0); rtC.counts = { ok: 3, blocked: 2, error: 1 };
     const ses = buildPanelState(rtC, {}, 5000).cards.find((c) => c.id === "sesion")!;
     ok(ses.rows.map((r) => `${r.label}=${r.value}`).join(",") === "sin workspace=,herramientas ok=3,bloqueadas=2,con error=1", "008-AC1: SESIÓN muestra ok/bloqueadas/error del runtime");
-    const src = readFileSync(`${process.cwd()}/toolbox/gekko-guard.ts`, "utf-8");
+    let src = "";
+    try {
+      const guardDir = fileURLToPath(new URL("./guard/", import.meta.url));
+      src = [readFileSync(new URL("./gekko-guard.ts", import.meta.url), "utf-8"),
+        ...readdirSync(guardDir).sort().map((file) => readFileSync(join(guardDir, file), "utf-8"))].join("\n");
+    } catch { /* el caso falla abajo */ }
     ok(/runtime\.counts\.blocked \+= 1/.test(src) && /runtime\.counts\[ev\.isError \? "error" : "ok"\] \+= 1/.test(src), "008-AC1: el guard incrementa los contadores de SESIÓN (bloqueo y fin de herramienta)");
   }
   ok(base.cards.map((c) => c.id).join() === "guard,scope,tecnicas,shells,kb,sesion,cambios", "008-AC1: sin ledger hay 7 cards en orden fijo");
@@ -1259,9 +1267,9 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
     rmSync(tmp, { recursive: true, force: true });
   }
 
-  // setup.sh completo sobre una copia en un repo temporal: la key del provider guardada (variable de
+  // setup.sh completo sobre una copia en un repo temporal: la key de provider guardada (variable de
   // shell, sin exportar) tiene que llegar al bloque que escribe la config de Pi. PATH propio sin
-  // curl ni herdr: no toca la red, no instala nada y no escribe fuera del directorio temporal.
+  // curl real ni herdr: no toca la red, no instala nada y no escribe fuera del directorio temporal.
   {
     const prev = cur; req("REQ-CFG-001");
     const root = join(import.meta.dirname, "..");
@@ -1269,7 +1277,7 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
     const bin = join(tmp, "bin"); mkdirSync(bin);
     for (const [n, out] of [["node", "v22.19.0"], ["npm", "x"], ["git", "x"], ["tmux", "tmux 3.4"], ["pi", "1.12.0"]]) { writeFileSync(join(bin, n), `#!/bin/sh\necho "${out}"\n`); chmodSync(join(bin, n), 0o755); }
     for (const n of ["python3", "dirname", "grep", "head", "sed", "mkdir", "cat", "chmod"]) symlinkSync(spawnSync("sh", ["-c", `command -v ${n}`]).stdout.toString().trim(), join(bin, n));
-    const run = (name: string, keyLine: string, input: string, seed = "", modelsSeed = "", url = "http://127.0.0.1:9/v1", model = "m-test") => {
+    const run = (name: string, providerLine: string, input: string | Buffer, seed = "", modelsSeed = "", url: string | Buffer = "http://127.0.0.1:9/v1", model = "m-test") => {
       const repo = join(tmp, name, "repo"), home = join(tmp, name, "home");
       mkdirSync(join(repo, "toolbox"), { recursive: true }); mkdirSync(join(repo, ".gekko-state")); mkdirSync(home);
       mkdirSync(join(repo, "tools"));
@@ -1277,18 +1285,21 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
       if (seed) { mkdirSync(join(home, ".pi", "agent"), { recursive: true }); writeFileSync(join(home, ".pi", "agent", "subagents.json"), seed); }
       if (modelsSeed) { mkdirSync(join(home, ".pi", "agent"), { recursive: true }); writeFileSync(join(home, ".pi", "agent", "models.json"), modelsSeed); }
       for (const f of ["setup.sh", "toolbox/models.json", "toolbox/scope.txt.example", "tools/setup_profile.py", "tools/setup_compat.py", "tools/setup-capabilities.json",
+        "tools/setup_onboarding.py", "tools/setup-pi-lock.json",
         ...["contract", "cut", "history", "io_safe", "postgres"].map((m) => `.claude/tools/findings_pkg/${m}.py`)]) {
         copyFileSync(join(root, f), join(repo, f));
       }
-      writeFileSync(join(repo, ".gekko-state", "env"), `export GEKKO_LLM_URL="${url}"\nexport GEKKO_LLM_KEY="k"\n${model ? `export GEKKO_MODEL="${model}"\n` : ""}${keyLine}`);
+      const envPrefix = Buffer.from('export GEKKO_LLM_URL="'), envSuffix = Buffer.from(`"\nexport GEKKO_LLM_KEY="k"\n${model ? `export GEKKO_MODEL="${model}"\n` : ""}${providerLine}`);
+      const envPath = join(repo, ".gekko-state", "env"), envBefore = Buffer.concat([envPrefix, Buffer.isBuffer(url) ? url : Buffer.from(url), envSuffix]);
+      writeFileSync(envPath, envBefore);
       const r = spawnSync("/bin/bash", [join(repo, "setup.sh")], { env: { PATH: bin, HOME: home }, input, encoding: "utf8" });
-      let target = "", providers: string[] = [], sub: any = {}, cw = 0, mt = 0, aliasCw = 0, aliasMt = 0, aliasEnforce: any = undefined, reserve = 0, provEnv = "", provIds: string[] = [], urlEnv = "", provKey = "";
+      let target = "", providers: string[] = [], sub: any = {}, cw = 0, mt = 0, aliasCw = 0, aliasMt = 0, aliasEnforce: any = undefined, reserve = 0, provEnv = "", providerIds: string[] = [], urlEnv = "", provKey = "";
       try {
         const al = JSON.parse(readFileSync(join(home, ".pi", "agent", "modealias.json"), "utf8")).aliases[0];
         target = al.target; aliasCw = al.contextWindow; aliasMt = al.maxTokens; aliasEnforce = al.enforceContextWindow;
         const mj = JSON.parse(readFileSync(join(home, ".pi", "agent", "models.json"), "utf8")).providers;
         providers = Object.keys(mj);
-        provIds = mj.provider.models.map((m: any) => m.id);
+        providerIds = mj.provider.models.map((m: any) => m.id);
         const fm = mj.provider.models.find((m: any) => m.id === "m-test"); cw = fm.contextWindow; mt = fm.maxTokens;
         sub = JSON.parse(readFileSync(join(home, ".pi", "agent", "subagents.json"), "utf8"));
         reserve = JSON.parse(readFileSync(join(home, ".pi", "agent", "settings.json"), "utf8")).compaction.reserveTokens;
@@ -1296,35 +1307,44 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
       try { provEnv = /^export GEKKO_PROVIDER="(.*)"$/m.exec(readFileSync(join(repo, ".gekko-state", "env"), "utf8"))?.[1] ?? ""; } catch {}
       try { provKey = /^export GEKKO_PROVIDER_KEY="(.*)"$/m.exec(readFileSync(join(repo, ".gekko-state", "env"), "utf8"))?.[1] ?? ""; } catch {}
       try { urlEnv = /^export GEKKO_LLM_URL="(.*)"$/m.exec(readFileSync(join(repo, ".gekko-state", "env"), "utf8"))?.[1] ?? ""; } catch {}
-      return { code: r.status, err: r.stderr + r.stdout, target, providers, sub, cw, mt, aliasCw, aliasMt, aliasEnforce, reserve, provEnv, provIds, urlEnv, provKey };
+      return { code: r.status, err: r.stderr + r.stdout, target, providers, sub, cw, mt, aliasCw, aliasMt, aliasEnforce, reserve, provEnv, providerIds, urlEnv, provKey,
+        envUnchanged: readFileSync(envPath).equals(envBefore) };
     };
     const pinned = (s: any) => s.maxConcurrent === 1 && s.maxConcurrentForeground === 1 && s.maxSubagentDepth === 0 && s.backgroundByDefault === false;
     const saved = run("a", `export GEKKO_PROVIDER_KEY="s"\n`, "n\n", `{"backgroundByDefault": true, "otro": 1}`);
-    ok(saved.code === 0 && saved.target === "provider/m-test" && saved.providers.includes("provider") && saved.provKey === "s", "setup.sh: con el modelo y la key del provider guardados, el alias sub-128k apunta a provider/<modelo> y existe el provider `provider`");
+    ok(saved.code === 0 && saved.target === "provider/m-test" && saved.providers.includes("provider") && saved.provKey === "s", "setup.sh: con el modelo y la key guardados, el alias apunta a provider/<modelo> y existe el provider público");
     ok(saved.cw === 262144 && saved.mt === 32768 && saved.aliasCw === 262144 && saved.aliasMt === 32768 && saved.aliasEnforce === false && saved.reserve === 32768 && saved.provEnv === "provider",
-      "setup.sh: el modelo elegido (GEKKO_MODEL) queda con contexto 256k, maxTokens 32k, y GEKKO_PROVIDER=provider para el launcher");
+      "setup.sh: provider + m-test por defecto (aunque el env guardado traiga otro modelo), con contexto 256k, maxTokens 32k, y GEKKO_PROVIDER=provider para el launcher");
     const none = run("b", "", "\n", "", "", "http://127.0.0.1:9/v1", "");
-    ok(none.code === 1 && none.providers.length === 0 && none.target === "", "setup.sh: sin GEKKO_MODEL aborta con código 1 y no escribe la config de Pi");
+    ok(none.code === 1 && none.providers.length === 0 && none.target === "", "setup.sh: sin GEKKO_MODEL aborta y no escribe la config de Pi");
     const fresh = run("c", "", "n\n");
-    ok(fresh.code === 0 && fresh.provKey === "k", "setup.sh: sin GEKKO_PROVIDER_KEY propia, el provider usa la misma key que GEKKO_LLM_KEY");
+    ok(fresh.code === 0 && fresh.provKey === "k", "setup.sh: sin clave propia del provider reutiliza GEKKO_LLM_KEY");
     req("REQ-CFG-002");
     ok(pinned(fresh.sub), "setup.sh: sin subagents.json previo lo deja de a uno, sin anidar y sólo en foreground");
     ok(pinned(saved.sub) && saved.sub.otro === 1, "setup.sh: pisa un backgroundByDefault true previo y conserva las claves ajenas");
     req("REQ-CFG-001");
     const userModels = JSON.stringify({ providers: { provider: { baseUrl: "http://x/v1", apiKey: "${GEKKO_PROVIDER_KEY}", api: "openai-completions", compat: {}, models: [{ id: "modelo-mio", contextWindow: 262144, maxTokens: 32768, reasoning: true, input: ["text"] }] } } });
     const seeded = run("d", `export GEKKO_PROVIDER_KEY="s"\n`, "n\n", "", userModels);
-    ok(seeded.code === 0 && seeded.provIds.includes("modelo-mio") && seeded.provIds.includes("m-test"), "setup.sh: conserva un modelo propio del usuario (modelo-mio) en provider y agrega los nuestros");
+    ok(seeded.code === 0 && seeded.providerIds.includes("modelo-mio") && seeded.providerIds.includes("m-test"), "setup.sh: conserva un modelo propio del usuario (modelo-mio) en provider y agrega los nuestros");
     // una URL pegada con CRLF o con espacios alrededor se limpia antes de validar y de guardar; el esquema y el /v1 se siguen exigiendo
     req("REQ-CFG-003");
     const key = `export GEKKO_PROVIDER_KEY="s"\n`;
     const padded = run("e", key, "n\n", "", "", " \thttps://127.0.0.1:9/v1 \r");
     ok(padded.code === 0 && padded.urlEnv === "https://127.0.0.1:9/v1", `setup.sh: una URL con espacio, tab y CR alrededor se acepta y se guarda limpia (${JSON.stringify(padded.urlEnv)})`);
     const scheme = run("f", key, "n\n", "", "", "ftp://127.0.0.1:9/v1 ");
-    ok(scheme.code === 1 && scheme.providers.length === 0 && /debe ser http\(s\)/.test(scheme.err)
+    ok(scheme.code === 1 && scheme.providers.length === 0 && /must be http\(s\)/.test(scheme.err)
       && !scheme.err.includes("ftp://"), "setup.sh: limpiar no acepta otro esquema y el error no reproduce la URL");
     const suffix = run("g", key, "n\n", "", "", "http://127.0.0.1:9/api\r");
     ok(suffix.code === 1 && suffix.providers.length === 0, "setup.sh: limpiar no acepta una URL sin /v1 al final");
+    writeFileSync(join(bin, "curl"), "#!/bin/sh\nprintf 000\nexit 7\n", { mode: 0o700 });
+    const broken = run("h", key, "n\n", "", "", Buffer.from("http://invalid.test\xc3:8080/v1", "latin1"));
+    ok(broken.code === 1 && !broken.providers.length && broken.envUnchanged && broken.err.includes("GEKKO_LLM_URL")
+      && !/invalid\.test|Traceback|probando Provider/.test(broken.err), "setup.sh: rechaza UTF-8 incompleto sin modificar el perfil ni revelar la URL");
+    const offline = run("i", key, "n\n");
+    ok(offline.code === 1 && !offline.providers.length && /could not connect/.test(offline.err)
+      && !offline.err.includes("000000"), "setup.sh: si curl escribe 000 y falla, rechazar el guardado deja el perfil intacto");
     req("REQ-CFG-004");
+    rmSync(join(bin, "curl"));
     const pi = join(bin, "pi");
     ok(saved.err.includes(pi) && saved.err.includes("1.12.0"), "095: muestra el ejecutable y la versión antes de escribir el perfil");
     for (const [name, command] of [
@@ -1340,6 +1360,72 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
       const verified = spawnSync("python3", ["-B", join(root, "tools", script)], { encoding: "utf8" });
       ok(verified.status === 0, `setup local: ${script} (${verified.stderr})`);
     }
+    req("REQ-CFG-007");
+    const doctorRepo = join(tmp, "doctor", "repo"), doctorHome = join(tmp, "doctor", "home"), doctorBin = join(tmp, "doctor", "bin");
+    const doctorCfg = join(doctorHome, ".pi", "agent"), doctorState = join(doctorRepo, ".gekko-state");
+    mkdirSync(join(doctorRepo, "tools"), { recursive: true }); mkdirSync(join(doctorRepo, "toolbox"), { recursive: true });
+    mkdirSync(doctorCfg, { recursive: true }); mkdirSync(doctorState, { recursive: true, mode: 0o700 }); mkdirSync(doctorBin, { recursive: true });
+    copyFileSync(join(root, "setup.sh"), join(doctorRepo, "setup.sh"));
+    copyFileSync(join(root, "tools", "setup_profile.py"), join(doctorRepo, "tools", "setup_profile.py"));
+    copyFileSync(join(root, "toolbox", "gekko-guard.ts"), join(doctorRepo, "toolbox", "gekko-guard.ts"));
+    cpSync(join(root, "toolbox", "guard"), join(doctorRepo, "toolbox", "guard"), { recursive: true });
+    writeFileSync(join(doctorCfg, "models.json"), '{"providers":{"primary":{"baseUrl":"http://127.0.0.1:9/v1","models":[]}}}\n');
+    writeFileSync(join(doctorCfg, "modealias.json"), '{"aliases":[{"id":"sub-128k"}]}\n');
+    writeFileSync(join(doctorCfg, "subagents.json"), '{"maxConcurrent":1,"maxConcurrentForeground":1,"maxSubagentDepth":0,"backgroundByDefault":false}\n');
+    const doctorEnv = join(doctorState, "pi-hitl.env");
+    writeFileSync(doctorEnv, 'export GEKKO_LLM_URL="http://127.0.0.1:9/v1"\nexport GEKKO_LLM_KEY="doctor-secret"\n');
+    chmodSync(doctorState, 0o700); chmodSync(doctorEnv, 0o600);
+    const real = (name: string) => spawnSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" }).stdout.trim();
+    for (const name of ["python3", "dirname", "env"]) symlinkSync(real(name), join(doctorBin, name));
+    const doctorTool = (name: string, body: string) => { writeFileSync(join(doctorBin, name), `#!/bin/sh\n${body}\n`); chmodSync(join(doctorBin, name), 0o755); };
+    doctorTool("git", '[ "$3" = config ] && echo .githooks'); doctorTool("npm", "echo npm"); doctorTool("pi", "echo 1.12.0"); doctorTool("tmux", "echo 'tmux 3.4'");
+    doctorTool("docker", 'case "$1 $2" in "info "*) exit 0;; "image inspect") [ "$3" = "gekko-toolbox:latest" ] && exit 0;; esac; exit 1');
+    doctorTool("go", 'echo "go version go1.26.0 linux/amd64"');
+    const doctorNode = (version: string, ts: string) => doctorTool("node", `[ "$1" = --version ] && { echo ${version}; exit; }; [ "$1" = -p ] && { echo ${ts}; exit; }`);
+    doctorNode("v22.19.0", "strip");
+    const doctorTree = (base: string) => {
+      const rows: string[] = [];
+      const walk = (rel: string) => {
+        const path = join(base, rel), info = lstatSync(path); rows.push(`${rel}:${info.mode & 0o777}:${info.isDirectory() ? "d" : info.isSymbolicLink() ? `l:${readlinkSync(path)}` : `f:${readFileSync(path).toString("hex")}`}`);
+        if (info.isDirectory()) for (const name of readdirSync(path).sort()) walk(join(rel, name));
+      };
+      walk(""); return rows.join("\n");
+    };
+    const doctorRun = (extra: Record<string, string> = {}) => spawnSync("/bin/bash", [join(doctorRepo, "setup.sh"), "--doctor"], {
+      env: { PATH: doctorBin, HOME: doctorHome, PI_CODING_AGENT_DIR: doctorCfg, GEKKO_WS_ROOT: doctorRepo, ...extra }, encoding: "utf8",
+    });
+    const beforeDoctor = doctorTree(doctorRepo), healthyDoctor = doctorRun(), afterDoctor = doctorTree(doctorRepo);
+    ok(healthyDoctor.status === 0 && /\[OK\]/.test(healthyDoctor.stdout) && healthyDoctor.stdout.includes("[OK] go >= 1.26 disponible") && !healthyDoctor.stdout.includes("doctor-secret") && beforeDoctor === afterDoctor,
+      "setup --doctor sano sale 0, informa OK (incluido go >= 1.26), no filtra secretos y deja el árbol byte-idéntico");
+    const noDockerBin = join(doctorState, "bin-nodocker");
+    mkdirSync(noDockerBin, { recursive: true });
+    for (const name of readdirSync(doctorBin)) if (name !== "docker") symlinkSync(join(doctorBin, name), join(noDockerBin, name));
+    const noDockerRes = doctorRun({ PATH: noDockerBin });
+    ok(noDockerRes.status === 1 && /\[FAIL\].*docker ausente/.test(noDockerRes.stdout),
+      "097 AC5: setup --doctor falla cerrado cuando docker está ausente de PATH");
+    writeFileSync(doctorEnv, 'export GEKKO_LLM_KEY=$(cat /tmp/doctor-secret-value)\n');
+    const injectedDoctor = doctorRun();
+    ok(injectedDoctor.status === 1 && /\[FAIL\]/.test(injectedDoctor.stdout) && /no se ejecuta shell/.test(injectedDoctor.stdout) && !injectedDoctor.stdout.includes("doctor-secret-value"),
+      "setup --doctor rehúsa sustitución de shell con remediación y sin filtrar el valor");
+    const safeEnv = join(doctorState, "safe.env"), linkedEnv = join(doctorState, "linked.env");
+    writeFileSync(safeEnv, 'export GEKKO_LLM_URL="http://127.0.0.1:9/v1"\nexport GEKKO_LLM_KEY="doctor-secret"\n'); symlinkSync(safeEnv, linkedEnv);
+    const linkedDoctor = doctorRun({ GEKKO_HITL_ENV: linkedEnv });
+    ok(linkedDoctor.status === 1 && /\[FAIL\].*inseguro/.test(linkedDoctor.stdout) && !linkedDoctor.stdout.includes("doctor-secret"),
+      "setup --doctor rehúsa pi-hitl.env enlazado sin filtrar secretos");
+    doctorNode("v22.18.0", "strip");
+    ok(doctorRun({ GEKKO_HITL_ENV: safeEnv }).status === 1, "setup --doctor bloquea Node anterior a 22.19");
+    doctorNode("v22.19.0", "false");
+    ok(doctorRun({ GEKKO_HITL_ENV: safeEnv }).status === 1, "setup --doctor bloquea Node sin TypeScript strip/transform");
+    doctorNode("v22.19.0", "strip");
+    writeFileSync(join(doctorCfg, "models.json"), '{"providers":{"primary":{"baseUrl":"$GEKKO_LLM_URL","models":[]}}}\n');
+    ok(doctorRun({ GEKKO_HITL_ENV: safeEnv }).status === 1, "setup --doctor bloquea baseUrl con $ en models.json");
+    req("REQ-CFG-005");
+    const easy = (cases: string) => spawnSync("python3", ["-B", join(root, "tools", "setup_onboarding_selftest.py"), cases], { encoding: "utf8" });
+    const extensions = easy("ExtensionTests");
+    ok(extensions.status === 0, `preparación opcional y verificación de extensiones (${extensions.stderr})`);
+    req("REQ-CFG-006");
+    const database = easy("DatabaseTests");
+    ok(database.status === 0, `preparación local de PostgreSQL (${database.stderr})`);
     rmSync(tmp, { recursive: true, force: true }); cur = prev;
   }
 
@@ -1428,7 +1514,7 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
       ok(buildPanelState(newRuntime(0), { workspace: "  acme  " }, 0).bar.workspace === "acme", "REQ-TUI-022: el nombre se recorta de espacios");
     }
     req("REQ-TUI-023");
-    const barState = (w: string | null) => buildPanelState(rtWs, { workspace: w, branch: "feature/spec-010-workspace", model: "m-test" }, 1000);
+    const barState = (w: string | null) => buildPanelState(rtWs, { workspace: w, branch: "feature/spec-010-workspace", model: "qwen3-coder-30b-a3b-q5" }, 1000);
     const bar = renderBar(barState(ws31), 80, false);
     ok(bar.includes(`ws ${ws31}`) && bar.includes("guard ON") && bar.includes("DEFAULT"), "a 80 columnas sin rail la barra lleva `ws <nombre>` completo junto a guard y modo");
     ok(!renderBar(barState(ws31), 80, true).includes("ws "), "con el rail visible la barra no repite el workspace");
@@ -1483,27 +1569,27 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
       const net = extractContainerNetIps([
         { dev: "lo", ip: 0x7f000001 },
         { dev: "eth0", ip: 0xac120002 },
-        { dev: "tun0", ip: 0x0a0a0e05 },
+        { dev: "tun0", ip: 0x0a280e05 },
       ]);
-      ok(net.toolboxIp === "172.18.0.2" && net.vpnIp === "10.10.14.5", "008-AC1: extractContainerNetIps separa IP interna de toolbox e IP de VPN");
+      ok(net.toolboxIp === "172.18.0.2" && net.vpnIp === "10.40.14.5", "008-AC1: extractContainerNetIps separa IP interna de toolbox e IP de VPN");
 
       const rtInd = newRuntime(0);
       rtInd.guard = { present: true, ok: true };
-      rtInd.scope = ["10.10.10.5", "10.10.10.6"];
+      rtInd.scope = ["10.40.10.5", "10.40.10.6"];
       rtInd.exec = { state: "lista", reason: "" };
       const stInd = buildPanelState(rtInd, {
         workspace: "demo", execMode: "toolbox", egressMode: "scope", egressCount: 2,
         prefs: { ...DEFAULT_APPEARANCE, theme: "Violeta", separator: "Puntos", sections: "Planas" },
-        indicators: { toolboxIp: "172.18.0.2", vpnIp: "10.10.14.5", vpnConfigured: true, socks5: "activo", socks5Port: 1080, pdf: "listo" },
+        indicators: { toolboxIp: "172.18.0.2", vpnIp: "10.40.14.5", vpnConfigured: true, socks5: "activo", socks5Port: 1080, pdf: "listo" },
       }, 2000);
       ok(parsePanelState(JSON.stringify(stInd)).ok, "008-AC1: PanelState con prefs e indicators valida en parsePanelState");
       const railIndRaw = renderRail(stInd, 46, 55, resolveTheme(stInd), { open: {}, cursor: "guard" }, 2000).lines;
       ok(railIndRaw[0].includes("\x1b[48;2;27;24;40m") && railIndRaw.some((l) => l.includes("\x1b[48;2;64;49;84m")), "008-AC9: el panel pinta fondo de superficie y resalte de cursor de la paleta elegida (pi-b)");
       const railInd = railIndRaw.map(plain);
       ok(railInd[0].startsWith("GEKKO  /  PANEL") && railInd[0].endsWith("F2"), "008-AC3: cabecera GEKKO / PANEL + F2 presente en rail");
-      ok(railInd.some((l) => l.includes("target") && l.includes("10.10.10.5 (+1)"))
+      ok(railInd.some((l) => l.includes("target") && l.includes("10.40.10.5 (+1)"))
         && railInd.some((l) => l.includes("ip toolbox") && l.includes("172.18.0.2"))
-        && railInd.some((l) => l.includes("ip vpn") && l.includes("10.10.14.5"))
+        && railInd.some((l) => l.includes("ip vpn") && l.includes("10.40.14.5"))
         && railInd.some((l) => l.includes("socks5") && l.includes("activo:1080"))
         && railInd.some((l) => l.includes("motor pdf") && l.includes("listo")),
         "008-AC3: los 5 indicadores nuevos (target, ip toolbox, ip vpn, socks5, motor pdf) se renderizan en el rail");
@@ -1550,11 +1636,11 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
       }
       // AGRESIVO con todas las técnicas tildadas: TÉCNICAS crece a 9 filas y, elegida, se tiene que ver en su caja.
       const rtAgg = newRuntime(0);
-      rtAgg.guard = { present: true, ok: true }; rtAgg.scope = ["198.51.100.12"]; rtAgg.exec = { state: "lista", reason: "" };
+      rtAgg.guard = { present: true, ok: true }; rtAgg.scope = ["10.42.159.10"]; rtAgg.exec = { state: "lista", reason: "" };
       requestMode(rtAgg.mode, "aggressive", () => true);
       for (const t of POLICY_TECHNIQUES) rtAgg.auth = toggleTechnique(rtAgg.auth, t.key, 1000, 60);
       const stAgg = buildPanelState(rtAgg, { workspace: "test-tui", execMode: "toolbox", egressMode: "scope", egressCount: 1, prefs: { ...DEFAULT_APPEARANCE },
-        indicators: { toolboxIp: "172.17.0.2", vpnIp: "192.0.2.117", vpnConfigured: true, socks5: "inactivo", socks5Port: 1080, pdf: "listo" } }, 1000);
+        indicators: { toolboxIp: "172.17.0.2", vpnIp: "10.40.17.217", vpnConfigured: true, socks5: "inactivo", socks5Port: 1080, pdf: "listo" } }, 1000);
       const agg = renderRail(stAgg, 40, 40, resolveTheme(stAgg), { open: {}, cursor: "tecnicas" }, 1000);
       const aggP = agg.lines.map(plain);
       ok(agg.lines.length <= 40 && agg.lines.every((l) => vlen(l) <= 40), "TUI-box: AGRESIVO a 40×40 no supera ancho ni alto");
@@ -1565,7 +1651,7 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
         && aggScope.some((l) => l.includes("▾ TÉCNICAS")) && POLICY_TECHNIQUES.every((t) => aggScope.some((l) => l.includes(`✓ ${t.key} · 1h`))),
         "TUI-box: AGRESIVO a 40×40 con el cursor en GUARD, GUARD, SCOPE y TÉCNICAS (con cada técnica) quedan abiertas");
       const aggFold = renderRail(stAgg, 40, 40, resolveTheme(stAgg), { open: { scope: false }, cursor: "tecnicas" }, 1000).lines.map(plain);
-      ok(aggFold.some((l) => l.includes("▸ SCOPE")) && !aggFold.some((l) => l.includes("198.51.100.12 ") && l.trim().startsWith("│ ·")), "TUI-box: una caja que el operador plegó no se reabre aunque sobre lugar");
+      ok(aggFold.some((l) => l.includes("▸ SCOPE")) && !aggFold.some((l) => l.includes("10.42.159.10 ") && l.trim().startsWith("│ ·")), "TUI-box: una caja que el operador plegó no se reabre aunque sobre lugar");
       const legacyPrefs = { ...DEFAULT_APPEARANCE } as Record<string, unknown>; delete legacyPrefs.sections;
       ok(validateAppearancePrefs(legacyPrefs)?.sections === "Cajas", "TUI-box: unas preferencias guardadas antes de Secciones validan y toman el valor por defecto (Cajas)");
       const narrow = renderRail(stBox, 12, 40, resolveTheme(stBox), { open: {} }, 2000).lines.map(plain);
@@ -1574,12 +1660,20 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
 
       const barS = renderShortcutsBar(stInd, 96, stInd.prefs);
       const bar80 = renderShortcutsBar(stInd, 80, stInd.prefs);
-      ok(barS.buttons.length === 4 && plain(barS.line).includes("F2 Panel") && plain(barS.line).includes("Alt+P Política") && plain(barS.line).includes("Alt+R Resumen") && plain(barS.line).includes("F3 Preferencias") && !plain(bar80.line).includes("…"),
-        "008-AC10: barra de atajos inferior dibuja los 4 botones clicables sin truncar a 80 cols");
+      const genericBar = renderShortcutsBar(buildPanelState(newRuntime(0), {}, 0), 96);
+      ok(genericBar.buttons.length === 4 && !plain(genericBar.line).includes("Alt+W"), "008-AC10: sin workspace se conservan los cuatro atajos");
+      ok([58, 70, 80, 86, 96].every(width => {
+        const bar = renderShortcutsBar(stInd, width);
+        const button = bar.buttons.find(b => b.action === "workspace");
+        const line = bar.line.replace(/\x1b\[[0-9;]*m/g, ""); // conservar la sangría al cotejar las coordenadas
+        return !!button && line.slice(button.x, button.end).startsWith("Alt+W") && !line.includes("…");
+      }), "008-AC10: Alt+W ocupa su propia zona clicable en la TUI con workspace");
+      ok(barS.buttons.length === 5 && plain(barS.line).includes("Alt+W Workspace") && plain(barS.line).includes("F2 Panel") && plain(barS.line).includes("Alt+P Política") && plain(barS.line).includes("Alt+R Resumen") && plain(barS.line).includes("F3 Preferencias") && !plain(bar80.line).includes("…"),
+        "008-AC10: barra inferior conserva todos los botones clicables sin truncar a 80 cols");
       // Migración retrocompatible de appearance.json de 6 claves a 9 claves
       const legacy6 = validateAppearancePrefs({ theme: "Claro", position: "Izquierda", width: "Estrecho", greeting: "Oculto", separator: "Puntos", footer: "Compacto" });
-      ok(!!legacy6 && legacy6.theme === "Claro" && legacy6.techniques === "Compacto" && legacy6.changes === "Colapsada" && legacy6.tmuxStatus === "Visible",
-        "008-AC1: validateAppearancePrefs migra archivos previos de 6 claves completando defaults");
+      ok(DEFAULT_APPEARANCE.tmuxStatus === "Oculta" && !!legacy6 && legacy6.theme === "Claro" && legacy6.techniques === "Compacto" && legacy6.changes === "Colapsada" && legacy6.tmuxStatus === "Oculta",
+        "008-AC1: DEFAULT_APPEARANCE oculta Barra tmux por defecto y validateAppearancePrefs migra archivos previos completando defaults");
       // Fase 1 + 2 + 3: barra de contexto en cabecera, pie sin truncar a 36 cols, densidad Compacto y ocultar CAMBIOS
       const rtCtx = newRuntime(0);
       rtCtx.guard = { present: true, ok: true };
@@ -1600,8 +1694,68 @@ export function runPanelSelftest(counts: Map<string, number> = new Map()): numbe
       const r36 = renderRail(stComp, 36, 39, resolveTheme(stComp), { open: {} }, 2000).lines.map(plain);
       ok(!r36[r36.length - 1].includes("…") && r36[r36.length - 1].includes("F3 Vista"), "008-AC10: el pie del panel a 36 cols no se trunca");
       const sum = renderSummaryOverlay(stInd, 74, 24, stInd.prefs).map(plain);
-      ok(sum.some((l) => l.includes("172.18.0.2")) && sum.some((l) => l.includes("10.10.14.5")) && sum.some((l) => l.includes("activo:1080")) && sum.some((l) => l.includes("listo")),
+      ok(sum.some((l) => l.includes("172.18.0.2")) && sum.some((l) => l.includes("10.40.14.5")) && sum.some((l) => l.includes("activo:1080")) && sum.some((l) => l.includes("listo")),
         "008-AC3: overlay de Resumen incluye todos los indicadores operativos");
+      req("REQ-TUI-034");
+      {
+        const { language: _omit, ...older } = DEFAULT_APPEARANCE;
+        ok(validateAppearancePrefs(older)?.language === "English" && validateAppearancePrefs({ ...older, language: "Français" }) === null,
+          "102-AC1: Lite defaults a missing language key to English and rejects an unknown language");
+        const draw = () => ({
+          prefs: renderPreferencesOverlay(DEFAULT_APPEARANCE, DEFAULT_APPEARANCE, { selected: 0, query: "", searching: false, reviewing: false }, 74, 24, true).lines.map(plain),
+          rail: renderRail(stInd, 40, 60, resolveTheme(stInd), { open: {} }, 2000).lines.map(plain),
+          state: JSON.stringify(buildPanelState(newRuntime(0), {}, 0)),
+        });
+        const before = language(), es = draw();
+        const i18nTmp = mkdtempSync(join(tmpdir(), "gekko-i18n-catalog-"));
+        const panelDir = fileURLToPath(new URL("./panel/", import.meta.url));
+        const defaultLanguage = spawnSync(process.execPath, ["--no-warnings", "--experimental-strip-types", "--input-type=module", "-e",
+          `import {language} from ${JSON.stringify(pathToFileURL(join(panelDir, "i18n.ts")).href)}; console.log(language());`], { encoding: "utf8" }).stdout.trim();
+        ok(defaultLanguage === "English", "102-AC1: a fresh Lite process starts in English");
+        const catalogRun = (kind: "missing" | "broken"): string => {
+          const dir = join(i18nTmp, kind); mkdirSync(dir);
+          for (const name of ["i18n.ts", "en-panel.json", "en-guard.json", "en-workspace.json", "appearance-schema.ts"]) {
+            const source = join(panelDir, name); if (existsSync(source)) copyFileSync(source, join(dir, name));
+          }
+          if (kind === "missing") unlinkSync(join(dir, "en-workspace.json"));
+          else writeFileSync(join(dir, "en-workspace.json"), "{");
+          const script = `import {setLanguage,t} from ${JSON.stringify(pathToFileURL(join(dir, "i18n.ts")).href)}; setLanguage("English"); console.log(t("lista"));`;
+          return spawnSync(process.execPath, ["--no-warnings", "--experimental-strip-types", "--input-type=module", "-e", script], { encoding: "utf8" }).stdout.trim();
+        };
+        try {
+          setLanguage("English");
+          const en = draw();
+          ok(en.prefs.some((l) => l.includes("Appearance preferences")) && !en.prefs.some((l) => l.includes("Preferencias")) && en.prefs.length === es.prefs.length,
+            "102-AC2: Preferencias se dibuja en inglés con las mismas filas");
+          ok(en.rail.length === es.rail.length && en.rail.some((l) => l.includes("GUARD")) && en.rail.join() !== es.rail.join() && en.state === es.state,
+            "102-AC3: el panel cambia de idioma con las mismas filas y el estado publicado es idéntico");
+          ok(t("{n} cambios", { n: "{n} cambios" }) === "{n} cambios changes" && t("texto ajeno") === "texto ajeno",
+            "102-AC4: un valor insertado no se traduce ni se expande; un texto sin catálogo queda igual");
+          ok(catalogRun("missing") === "lista" && catalogRun("broken") === "lista",
+            "102-AC9: un catálogo esperado ausente o dañado descarta todos los catálogos y deja español");
+          const appearance = join(i18nTmp, "appearance.json"), savedAppearance = process.env.GEKKO_APPEARANCE_FILE;
+          try {
+            process.env.GEKKO_APPEARANCE_FILE = appearance;
+            writeFileSync(appearance, JSON.stringify({ language: "English" })); setLanguage("English"); loadLanguage();
+            const incomplete = language();
+            writeFileSync(appearance, JSON.stringify({ ...DEFAULT_APPEARANCE, language: "English" }) + " ".repeat(1100)); setLanguage("English"); loadLanguage();
+            ok(incomplete === "English" && language() === "English", "102-AC1/AC9: an incomplete or oversized appearance file keeps the English default");
+          } finally {
+            if (savedAppearance === undefined) delete process.env.GEKKO_APPEARANCE_FILE; else process.env.GEKKO_APPEARANCE_FILE = savedAppearance;
+          }
+          setLanguage("English");
+          const dataRt = newRuntime(0); dataRt.guard = { present: true, ok: true }; dataRt.scope = ["lista", "salida", "inactivo"];
+          const dataRail = renderRail(buildPanelState(dataRt, {}, 2000), 48, 60, {}, { open: {} }, 2000).lines.map(plain).join("\n");
+          const emptyRail = renderRail(buildPanelState(newRuntime(0), { indicators: {} }, 2000), 48, 60, {}, { open: {} }, 2000).lines.map(plain).join("\n");
+          ok(["lista", "salida", "inactivo"].every((value) => dataRail.includes(`· ${value}`)) && emptyRail.includes("fail-closed (empty)") && emptyRail.includes("no target"),
+            "102-AC3/AC4: datos de SCOPE quedan literales y su fila fija sí se traduce");
+          ok(t(" También se detiene {name}, su red: la VPN se cae.", { name: "net" }).includes("will be stopped")
+            && t("{why}.\nSe detiene {name} ({id}): mueren tus shells y el puente SOCKS5 del operador.{network}{mode}\n¿Continuar?", { why: "x", name: "tb", id: "id", network: "", mode: "" }).includes("will die")
+            && t("El contenedor {name} ({id}) ya está detenido: no se detiene nada.", { name: "tb", id: "id" }).includes("is already stopped"),
+          "102-AC3: las confirmaciones inglesas distinguen futuro de estado ya detenido");
+        } finally { setLanguage(before); rmSync(i18nTmp, { recursive: true, force: true }); }
+      }
+      req("REQ-TUI-033");
       const prefOv = renderPreferencesOverlay(DEFAULT_APPEARANCE, { ...DEFAULT_APPEARANCE, theme: "Claro" }, { selected: 0, query: "", searching: false, reviewing: false }, 74, 24, true, false);
       ok(prefOv.lines.map(plain).some((l) => l.includes("Preferencias de apariencia") && l.includes("1 cambio")) && prefOv.hits.length > 0 && filterAppearanceFields("tema").join() === "theme",
         "008-AC9: overlay de Preferencias muestra cambios pendientes, filtro y zonas clicables");
@@ -2117,10 +2271,10 @@ function egress052PanelCases(req: (id: string) => void, ok: (c: boolean, m: stri
 
   const ecPlain = execConfirmLines({ action: "to-toolbox", workspace: "acme", container: "gekko-tb-acme", realDir: "/work/acme", dirIsSymlink: false, vpn: false, plan: "create", hostShells: 0 });
   const ecInetVpn = execConfirmLines({ action: "to-toolbox", workspace: "acme", container: "gekko-tb-acme", realDir: "/work/acme", dirIsSymlink: false, vpn: true, plan: "create", hostShells: 0, egress: "internet" });
-  const ecSavedVpn = execConfirmLines({ action: "to-toolbox", workspace: "acme", container: "gekko-tb-acme", realDir: "/work/acme", dirIsSymlink: false, vpn: true, vpnLabel: "lab.ovpn", plan: "create", hostShells: 0 });
+  const ecSavedVpn = execConfirmLines({ action: "to-toolbox", workspace: "acme", container: "gekko-tb-acme", realDir: "/work/acme", dirIsSymlink: false, vpn: true, vpnLabel: "htb.ovpn", plan: "create", hostShells: 0 });
   const ecInetOk = execConfirmLines({ action: "to-toolbox", workspace: "acme", container: "gekko-tb-acme", realDir: "/work/acme", dirIsSymlink: false, vpn: false, plan: "create", hostShells: 0, egress: "internet" });
   ok(ecPlain.canConfirm === true && !ecPlain.lines.join("\n").includes("salida"), "052-AC1: execConfirmLines sin egress es idéntico al de antes");
-  ok(ecSavedVpn.canConfirm === true && /sí \(lab\.ovpn\)/.test(ecSavedVpn.lines.join("\n")), "053-AC7: execConfirmLines muestra el nombre del .ovpn guardado del workspace");
+  ok(ecSavedVpn.canConfirm === true && /sí \(htb\.ovpn\)/.test(ecSavedVpn.lines.join("\n")), "053-AC7: execConfirmLines muestra el nombre del .ovpn guardado del workspace");
   ok(ecInetOk.canConfirm === true && /salida\s+internet/.test(ecInetOk.lines.join("\n")), "052-AC9: execConfirmLines con egress=internet muestra la salida");
   ok(ecInetVpn.canConfirm === false && /GEKKO_OVPN/.test(ecInetVpn.lines.join("\n")), "052-AC3: execConfirmLines bloquea `s` si el workspace tiene salida internet y GEKKO_OVPN está definida");
 

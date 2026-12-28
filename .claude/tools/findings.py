@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Gekko findings ledger — the auditable spine linking every finding to its evidence.
 
-One JSONL per engagement (engagements/<eng>/findings.jsonl, which is gitignored —
-live loot never leaves the repo). Optional cvss_vector (CVSS 3.1 or 4.0 Base, derives cvss)
-and cvss_justification live on the row; operator comments live apart, in .gekko-web/ beside it. Each line is one finding:
+Local PostgreSQL per workspace, with an auditable history, is the only active write path:
+writes without PostgreSQL fail closed with `postgresql_required` (activation/migration at the
+092 workspace creation or from Reportes). engagements/<eng>/findings.jsonl (gitignored — live
+loot never leaves the repo) is only a legacy read/migration source. Optional cvss_vector (CVSS 3.1 or 4.0 Base, derives cvss)
+and cvss_justification live on the row; operator comments live apart, in .gekko-web/ beside it. Each row is one finding:
 
   id        auto   F-0001
   title     str    one line
@@ -36,10 +38,6 @@ The report is a *projection* of this file (`render`), not a hand-assembled doc �
 that is what makes "every finding traceable to a command/artifact" mechanical
 instead of a promise. finding-analyzer/exploit-developer `add` hypotheses;
 finding-verifier's verdict drives `set`; report-writer `render`s the confirmed.
-
-# ponytail: `set` rewrites a line in place instead of event-sourcing status
-# changes — status history isn't worth an append log. Upgrade to an event model
-# only if an engagement ever needs a full audit trail of who flipped what, when.
 """
 from __future__ import annotations
 import argparse, base64, binascii, contextlib, errno, fcntl, hashlib, json, math, os, re, secrets, stat, struct, sys, time, unicodedata, zlib
@@ -74,12 +72,13 @@ from findings_pkg.ledger import (
     REMEDIATION_TERMS, SEVERITIES, STATUSES, TECHNIQUE_MAX, TECHNIQUE_RE, TEXT_FIELDS,
     _CVSS_BANDS, _CVSS_WEIGHTS, _QUOTE_WS, _default_acl, _finite_float, _items, _load,
     _locked, _next_id, _now, _optional_fields, _quote_confirm_check, _reject_constant,
-    _resolve_field_files, _save, _scan, _scan_bytes, cmd_add, cmd_counts, cmd_history, cmd_list, cmd_recover_effects, cmd_set, cvss31,
+    _read_screenshot_file, _prepare_cli_screenshots, _resolve_field_files, _save, _scan, _scan_bytes, cmd_add, cmd_counts, cmd_history, cmd_list, cmd_recover_effects, cmd_set, cvss31,
     cvss_base, cvss_check, derived_from_check, fingerprint, read_field_file, roundup, set_fields,
     set_row, validate_derived_from, validate_field, validate_references,
     validate_remediation_term, validate_technique,
 )
 from findings_pkg.media import (
+    attach_row_images,
     COMMENTS_MAX_BYTES, COMMENT_CHANNELS, COMMENT_ID, COMMENT_MAX_BYTES, Entry,
     GALLERY_INDEX_MAX_BYTES, Gallery, PIE_MAX, _ALTA_KEYS, _BAJA_KEYS, _BAJA_OPTIONAL,
     _GALLERY_TIME, _append_index, _apply_comment_event, _check_channel, _comment_append,
@@ -94,14 +93,13 @@ from findings_pkg.branding import (
     ACCENTS, ACCENT_PROPIO, BRAND_DIR, BRAND_FILE_MAX, BUILTIN, CHOICE_MAX, CHOICE_PARTS, COLOR_RE,
     CLIENT_LOGO_PARTS, DEFAULT_TEMPLATE, DOC, DRAFT_FIELDS, DRAFT_FIELD_MAX, DRAFT_KEYS,
     DRAFT_MAX_BYTES, DRAFT_MAX_KEYS, EXTRA_MAX, MARCAS_MAX, MARCA_ID, Marca, ONE_LINE,
-    PALETAS, PAPELES, Plantilla, POSICIONES, REPORT_IMAGES_MAX_BYTES, RUNNING_DEFAULT, SIZE_DEFAULT, TABLE_MAX_COLS,
+    PAPELES, Plantilla, POSICIONES, REPORT_IMAGES_MAX_BYTES, RUNNING_DEFAULT, SIZE_DEFAULT, TABLE_MAX_COLS,
     TABLE_MAX_ROWS, TAMANOS, TEMAS, TEMPLATES_DIR, TEMPLATES_MAX, TEMPLATE_MAX_BYTES,
     USER_TEMPLATES_DIR, _COMMON_DRAFT, _CUSTOM_KEY, _EXTRA_FINDING_FIELDS,
     _FINDING_FIELDS, _LABEL_PUNCT, _MARCA_FILE, _PROSE, _SEV, _SLUG, _TEMPLATE_FIELDS,
     _brand_fields, _template_error, _template_map, _unique_object, brand_file_sha,
     brand_root, draft_object, draft_template, effective_brand, has_tables, is_dark_template,
-    library_count, lists_captures, load_brands, load_templates, loc, parse_editorial_table, pin_template,
-    repo_names, save_template, template_bytes, template_mtime,
+    lists_captures, load_brands, load_templates, loc, parse_editorial_table, pin_template,
     pinned_path, read_pinned, PINNED_DIR, PIN_KEY, read_brand_choice,
     read_client_logo, save_brand, save_brand_choice, save_client_logo, section_keys,
     section_order, uses_grid_card, uses_markdown, validate_brand, validate_draft, validate_template,
@@ -124,6 +122,12 @@ def _add_optional_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--technique", help="kb/techniques/ entry name (no .md) of how this finding was found or exploited; replaces any previous one")
     parser.add_argument("--reference", action="append", help="repeatable external reference (URL or citation, max 20); in `set`, replaces the previous list")
     parser.add_argument("--remediation-term", choices=REMEDIATION_TERMS, help="remediation horizon: short, medium or long")
+
+
+def _add_screenshot_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--screenshot", action="append", help="repeatable (1..4): workspace-relative PNG/JPEG to attach to the row (e.g. from evidence_shot.py)")
+    parser.add_argument("--screenshot-caption", action="append", help="repeatable caption, one per --screenshot (one line, <= 200 chars)")
+    parser.add_argument("--screenshot-caption-file", action="append", help="repeatable: read one caption per --screenshot from this workspace file")
 
 
 def load_selftest() -> None:
@@ -164,7 +168,10 @@ def main() -> None:
             operation.add_argument("--workspace", required=action != "status")
         if action in ("check", "activate"):
             operation.add_argument("--provenance", help="private source-bound provenance manifest")
+        if action == "check":
+            operation.add_argument("--review", action="store_true", help="bind a preview to this installation and source")
         if action == "activate":
+            operation.add_argument("--review", help="opaque reference returned by check --review")
             operation.add_argument("--source", required=True, help="source token returned by migration check")
         if action == "backup":
             operation.add_argument("--destination", required=True, help="new private backup directory")
@@ -189,6 +196,7 @@ def main() -> None:
     a.add_argument("--repro", action="append", help="repeatable; one step per flag")
     a.add_argument("--kb", action="append", help="repeatable; related kb slug")
     _add_optional_flags(a)
+    _add_screenshot_flags(a)
 
     s = sub.add_parser("set", help="update status/artifact of a finding")
     s.add_argument("--request-id", help="reuse the same PostgreSQL request key only for a retry")
@@ -206,6 +214,7 @@ def main() -> None:
     s.add_argument("--quote-file", help="read --quote from this workspace file; keeps shell metacharacters off the command line so the guard passes it (spec 044)")
     s.add_argument("--corroboration-file", help="read --corroboration from this workspace file (spec 044)")
     _add_optional_flags(s)
+    _add_screenshot_flags(s)
 
     l = sub.add_parser("list", help="one line per finding")
     l.set_defaults(fn=cmd_list)

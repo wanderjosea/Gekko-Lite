@@ -16,15 +16,77 @@ from unittest import mock
 from urllib.parse import urlencode
 
 import findings_web
+from findings_pkg import cut, io_safe
 from findings import STATUSES, fingerprint, set_row
 from findings_web import respond
 from findings_web_pkg.chrome import CSS, ago
-from findings_web_pkg.core import Ctx, HERE, MAX_BODY, editable_reason, read_ledger, valid_name
+from findings_web_pkg.core import Ctx, HERE, MAX_BODY, editable_reason, read_ledger, ticket, valid_name
 
 from .acceptance import selftest_versioned_matrix
-from .markup import strip_page_js, tiles_of
-from .support import HOSTILE, make_workspace, run_node, state_body, view
+from .markup import form_with, strip_page_js, tiles_of
+from .support import HOSTILE, make_workspace, run_node, state_body, tree_digest, view
 
+
+
+def check_migration(ok, ctx: Ctx) -> None:
+    route = "/w/first/migrar"
+    directory = ctx.root / "engagements" / "first"
+    state = ctx.root / cut.STATE
+    cut._write_state(state / "findings-installation.json", {"id": "a" * 32, "root": cut._root_key(ctx.root)})
+    cut._write_state(state / "findings-generation.json", {"state": "ready", "generation": "b" * 32,
+                                                        "capabilities": cut.capabilities("postgresql")})
+    (state / ".s.PGSQL.5432").touch()
+    with mock.patch.object(cut, "store") as store, mock.patch.object(cut, "activate") as activate:
+        store.return_value.config.socket_dir = str(state)
+        store.return_value.import_receipt.return_value = None
+        before = tree_digest(ctx.root)
+        review = view(ctx, route)
+        cancel = view(ctx, "/")
+        form = form_with(review[2], route)
+        ok("REQ-RPT-001", review[0] == cancel[0] == 200 and "Sin registro previo" in review[2]
+           and "first" in review[2] and 'href="/">Cancelar</a>' in review[2]
+           and 'http-equiv="refresh"' not in review[2] and "script-src" not in review[1]["content-security-policy"]
+           and form and form["buttons"] == [("confirmar", "migrar")] and tree_digest(ctx.root) == before and not activate.called,
+           "a keyboard-accessible migration review and cancellation do not start the cut or reload the review")
+        (directory / cut.LEDGER).touch()
+        empty = view(ctx, route)
+        ok("REQ-RPT-001", "Archivo JSONL previo" in empty[2] and "copia privada" in empty[2]
+           and "Registros a importar · <strong>0</strong>" in empty[2] and "Sin registro previo" not in empty[2]
+           and view(ctx, "/w/unknown/migrar")[0] == 404 and not activate.called,
+           "an empty file needs its own review and private copy, unknown workspace is not a review")
+        fields = {**form_with(empty[2], route)["fields"], "confirmar": "migrar"}
+        headers = {"Origin": f"http://127.0.0.1:{ctx.port}", "Content-Type": "application/x-www-form-urlencoded"}
+        encoded = urlencode(fields).encode()
+        before = tree_digest(ctx.root)
+
+        def submit(body=encoded, path=route, **extra):
+            return view(ctx, path, method="POST", extra={**headers, **extra}, body=body)
+
+        bad = [urlencode({k: v for k, v in fields.items() if k != missing}).encode() for missing in fields]
+        bad += [encoded + b"&" + urlencode({k: v}).encode() for k, v in fields.items()]
+        bad += [encoded + b"&bad=x", encoded.replace(b"confirmar=migrar", b"confirmar=no"), b"ficha=%ff"]
+        other = urlencode({**fields, "ficha": ticket(ctx, "editar", "first", fields["revision"])}).encode()
+        ok("REQ-RPT-008", all(submit(body)[0] == 400 for body in bad)
+           and submit(other)[0] == submit(path="/w/second/migrar")[0] == 403
+           and submit(**{"Content-Type": "text/plain"})[0] == 415
+           and not activate.called and tree_digest(ctx.root) == before,
+           "migration requires the exact fields, a positive submit button and a ticket for this operation and space")
+        activate.side_effect = io_safe.Refusal("source_changed", "/private/TEXT-FROM-LEDGER")
+        stale = submit()
+        ok("REQ-RPT-008", stale[0] == 409 and "Volver a revisar" in stale[2]
+           and not any(text in stale[2] for text in ("/private", "TEXT-FROM-LEDGER", fields["revision"], fields["ficha"]))
+           and tree_digest(ctx.root) == before, "stale migration is recoverable with no output or private paths in the error")
+        activate.side_effect = None
+        activate.return_value = {"state": "active"}
+        answer = submit()
+        ok("REQ-RPT-008", answer[0] == 303 and answer[1]["location"] == "/"
+           and activate.call_args == mock.call(ctx.root, "first", None, review=fields["revision"]),
+           "only an explicit same-origin confirmation submits the signed review and redirects to the index")
+        (directory / cut.LEDGER).write_text('{"id": "X", "title": "CANARY-MIGRATION"}\n{')
+        invalid = view(ctx, route)
+        ok("REQ-RPT-008", invalid[0] == 409 and "CANARY-MIGRATION" not in invalid[2]
+           and not form_with(invalid[2], route) and not (directory / cut.CUT).exists(),
+           "invalid JSONL creates no journal or confirmation form and does not echo the source")
 
 
 def check_legacy_readonly(ok, tmp: Path) -> None:
@@ -431,6 +493,34 @@ def selftest_state(ok, tmp: Path) -> None:
     ok("REQ-RPT-001", tiles_of(beta_row) == {"Críticos": "0", "Altos": "0", "Por validar": "0", "Confirmados": "0/0"}
        and "Último cambio" in body and '<time title="—">—</time>' in beta_row,
        "workspace without findings.jsonl appears as a row with authorized zero counts and no date")
+    pending_root = tmp / "migration-index"
+    for name in ("first", "second"):
+        make_workspace(pending_root, name)
+    (pending_root / cut.STATE).mkdir()
+    (pending_root / cut.STATE / "findings-installation.json").touch()
+    pending_ctx = Ctx(pending_root, 4999, True)
+    with mock.patch.object(cut, "status", side_effect=[{"state": "ready"}, {"state": "unavailable"}]) as status_pg:
+        waiting = view(pending_ctx, "/")[2]
+        offline = view(pending_ctx, "/")[2]
+    ok("REQ-RPT-001", status_pg.call_count == 2 and waiting.count("migración del espacio pendiente") == 2
+       and set(tiles_of(waiting).values()) == {"—"} and "<progress" not in waiting
+       and "0 hallazgos por validar" not in offline and offline.count("PostgreSQL inaccesible") == 2,
+       "one fresh installation check per request, no invented counts when pending or offline")
+    marker = pending_root / cut.STATE / "findings-installation.json"
+    marker.write_text('{"connection": {"password_env": "GEKKO_TEST_PG_KEY"}}')
+    marker.chmod(0o600)
+    with mock.patch.object(cut, "status", return_value={"state": "unavailable"}):
+        keyless = view(pending_ctx, "/")[2]
+        with mock.patch.dict(os.environ, {"GEKKO_TEST_PG_KEY": "x"}):
+            keyed = view(pending_ctx, "/")[2]
+    marker.write_text("")
+    ok("REQ-RPT-114", keyless.count("Falta la clave de PostgreSQL") == 2 and "PostgreSQL inaccesible" not in keyless
+       and keyed.count("PostgreSQL inaccesible") == 2 and "Falta la clave" not in keyed,
+       "an index without the operational key names the missing key; with it, an outage stays an outage")
+    ok("REQ-RPT-001", waiting.count(">Migrar ahora</a>") == 2 and 'href="/w/first/migrar"' in waiting
+       and 'aria-label="Migrar ahora · first"' in waiting and "Migrar ahora" not in offline + body,
+       "only eligible workspaces get individually named migration actions")
+    check_migration(ok, pending_ctx)
     found = view(ctx1, "/", "q=ALP")
     make_workspace(tmp / "rp", "pend", [{"id": "F-1", "title": "t", "severity": "high", "status": "needs_validation"}])
     make_workspace(tmp / "rp", "calm", [{"id": "F-1", "title": "t", "severity": "high", "status": "hypothesis"}])

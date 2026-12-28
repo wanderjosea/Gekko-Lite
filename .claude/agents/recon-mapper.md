@@ -7,7 +7,7 @@ description: >-
   matches BEFORE exploitation begins. Invoke after initial recon or when the
   user says "map the surface", "what do we have", or "enumerate before attacking".
 tools: Read, Grep, Glob, Bash
-model: claude-haiku-4-5
+model: haiku
 color: cyan
 ---
 
@@ -28,7 +28,8 @@ attack surface map. You MAP — you do not attack, exploit, or connect to target
 
 ## Output contract — structured JSON
 
-Return ONLY a single JSON object. No prose outside the JSON block.
+Return ONLY a single JSON object. No prose outside the JSON block. The values
+below are illustrative: fill each field from the recon data.
 
 ```json
 {

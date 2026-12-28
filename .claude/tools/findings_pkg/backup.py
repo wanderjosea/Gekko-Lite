@@ -276,7 +276,12 @@ def restore(root: Path, name: str, archive: Path) -> dict:
         current = cut._read_state(journal)
         aggregate = cut._read_state(generation)
         if current is None:
-            if aggregate is not None or cut._kind(live) != "absent":
+            # Initial setup now publishes a generation before the first workspace.
+            if aggregate is not None and (aggregate.get("empty_installation") != repo.install_id
+                                          or aggregate.get("capabilities") != cut.capabilities("postgresql")
+                                          or cut.compatibility_metadata(root)["state"] != "ready"):
+                _fail("destination_occupied")
+            if cut._kind(live) != "absent":
                 _fail("destination_occupied")
             _check_new_workspace(space, private)
             current = {"id": secrets.token_hex(16), "source": digest, "restore": True}

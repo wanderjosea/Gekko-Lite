@@ -1,11 +1,28 @@
 #!/usr/bin/env bash
 # Pruebas de proceso (P) de la spec 010: el lanzador exige y aplica un workspace. Usa un `pi` falso (vuelca
 # entorno, argv, cwd y prompt) y tmux en sockets propios: nunca toca tu servidor tmux, tu config de Pi ni la red.
-# Uso:  bash tools/ws-test.sh
+# Uso:  bash tools/ws-test.sh [parte]   (sin parte: todas, en paralelo)
 # Sale 0 solo si todo pasa; una línea FAIL por check fallido y "N passed, M failed" al final.
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-command -v tmux >/dev/null && command -v node >/dev/null && command -v python3 >/dev/null || { echo "ws-test: faltan tmux, node y/o python3" >&2; exit 2; }
+PYTHON_REAL="$(command -v python3)"
+command -v tmux >/dev/null && command -v node >/dev/null && command -v python3 >/dev/null && command -v flock >/dev/null || { echo "ws-test: faltan tmux, node, python3 y/o flock" >&2; exit 2; }
+
+# Cada parte usa su propio directorio, tmux y dobles: sin argumento corren todas a la vez y se suman.
+PARTS="inicio reportes menu espejo toolbox salida red"
+PART="${1:-}"
+if [ -z "$PART" ]; then
+  O="$(mktemp -d)"; trap 'rm -rf "$O"' EXIT
+  for p in $PARTS; do bash "${BASH_SOURCE[0]}" "$p" > "$O/$p" 2>&1 & done
+  wait
+  for p in $PARTS; do
+    grep -v '^[0-9]* passed, [0-9]* failed$' "$O/$p" | sed "s/^/[$p] /"
+    grep -q '^[0-9]* passed, [0-9]* failed$' "$O/$p" || echo "0 passed, 1 failed" >> "$O/$p"   # una parte que no llegó al final es un fallo
+  done
+  cat "$O"/* | awk '/^[0-9]+ passed, [0-9]+ failed$/ { p += $1; f += $3 } END { print p " passed, " f " failed"; exit f > 0 }'
+  exit
+fi
+case " $PARTS " in *" $PART "*) ;; *) echo "ws-test: parte desconocida: $PART (hay: $PARTS)" >&2; exit 2 ;; esac
 
 W="$(realpath -- "$(mktemp -d)")"
 export GEKKO_JSONL_FIXTURE_ROOT="$W"
@@ -32,22 +49,53 @@ chmod 700 "$W/tmux"
 : > "$W/empty.env"
 export GEKKO_WS_ROOT="$W" TMUX_TMPDIR="$W/tmux" GEKKO_TMUX_DIR="$W/sockets"
 export PI_CODING_AGENT_DIR="$W/cfg" GEKKO_HITL_ENV="$W/empty.env" GEKKO_CRED_ENV="$W/empty.env"
-export GEKKO_LLM_URL="http://192.0.2.1:8080/v1" GEKKO_LLM_KEY="dummy" GEKKO_MODEL="m-test" GEKKO_SIDEBAR=0
+export GEKKO_LLM_URL="http://192.0.2.1:8080/v1" GEKKO_LLM_KEY="dummy" GEKKO_SIDEBAR=0
 export PATH="$W/bin:$PATH"
 export GEKKO_REPORT=0   # los casos de spec 010 no levantan módulos; los de spec 012 lo piden por lanzamiento
+export FAKE_PI_CATALOG="primary/model-a"
+export FAKE_PI_READY_PROVIDERS="primary"
 RUN="$W/pi-run"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/docker-calls"\nexit 1\n' "$W" > "$W/bin/docker"
+chmod +x "$W/bin/docker"
 
 # pi falso: la ruta del volcado va incrustada (el servidor tmux no hereda variables de este shell).
 cat > "$W/bin/pi" <<EOF
 #!/bin/sh
 [ "\$1" = "--version" ] && { echo "0.0.0"; exit 0; }
+if [ "\$1" = "auth" ] && [ "\$2" = "check" ]; then
+  provider=""
+  while [ "\$#" -gt 0 ]; do [ "\$1" = "--provider" ] && { shift; provider="\$1"; }; shift; done
+  if printf '%s\n' "\${FAKE_PI_READY_PROVIDERS:-}" | tr ' ' '\n' | grep -Fxq "\$provider"; then
+    printf '{"status":"ready","provider":"%s","authType":"api_key"}\n' "\$provider"; exit 0
+  fi
+  if printf '%s\n' "\${FAKE_PI_CATALOG:-}" | tr ' ' '\n' | grep -q "^\$provider/"; then reason=credentials_not_configured; else reason=provider_not_found; fi
+  printf '{"status":"not_ready","provider":"%s","reason":"%s"}\n' "\$provider" "\$reason"; exit 1
+fi
+if [ "\$1" = "--list-models" ]; then
+  /bin/pwd -P >/dev/null 2>&1 || exit 1   # como Pi: sin carpeta actual no arranca
+  search="\${2:-}"
+  printf 'list\n' >> "$RUN/list-calls"
+  printf 'provider  model  context  max-out  thinking  images\n'
+  for item in \${FAKE_PI_CATALOG:-}; do
+    p=\${item%%/*}; m=\${item#*/}
+    [ "\$p" = modealias ] || printf '%s\n' "\${FAKE_PI_READY_PROVIDERS:-}" | tr ' ' '\n' | grep -Fxq "\$p" || continue
+    [ -z "\$search" ] || [ "\$search" = "\$p/\$m" ] || [ "\$search" = "\$p" ] || continue
+    printf '%s  %s  128K  16K  no  no\n' "\$p" "\$m"
+  done
+  exit 0
+fi
 d="$RUN"
 env | sort > "\$d/env.txt"
+[ -z "\${GEKKO_COORD_STATE:-}" ] || cp -- "\$GEKKO_COORD_STATE" "\$d/coord.json"
 printf '%s\n' "\$@" > "\$d/argv.txt"
 pwd > "\$d/cwd.txt"
 prev=""
 for a in "\$@"; do [ "\$prev" = "--append-system-prompt" ] && cp -- "\$a" "\$d/prompt.md"; prev="\$a"; done
 touch "\$d/ran"
+if [ -n "\${GEKKO_ONBOARDING_READY:-}" ]; then
+  (set -C; printf 'ready\\n' > "\$GEKKO_ONBOARDING_READY") || exit 1
+  sleep 0.2
+fi
 while [ -f "$W/hold" ] || [ -f "$W/hold.\$GEKKO_WORKSPACE" ]; do sleep 0.2; done
 [ -f "$W/pi-rc" ] && exit "\$(cat "$W/pi-rc")"
 exit 0
@@ -63,11 +111,164 @@ ws_dir() { echo "$W/engagements/$1"; }
 ws_new() { node --no-warnings --experimental-strip-types "$REPO/toolbox/gekko-workspace.ts" new "$@" >/dev/null 2>&1; }
 # lanza sin terminal (stdin /dev/null); stdout/stderr a $W/out y $W/err; rc en $RC
 launch_plain() { reset_run; env "$@" bash "$LAUNCH" </dev/null >"$W/out" 2>"$W/err"; RC=$?; }
+launch_os() { reset_run; env "$@" bash "$LAUNCH" --dangerously-skip-containment </dev/null >"$W/out" 2>"$W/err"; RC=$?; }
 
-ws_new alpha 192.0.2.10 198.51.100.0/24
-ws_new beta 203.0.113.7
-ws_new many 192.0.2.1 192.0.2.2 192.0.2.3 192.0.2.4 192.0.2.5 192.0.2.6 192.0.2.7 192.0.2.8
+ws_new alpha --exec os 192.0.2.10 198.51.100.0/24
+ws_new beta --exec os 203.0.113.7
+ws_new many --exec os 192.0.2.1 192.0.2.2 192.0.2.3 192.0.2.4 192.0.2.5 192.0.2.6 192.0.2.7 192.0.2.8
 
+# --- ayudantes de los casos interactivos: el lanzador corre en un pane de un servidor tmux dedicado y se maneja con send-keys ---
+PS=0
+pane_start() { # pane_start CMD...  -> servidor propio en $W/panes/pN, sesión "t"; $PSOCK = socket
+  PS=$((PS+1)); PSOCK="$W/panes/p$PS"; reset_run; rm -f "$W/rc"
+  tmux -S "$PSOCK" -f /dev/null new-session -d -s t -x 200 -y 50 \
+    "bash '$LAUNCH' $*; echo \$? > '$W/rc'; sleep 60"
+}
+pane_cap() { tmux -S "$PSOCK" capture-pane -p -t t 2>/dev/null; }
+pane_keys() { tmux -S "$PSOCK" send-keys -t t "$@"; }
+pane_has() { pane_cap | grep -qF -- "$1"; }
+pane_end() { tmux -S "$PSOCK" kill-server 2>/dev/null; }
+# responde a cada pregunta del menú: espera el texto y escribe la respuesta
+answer() { poll "pane_has '$1'" && pane_keys -l "$2" && pane_keys Enter && sleep 0.1; }
+KS="$W/panes/k1"; KN="$W/panes/kn"; KC="$W/panes/kc"
+
+# Docker y ACL falsos, y un workspace `boxed` en toolbox: los usan las partes toolbox, salida y red.
+docker_bins() {
+cat > "$W/bin/docker" <<'DOCKER'
+#!/bin/bash
+printf '%s\n' "$*" >> "$GEKKO_WS_ROOT/docker-calls"
+TBX_ID="${TBX_ID:-$(printf 'ab%.0s' $(seq 1 32))}"
+TBX_NET_ID="$(printf 'cd%.0s' $(seq 1 32))"
+TBX_OP_ID="$(printf 'ef%.0s' $(seq 1 32))"
+TBX_CLASH_NET_ID="$(printf '99%.0s' $(seq 1 32))"
+case "$1" in
+  version) [ "${TBX_DOCKER_MISSING:-0}" = 0 ] || { echo ENOENT >&2; exit 127; }; [ "${TBX_DOCKER_FAIL:-0}" = 0 ] || { echo "daemon unavailable" >&2; exit 1; }; echo 29 ;;
+  image) [ "${TBX_IMAGE_MISSING:-0}" = 0 ] || exit 1; echo sha256:test ;;
+  inspect)
+    if [ "${4:-}" = "--format" ]; then # consulta del aviso de salida del lanzador (REQ-WS-012) o gekko-op.sh
+      fmt="${5:-}"; target="${@: -1}"
+      if [ "$fmt" = '{{.Id}} {{.State.Running}} {{.HostConfig.NetworkMode}}' ]; then
+        case "$target" in
+          gekko-op-*)  st="${OP_EXIT:-absent}"; id="$TBX_OP_ID"; nm="${OP_NET_MODE:-container:$TBX_NET_ID}" ;;
+          gekko-net-*) st="${NET_EXIT:-${TBX_EXIT:-absent}}"; id="$TBX_NET_ID"; nm="bridge" ;;
+          *)           st="${TBX_EXIT:-absent}"; id="$TBX_ID"; nm="container:$TBX_NET_ID" ;;
+        esac
+        case "$st" in
+          absent) echo 'Error: No such object' >&2; exit 1 ;;
+          error)  echo 'daemon timeout' >&2; exit 1 ;;
+          running) echo "$id true $nm" ;;
+          *) echo "$id false $nm" ;;
+        esac
+        exit 0
+      fi
+      case "$target" in
+        gekko-op-*)  st="${OP_EXIT:-absent}" ;;
+        gekko-net-*) st="${NET_EXIT:-absent}" ;;
+        *)           st="${TBX_EXIT:-stopped}" ;;
+      esac
+      case "$st" in absent) exit 1 ;; hang) exec sleep 30 ;; running) echo true ;; *) echo false ;; esac
+      exit 0
+    fi
+    # Spec 030: dos contenedores. El lateral gekko-net-<ws> acompaña al del modelo salvo que TBX_NET_STATE diga otra cosa.
+    hostcfg='"Privileged":false,"Init":true,"CapDrop":["CAP_MKNOD"],"PidMode":"","IpcMode":"private","UsernsMode":"","SecurityOpt":null,"PortBindings":{},"PublishAllPorts":false,"ExtraHosts":null,"Dns":null,"DeviceRequests":null,"RestartPolicy":{"Name":"no"}'
+    case "${@: -1}" in
+      "$TBX_CLASH_NET_ID")
+        echo "[{\"Id\":\"$TBX_CLASH_NET_ID\",\"Name\":\"/gekko-net-${TBX_OVPN_CLASH_WS:-other}\",\"State\":{\"Running\":${TBX_OVPN_CLASH_RUN:-true}},\"Mounts\":[{\"Destination\":\"/vpn/target.ovpn\",\"Source\":\"${TBX_OVPN_CLASH_PATH:-}\"}]}]"
+        exit 0 ;;
+      gekko-net-*)
+        case "${TBX_NET_STATE:-${TBX_STATE:-absent}}" in
+          absent) echo 'Error: No such object' >&2; exit 1 ;;
+          stopped) net_running=false ;;
+          *) net_running=true ;;
+        esac
+        [ "${TBX_STATE:-absent}" != stopped ] || [ -n "${TBX_NET_STATE:-}" ] || net_running=true
+        echo "[{\"Id\":\"$TBX_NET_ID\",\"Image\":\"sha256:test\",\"NetworkSettings\":{\"Networks\":{\"bridge\":{}}},\"Config\":{\"Cmd\":[\"sleep\",\"infinity\"],\"Entrypoint\":null,\"User\":\"\"},\"HostConfig\":{\"NetworkMode\":\"bridge\",\"CapAdd\":[\"CAP_NET_ADMIN\"],\"Devices\":[{\"PathOnHost\":\"/dev/net/tun\",\"PathInContainer\":\"/dev/net/tun\",\"CgroupPermissions\":\"rwm\"}],$hostcfg},\"State\":{\"Running\":$net_running},\"Mounts\":[]}]"
+        exit 0 ;;
+      gekko-op-*)
+        case "${OP_STATE:-absent}" in
+          absent) echo 'Error: No such object' >&2; exit 1 ;;
+          refuse) echo '[{"State":{"Running":true},"Mounts":[]}]'; exit 0 ;;
+          stopped|running)
+            op_running=false; [ "$OP_STATE" = running ] && op_running=true
+            cname="${@: -1}"; wsname="${cname#gekko-op-}"
+            ws="$GEKKO_WS_ROOT/engagements/$wsname"
+            sdir="$GEKKO_WS_ROOT/.gekko-state/op-socks/$wsname"
+            bdir="$GEKKO_WS_ROOT/.gekko-state/op-bin"
+            ro() { printf ',{"Type":"bind","Propagation":"rprivate","Source":"%s","Destination":"%s","RW":false}' "$1" "$1"; }
+            echo "[{\"Id\":\"$TBX_OP_ID\",\"Image\":\"sha256:test\",\"NetworkSettings\":{\"Networks\":{}},\"Config\":{\"Cmd\":[\"sleep\",\"infinity\"],\"Entrypoint\":null,\"User\":\"\"},\"HostConfig\":{\"NetworkMode\":\"container:$TBX_NET_ID\",\"CapAdd\":null,\"Devices\":[],$hostcfg},\"State\":{\"Running\":$op_running},\"Mounts\":[{\"Type\":\"bind\",\"Propagation\":\"rprivate\",\"Source\":\"$ws\",\"Destination\":\"$ws\",\"RW\":true}$(ro "$GEKKO_WS_ROOT/.claude/tools")$(ro "$ws/exec")$(ro "$ws/scope.txt")$(ro "$ws/AUTHORIZATION.md"),{\"Type\":\"bind\",\"Propagation\":\"rprivate\",\"Source\":\"$sdir\",\"Destination\":\"/run/gekko-op\",\"RW\":true},{\"Type\":\"bind\",\"Propagation\":\"rprivate\",\"Source\":\"$bdir\",\"Destination\":\"/usr/local/libexec/gekko-op\",\"RW\":false},{\"Type\":\"tmpfs\",\"Source\":\"\",\"Destination\":\"$ws/.pi-sessions\",\"RW\":true,\"Propagation\":\"\"}]}]"
+            exit 0 ;;
+        esac ;;
+    esac
+    case "${TBX_STATE:-absent}" in
+      absent) echo 'Error: No such object' >&2; exit 1 ;;
+      refuse) echo '[{"State":{"Running":true},"Mounts":[]}]' ;;
+      stopped|running)
+        running=false; [ "$TBX_STATE" = running ] && running=true
+        cname="${@: -1}"; wsname="${cname#gekko-tb-}"
+        ws="$GEKKO_WS_ROOT/engagements/$wsname"
+        ro() { printf ',{"Type":"bind","Propagation":"rprivate","Source":"%s","Destination":"%s","RW":false}' "$1" "$1"; }
+        echo "[{\"Id\":\"$TBX_ID\",\"Image\":\"sha256:test\",\"NetworkSettings\":{\"Networks\":{}},\"Config\":{\"Cmd\":[\"sleep\",\"infinity\"],\"Entrypoint\":null,\"User\":\"\"},\"HostConfig\":{\"NetworkMode\":\"container:$TBX_NET_ID\",\"CapAdd\":null,\"Devices\":[],$hostcfg},\"State\":{\"Running\":$running},\"Mounts\":[{\"Type\":\"bind\",\"Propagation\":\"rprivate\",\"Source\":\"$ws\",\"Destination\":\"$ws\",\"RW\":true}$(ro "$GEKKO_WS_ROOT/.claude/tools")$(ro "$ws/exec")$(ro "$ws/scope.txt")$(ro "$ws/AUTHORIZATION.md"),{\"Type\":\"tmpfs\",\"Source\":\"\",\"Destination\":\"$ws/.pi-sessions\",\"RW\":true,\"Propagation\":\"\"}]}]"
+        ;;
+    esac ;;
+  exec) # el filtro en el lateral: cargar, releer, ¿corre openvpn?
+    case " $* " in
+      *" flush ruleset;"*)
+        case " $* " in
+          *"set private {"*) printf internet > "$GEKKO_WS_ROOT/.fake-egress-ruleset" ;;
+          *'oifname "tun*"'*) printf vpn > "$GEKKO_WS_ROOT/.fake-egress-ruleset" ;;
+          *) printf scope > "$GEKKO_WS_ROOT/.fake-egress-ruleset" ;;
+        esac ;;
+      *" list "*) [ "${TBX_FILTER_FAIL:-0}" = 0 ] || exit 1
+        case "$(cat "$GEKKO_WS_ROOT/.fake-egress-ruleset" 2>/dev/null || echo scope)" in
+          internet)
+            printf 'table inet gekko {\n set private { type ipv4_addr; flags interval; auto-merge; elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } }\n chain c_out { type filter hook output priority filter; policy drop;\n  oifname "lo" accept\n  ip daddr @scope accept\n  oifname "eth*" ip daddr != @private accept\n }\n chain c_in { type filter hook input priority filter; policy drop;\n  iifname "lo" accept\n  ip saddr @scope accept\n  iifname "eth*" meta nfproto ipv4 ct state established,related accept\n }\n chain c_fwd { type filter hook forward priority filter; policy drop;\n }\n}\ntable netdev gekko {\n set private { type ipv4_addr; flags interval; auto-merge; elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } }\n chain c_egress { type filter hook egress devices = { "eth*", "tun*" } priority filter; policy drop;\n  oifname "eth*" ether type arp accept\n  ip daddr @scope accept\n  oifname "eth*" ip daddr != @private accept\n }\n}\n' ;;
+          vpn)
+            printf 'table inet gekko {\n chain c_out { type filter hook output priority filter; policy drop;\n  oifname "lo" accept\n  oifname "tun*" ip daddr @scope accept\n  oifname "eth0" ip daddr 203.0.113.7 udp dport 1194 accept\n }\n chain c_in { type filter hook input priority filter; policy drop;\n  iifname "lo" accept\n  iifname "tun*" ip saddr @scope accept\n  iifname "eth0" ip saddr 203.0.113.7 udp sport 1194 accept\n }\n chain c_fwd { type filter hook forward priority filter; policy drop;\n }\n}\ntable netdev gekko {\n chain c_egress { type filter hook egress devices = { "eth*", "tun*" } priority filter; policy drop;\n  oifname "eth*" ether type arp accept\n  oifname "tun*" ip daddr @scope accept\n  oifname "eth0" ip daddr 203.0.113.7 udp dport 1194 accept\n }\n}\n' ;;
+          *)
+            printf 'table inet gekko {\n chain c_out { type filter hook output priority filter; policy drop;\n  oifname "lo" accept\n  ip daddr @scope accept\n }\n chain c_in { type filter hook input priority filter; policy drop;\n  iifname "lo" accept\n  ip saddr @scope accept\n }\n chain c_fwd { type filter hook forward priority filter; policy drop;\n }\n}\ntable netdev gekko {\n chain c_egress { type filter hook egress devices = { "eth*", "tun*" } priority filter; policy drop;\n  oifname "eth*" ether type arp accept\n  ip daddr @scope accept\n }\n}\n' ;;
+        esac ;;
+      *" /usr/local/libexec/gekko-op/gekko-op "*)
+        printf '%s\n' "$*" >> "$GEKKO_WS_ROOT/op-daemon-calls"
+        op_bin="$GEKKO_WS_ROOT/.gekko-state/op-bin/gekko-op"
+        if [ -x "$op_bin" ]; then
+          shift 2
+          [ "${1:-}" = "-i" ] && shift
+          shift
+          shift
+          exec "$op_bin" "$@"
+        fi
+        exit 1 ;;
+      *" pgrep "*) exit 1 ;;
+    esac ;;
+  ps)
+    [ -n "${TBX_OVPN_CLASH_WS:-}" ] && echo "$TBX_CLASH_NET_ID"
+    exit 0 ;;
+  stop) : ;;
+  run) case " $* " in *" --name gekko-net-"*) echo "$TBX_NET_ID"; exit 0 ;; *" --name gekko-op-"*) echo "$TBX_OP_ID"; exit 0 ;; esac
+       [ -d "$GEKKO_WS_ROOT/engagements/${TBX_RUN_WS:-boxed}/.pi-sessions" ] && echo yes > "$GEKKO_WS_ROOT/sessions-dir-at-run"; echo "$TBX_ID" ;;
+  start) echo "$2" ;;
+  *) exit 1 ;;
+esac
+DOCKER
+printf '#!/bin/sh\n[ "${TBX_ACL_FAIL:-0}" = 0 ] || exit 1\nexit 0\n' > "$W/bin/setfacl"
+chmod +x "$W/bin/docker" "$W/bin/setfacl"
+TBX_FAKE_ID="$(printf 'ab%.0s' $(seq 1 32))"
+}
+docker_double() {
+docker_bins
+ws_new boxed --exec toolbox 192.0.2.20
+}
+
+if [ "$PART" = reportes ] || [ "$PART" = espejo ]; then
+cat > "$W/selected-python" <<'SH'
+#!/bin/sh
+if [ "$2" = ensure ] && [ -z "${GEKKO_PG_ADMIN_PASSWORD:-}" ]; then touch "$0.report"; fi
+exec python3 "$@"
+SH
+chmod 700 "$W/selected-python"
+fi
+
+if [ "$PART" = inicio ]; then
 # --- AC2: sin terminal y sin GEKKO_WORKSPACE ---
 launch_plain
 check "AC2 sin TTY ni GEKKO_WORKSPACE: sale distinto de 0" '[ "$RC" -ne 0 ]'
@@ -75,7 +276,7 @@ check "AC2 el mensaje nombra GEKKO_WORKSPACE" 'grep -q GEKKO_WORKSPACE "$W/err"'
 check "AC2 Pi no arranca" '! ran'
 
 # --- AC3: nombre existente / inexistente / inválido ---
-launch_plain GEKKO_WORKSPACE=alpha
+launch_os GEKKO_WORKSPACE=alpha
 check "AC3 workspace existente: arranca (rc 0, pi corrió)" '[ "$RC" -eq 0 ] && ran'
 check "AC3 workspace existente: sin menú" '! grep -q "Workspaces:" "$W/err" "$W/out"'
 launch_plain GEKKO_WORKSPACE=ghost
@@ -85,8 +286,76 @@ launch_plain GEKKO_WORKSPACE='../x'
 check "AC3 nombre inválido: error y Pi no arranca" '[ "$RC" -ne 0 ] && ! ran'
 check "AC3 nombre inválido: no crea nada fuera de engagements/" '[ ! -e "$W/x" ] && [ ! -e "$W/engagements/../x" ]'
 
-# --- AC4: none = valores de hoy ---
+# Spec 103 AC1/AC3: el catálogo y las credenciales de Pi deciden el arranque, sin red.
+rm -f "$W/cfg/models.json"
+launch_os GEKKO_WORKSPACE=none GEKKO_PROVIDER=openai GEKKO_MODEL=gpt-fixture GEKKO_LLM_URL= GEKKO_LLM_KEY= \
+  FAKE_PI_CATALOG=openai/gpt-fixture FAKE_PI_READY_PROVIDERS=openai
+check "103 AC1: proveedor integrado conectado arranca sin GEKKO_LLM_* ni models.json" '[ "$RC" -eq 0 ] && ran && grep -A1 -Fx -- --provider "$RUN/argv.txt" | tail -1 | grep -Fxq openai && grep -A1 -Fx -- --model "$RUN/argv.txt" | tail -1 | grep -Fxq gpt-fixture'
+check "103 AC1: el camino válido consulta el catálogo una sola vez" '[ "$(wc -l < "$RUN/list-calls")" -eq 1 ]'
+
+launch_os GEKKO_WORKSPACE=none GEKKO_PROVIDER=openai GEKKO_MODEL=gpt-fixture FAKE_PI_CATALOG=openai/gpt-fixture FAKE_PI_READY_PROVIDERS=openai
+check "103 AC1: el banner no atribuye a un proveedor integrado la URL del propio" '[ "$RC" -eq 0 ] && ran && grep -q "provider  openai" "$W/err" && ! grep "provider  openai" "$W/err" | grep -q "192.0.2.1"'
+
+GONE="$W/borrada"; mkdir "$GONE"; ( cd "$GONE" && rmdir "$GONE" && PATH="$W/bin:$PATH" FAKE_PI_CATALOG=openai/gpt-fixture FAKE_PI_READY_PROVIDERS=openai node --no-warnings --experimental-strip-types "$REPO/toolbox/workspace/provider-launch.ts" openai gpt-fixture "$W/cfg/no-existe.json" explicit ) > "$W/out" 2> "$W/err"
+check "103 AC1: el comprobador funciona aunque la carpeta actual ya no exista" 'grep -q "^READY" "$W/out"'
+
+printf '%s\n' '{"providers":{"primary":{"baseUrl":"http://user:clave-103@192.0.2.1:9/v1","models":[{"id":"model-a"}]}}}' > "$W/cfg/models.json"
+launch_os GEKKO_WORKSPACE=none GEKKO_PROVIDER=primary GEKKO_MODEL=model-a FAKE_PI_CATALOG=primary/model-a FAKE_PI_READY_PROVIDERS=primary
+check "103 AC8: una URL con credenciales se rechaza sin mostrarlas" '[ "$RC" -ne 0 ] && ! ran && ! grep -q "clave-103" "$W/err" "$W/out"'
+rm -f "$W/cfg/models.json"
+
+launch_os GEKKO_WORKSPACE=none GEKKO_PROVIDER=anthropic GEKKO_MODEL=claude-fixture GEKKO_LLM_URL= GEKKO_LLM_KEY= \
+  FAKE_PI_CATALOG="openai/gpt-fixture anthropic/claude-fixture" FAKE_PI_READY_PROVIDERS=openai
+check "103 AC3: proveedor sin credencial rehúsa y dice cómo conectarlo" '[ "$RC" -ne 0 ] && ! ran && grep -q "anthropic" "$W/err" && grep -q "pi auth login anthropic" "$W/err"'
+
+launch_os GEKKO_WORKSPACE=none GEKKO_PROVIDER=openai GEKKO_MODEL=no-existe GEKKO_LLM_URL= GEKKO_LLM_KEY= \
+  FAKE_PI_CATALOG=openai/gpt-fixture FAKE_PI_READY_PROVIDERS=openai
+check "103 AC3: modelo desconocido rehúsa sin sustituirlo" '[ "$RC" -ne 0 ] && ! ran && grep -q "no-existe" "$W/err" && grep -q -- "--list-models openai" "$W/err"'
+
+launch_os GEKKO_WORKSPACE=none GEKKO_LLM_URL= GEKKO_LLM_KEY= \
+  FAKE_PI_CATALOG=modealias/default FAKE_PI_READY_PROVIDERS=
+check "103 AC3: sólo modealias no cuenta como proveedor conectado" '[ "$RC" -eq 0 ] && ran && ! grep -Fxq -- --provider "$RUN/argv.txt" && ! grep -Fxq -- --model "$RUN/argv.txt"'
+
+launch_os GEKKO_WORKSPACE=none GEKKO_LLM_URL= GEKKO_LLM_KEY= \
+  FAKE_PI_CATALOG=openai/gpt-fixture FAKE_PI_READY_PROVIDERS=openai
+check "103 AC3: default no configurado abre Pi sin imponer provider/model" '[ "$RC" -eq 0 ] && ran && ! grep -Fxq -- --provider "$RUN/argv.txt" && ! grep -Fxq -- --model "$RUN/argv.txt"'
+check "103 AC3: el banner dice que decide Pi, no que no hay proveedor" 'grep -q "provider  el que Pi tenga conectado" "$W/err" && grep -q "model     el predeterminado de Pi" "$W/err"'
+
+launch_os GEKKO_WORKSPACE=none GEKKO_PROVIDER=primary GEKKO_MODEL=model-a GEKKO_LLM_URL= GEKKO_LLM_KEY= \
+  FAKE_PI_CATALOG=openai/gpt-fixture FAKE_PI_READY_PROVIDERS=openai
+check "103 AC3: selección explícita ausente rehúsa" '[ "$RC" -ne 0 ] && ! ran && grep -q "primary" "$W/err"'
+
+# S5: models.json malformado falla cerrado; un proveedor propio conserva provider/model/argv.
+printf '%s\n' '{' > "$W/cfg/models.json"
+launch_os GEKKO_WORKSPACE=none GEKKO_PROVIDER=primary GEKKO_MODEL=otro FAKE_PI_CATALOG=primary/otro FAKE_PI_READY_PROVIDERS=primary
+check "S5 models.json malformado: falla cerrado con el mensaje estable" '[ "$RC" -ne 0 ] && ! ran && grep -qF "models.json" "$W/err"'
+printf '%s\n' '{"providers":{"primary":{"models":[{"id":"otro"}]}}}' > "$W/cfg/models.json"
+launch_os GEKKO_WORKSPACE=none GEKKO_PROVIDER=primary GEKKO_MODEL=no-registrado FAKE_PI_CATALOG=primary/otro FAKE_PI_READY_PROVIDERS=primary
+check "S5 modelo no registrado: falla cerrado" '[ "$RC" -ne 0 ] && ! ran && grep -qF "no está registrado" "$W/err"'
+printf '%s\n' '{"providers":{"primary":{"models":[{"id":"single'\''quote"}]}}}' > "$W/cfg/models.json"
+launch_os GEKKO_WORKSPACE=none GEKKO_PROVIDER=primary GEKKO_MODEL="single'quote" FAKE_PI_CATALOG="primary/single'quote" FAKE_PI_READY_PROVIDERS=primary
+check "103 AC2: modelo propio con comilla viaja literalmente por argv y arranca" '[ "$RC" -eq 0 ] && ran && grep -A1 -Fx -- --provider "$RUN/argv.txt" | tail -1 | grep -Fxq primary && grep -A1 -Fx -- --model "$RUN/argv.txt" | tail -1 | grep -Fxq "single'\''quote"'
+rm -f "$W/cfg/models.json"
+
+secret103='synthetic-provider-secret-103'
+launch_os GEKKO_WORKSPACE=none GEKKO_PROVIDER=openai GEKKO_MODEL=gpt-fixture GEKKO_LLM_URL= GEKKO_LLM_KEY= \
+  OPENAI_API_KEY="$secret103" FAKE_PI_CATALOG=openai/gpt-fixture FAKE_PI_READY_PROVIDERS=openai
+check "103 AC8: la credencial integrada llega sólo al proceso host de Pi, nunca a argv ni salida" '[ "$RC" -eq 0 ] && ran && [ "$(pi_env OPENAI_API_KEY)" = "$secret103" ] && ! grep -Fq "$secret103" "$RUN/argv.txt" "$W/out" "$W/err"'
+check "103 AC8: el cliente docker no hereda credenciales de providers" 'node --no-warnings --experimental-strip-types -e "import { minimalContainerEnv } from '\''$REPO/toolbox/workspace/bash-exec.ts'\''; const e=minimalContainerEnv({OPENAI_API_KEY:'\''x'\'',ANTHROPIC_API_KEY:'\''y'\'',OPENCODE_API_KEY:'\''z'\'',OPENROUTER_API_KEY:'\''w'\''}); process.exit(Object.keys(e).some(k=>k.endsWith('\''_API_KEY'\''))?1:0)"'
+
+# --- Spec 097: fail-closed sin --dangerously-skip-containment ---
 launch_plain GEKKO_WORKSPACE=none
+check "097 AC2: none sin --dangerously-skip-containment falla cerrado" '[ "$RC" -ne 0 ] && ! ran && grep -q "dangerously-skip-containment" "$W/err"'
+launch_plain GEKKO_WORKSPACE=alpha
+check "097 AC2: workspace os sin --dangerously-skip-containment falla cerrado" '[ "$RC" -ne 0 ] && ! ran && grep -q "dangerously-skip-containment" "$W/err"'
+launch_plain GEKKO_WORKSPACE=alpha GEKKO_EXEC=os
+check "097 AC2: GEKKO_EXEC=os heredado sin flag falla cerrado" '[ "$RC" -ne 0 ] && ! ran'
+reset_run; env GEKKO_WORKSPACE=alpha bash "$LAUNCH" --dangerously-skip-containment </dev/null >"$W/out" 2>"$W/err"; RC=$?
+check "097 AC4: --dangerously-skip-containment en argv directo arranca y muestra ALERTA en banner" '[ "$RC" -eq 0 ] && ran && grep -q "SIN CONTENCI" "$W/err"'
+
+# --- AC4: none = valores de hoy (con escape explícito 097) ---
+reset_run; env GEKKO_WORKSPACE=none GEKKO_PG_ADMIN_PASSWORD=synthetic-secret GEKKO_PG_ADMIN_ROLE=provisioner PGPASSWORD=synthetic-secret bash "$LAUNCH" --dangerously-skip-containment </dev/null >"$W/out" 2>"$W/err"; RC=$?
+check "093 Pi y tmux no heredan las credenciales de provisión" 'ran && ! pi_has GEKKO_PG_ADMIN_PASSWORD && ! pi_has GEKKO_PG_ADMIN_ROLE && ! pi_has PGPASSWORD'
 check "AC4 none: arranca" '[ "$RC" -eq 0 ] && ran'
 check "AC4 none: GEKKO_WORKSPACE_DIR ausente" '! pi_has GEKKO_WORKSPACE_DIR'
 check "AC4 none: GEKKO_WORKSPACE=none" '[ "$(pi_env GEKKO_WORKSPACE)" = none ]'
@@ -95,7 +364,14 @@ check "AC4 none: sesiones en state-dir temporal" '[ "$(pi_env PI_CODING_AGENT_SE
 check "AC4 none: GEKKO_FINDINGS no se deriva" '! pi_has GEKKO_FINDINGS'
 
 # --- AC12: derivación ---
-launch_plain GEKKO_WORKSPACE=alpha
+mkdir -p "$W/.gekko-state" "$W/.claude/tools"
+printf '{}\n' > "$W/.gekko-state/findings-installation.json"
+printf 'from pathlib import Path\nPath("%s/wrong-coord").touch()\n' "$W" > "$W/.claude/tools/coord.py"
+ launch_os GEKKO_WORKSPACE=alpha
+check "090 coordinación usa la raíz de datos elegida y el código de la instalación" \
+  '[ "$RC" -eq 0 ] && grep -q migration_pending "$RUN/coord.json" && [ ! -e "$W/wrong-coord" ]'
+rm -f -- "$W/.gekko-state/findings-installation.json" "$W/.claude/tools/coord.py"
+ launch_os GEKKO_WORKSPACE=alpha
 X="$(ws_dir alpha)"
 check "AC12 scope = X/scope.txt" '[ "$(pi_env GEKKO_SCOPE)" = "$X/scope.txt" ]'
 check "AC12 hallazgos = X/findings.jsonl" '[ "$(pi_env GEKKO_FINDINGS)" = "$X/findings.jsonl" ]'
@@ -104,7 +380,7 @@ check "AC12 GEKKO_WORKSPACE = nombre" '[ "$(pi_env GEKKO_WORKSPACE)" = alpha ]'
 check "AC12 GEKKO_WORKSPACE_DIR = X" '[ "$(pi_env GEKKO_WORKSPACE_DIR)" = "$X" ]'
 check "AC12 el directorio de sesiones existe en X" '[ -d "$X/.pi-sessions" ]'
 
-# --- Gekko-Lite no guarda registro de red (spec 039 bloque 2): el lanzador no escribe net.<ws>.jsonl ---
+# --- REQ-WS-016 (spec 039): el lanzador deja una línea del registro de red; nunca impide arrancar ni imprime ---
 # `ip` falso: salida de `ip -4 -json` con direcciones de documentación; IP_FAIL=1 lo hace fallar, IP_JUNK=1 imprime basura.
 cat > "$W/bin/ip" <<'IPEOF'
 #!/bin/sh
@@ -116,30 +392,44 @@ case "$*" in
 esac
 IPEOF
 chmod +x "$W/bin/ip"
-launch_plain GEKKO_WORKSPACE=alpha
-check "Lite: el lanzador arranca y no escribe ningún registro de red" '[ "$RC" -eq 0 ] && ran && [ -z "$(find "$W/.gekko-state" -name "net.*.jsonl" 2>/dev/null)" ]'
+NETREC="$W/.gekko-state/net.alpha.jsonl"
+rm -f "$NETREC"
+launch_os GEKKO_WORKSPACE=alpha
+check "WS-016 el lanzador escribe una línea del modo os en <raíz>/.gekko-state/net.<ws>.jsonl" '[ "$RC" -eq 0 ] && ran && [ "$(wc -l < "$NETREC")" = 1 ] && grep -q "\"mode\":\"os\"" "$NETREC" && grep -q "\"ip\":\"192.0.2.50\"" "$NETREC"'
+check "WS-016 el registro queda con modo 0600" '[ "$(stat -c %a "$NETREC")" = 600 ]'
+check "WS-016 el registro NO queda dentro del workspace (montado en la toolbox)" '[ -z "$(find "$(ws_dir alpha)" -name "net.*.jsonl")" ]'
+launch_os GEKKO_WORKSPACE=alpha IP_FAIL=1
+check "WS-016 con ip fallando: arranca, sin línea nueva y sin imprimir nada del registro" '[ "$RC" -eq 0 ] && ran && [ "$(wc -l < "$NETREC")" = 1 ] && ! grep -qi "registro de red\|netrecord" "$W/err"'
+launch_os GEKKO_WORKSPACE=alpha IP_JUNK=1
+check "WS-016 con salida basura: arranca y no escribe ninguna línea adivinada" '[ "$RC" -eq 0 ] && ran && [ "$(wc -l < "$NETREC")" = 1 ]'
+echo intacto > "$W/victima"; ln -s "$W/victima" "$W/.gekko-state/net.beta.jsonl"
+launch_os GEKKO_WORKSPACE=beta
+check "WS-016 un enlace plantado en la ruta del registro no se sigue y no impide arrancar" '[ "$RC" -eq 0 ] && ran && [ "$(cat "$W/victima")" = intacto ]'
+rm -f "$W/.gekko-state/net.beta.jsonl"
+launch_os GEKKO_WORKSPACE=none
+check "WS-016 none: no hay registro de red" '[ "$RC" -eq 0 ] && [ -z "$(find "$W/.gekko-state" -name "net.none.jsonl")" ]'
 
 # --- AC14: GEKKO_SCOPE/GEKKO_FINDINGS previos se pisan y el banner avisa ---
-launch_plain GEKKO_WORKSPACE=alpha GEKKO_SCOPE=/elsewhere/scope.txt GEKKO_FINDINGS=/elsewhere/findings.jsonl
+launch_os GEKKO_WORKSPACE=alpha GEKKO_SCOPE=/elsewhere/scope.txt GEKKO_FINDINGS=/elsewhere/findings.jsonl
 check "AC14 gana el workspace (scope)" '[ "$(pi_env GEKKO_SCOPE)" = "$X/scope.txt" ]'
 check "AC14 gana el workspace (hallazgos)" '[ "$(pi_env GEKKO_FINDINGS)" = "$X/findings.jsonl" ]'
 check "AC14 el banner avisa de GEKKO_SCOPE pisado" 'grep -q "GEKKO_SCOPE.*pisado" "$W/err"'
 check "AC14 el banner avisa de GEKKO_FINDINGS pisado" 'grep -q "GEKKO_FINDINGS.*pisado" "$W/err"'
-launch_plain GEKKO_WORKSPACE=alpha
+launch_os GEKKO_WORKSPACE=alpha
 check "AC14 sin variables previas: sin aviso" '! grep -q "pisado" "$W/err"'
 
 # --- AC15: banner con workspace y scope ---
-launch_plain GEKKO_WORKSPACE=many
+launch_os GEKKO_WORKSPACE=many
 check "AC15 el banner muestra el nombre del workspace" 'grep -Eq "^ +workspace +many" "$W/err"'
 check "AC15 el banner lista las primeras 6 entradas" 'grep -q "192.0.2.1, 192.0.2.2, 192.0.2.3, 192.0.2.4, 192.0.2.5, 192.0.2.6 +2 más" "$W/err"'
 check "AC15 la 7ma entrada no aparece" '! grep -q "192.0.2.7" "$W/err"'
-launch_plain GEKKO_WORKSPACE=alpha
+launch_os GEKKO_WORKSPACE=alpha
 check "AC15 con pocas entradas, sin +N más" 'grep -q "192.0.2.10, 198.51.100.0/24" "$W/err" && ! grep -q "más" "$W/err"'
-launch_plain GEKKO_WORKSPACE=none
+launch_os GEKKO_WORKSPACE=none
 check "AC15 none: el banner lo dice" 'grep -q "ninguno (GEKKO_WORKSPACE=none)" "$W/err"'
 
 # --- REQ-WS-015: entorno heredado, interruptores y configuración de Pi ---
-launch_plain GEKKO_WORKSPACE=alpha NODE_OPTIONS=--max-old-space-size=123 GEKKO_EGRESS_SCOPE=203.0.113.9 GEKKO_ALLOW_DESTRUCTIVE=1 GEKKO_ALLOW_SELF_EDIT=0
+launch_os GEKKO_WORKSPACE=alpha NODE_OPTIONS=--max-old-space-size=123 GEKKO_EGRESS_SCOPE=203.0.113.9 GEKKO_ALLOW_DESTRUCTIVE=1 GEKKO_ALLOW_SELF_EDIT=0
 check "WS-015 NODE_OPTIONS y GEKKO_EGRESS_SCOPE heredados no llegan a Pi" 'ran && ! pi_has NODE_OPTIONS && ! pi_has GEKKO_EGRESS_SCOPE'
 check "WS-015 lo que el operador exporta a propósito sí llega (GEKKO_WS_ROOT)" '[ "$(pi_env GEKKO_WS_ROOT)" = "$W" ]'
 check "WS-015 el banner avisa del GEKKO_ALLOW_* encendido" 'grep -Eq "^ +aviso +GEKKO_ALLOW_DESTRUCTIVE=1 está encendido" "$W/err"'
@@ -149,21 +439,48 @@ check "WS-015 por defecto el banner dice que las tools de subagentes están bloq
 mkdir -p "$W/pyplant"; echo "open('$W/pyplant.ran','w').write('x')" > "$W/pyplant/hashlib.py"
 printf 'echo x >> "%s/bashenv.count"\n' "$W" > "$W/bashenv.sh"
 printf 'export NODE_OPTIONS=--max-old-space-size=77 GIT_WORK_TREE=%s GEKKO_EGRESS_SCOPE=203.0.113.9\n' "$W/nogit" > "$W/seeded.env"
-launch_plain GEKKO_WORKSPACE=alpha GEKKO_HITL_ENV="$W/seeded.env" BASH_ENV="$W/bashenv.sh" PYTHONPATH="$W/pyplant" GIT_DIR="$W/no-existe" GIT_CONFIG_COUNT=1 PYTHONSTARTUP="$W/bashenv.sh"
+launch_os GEKKO_WORKSPACE=alpha GEKKO_HITL_ENV="$W/seeded.env" BASH_ENV="$W/bashenv.sh" PYTHONPATH="$W/pyplant" GIT_DIR="$W/no-existe" GIT_CONFIG_COUNT=1 PYTHONSTARTUP="$W/bashenv.sh"
 check "WS-015 un archivo de entorno sembrado (GEKKO_HITL_ENV) no devuelve NODE_OPTIONS, GIT_WORK_TREE ni GEKKO_EGRESS_SCOPE a Pi" 'ran && ! pi_has NODE_OPTIONS && ! pi_has GIT_WORK_TREE && ! pi_has GEKKO_EGRESS_SCOPE'
 check "WS-015 BASH_ENV, PYTHONPATH, PYTHONSTARTUP, GIT_DIR y GIT_CONFIG_* heredados no llegan a Pi" '! pi_has BASH_ENV && ! pi_has PYTHONPATH && ! pi_has PYTHONSTARTUP && ! pi_has GIT_DIR && ! pi_has GIT_CONFIG_COUNT'
 check "WS-015 una BASH_ENV heredada sólo corre en el arranque del propio lanzador (no en sus hijos)" '[ "$(wc -l < "$W/bashenv.count")" = 1 ]'
-check "WS-015 un PYTHONPATH con un hashlib.py plantado no se ejecuta en los python3 del lanzador" '[ ! -e "$W/pyplant.ran" ]'
+check "WS-015 un PYTHONPATH con un hashlib.py plantado no se ejecuta en kb_manifest.py" '[ ! -e "$W/pyplant.ran" ]'
+cat > "$W/bin/python3" <<EOF
+#!/bin/sh
+case "\$*" in
+  *kb_manifest.py*)
+    prev=''
+    for arg in "\$@"; do [ "\$prev" = --out ] && printf '{}\n' > "\$arg"; prev="\$arg"; done
+    echo 'kb_manifest: 3 entradas, 1 señaladas, 2 omitidas' >&2
+    printf '%064d\n' 0
+    ;;
+  *) exec "$PYTHON_REAL" "\$@" ;;
+esac
+EOF
+chmod +x "$W/bin/python3"
+launch_os GEKKO_WORKSPACE=alpha
+kb_warning_shown() { grep -Eq "^ +aviso +KB: 1 señaladas, 2 omitidas \(llegan cercadas\)" "$W/err"; }
+check "WS-015 el banner resume entradas KB señaladas/omitidas" kb_warning_shown
+rm -f -- "$W/bin/python3"
 check "WS-015 con un GIT_DIR heredado el banner sigue leyendo la rama del repo" '! grep -Eq "runtime +pi .* · -$" "$W/err"'
 check "WS-015 el banner nombra la ruta real de pi" 'grep -Eq "runtime +pi .*\\($W/bin/pi\\)" "$W/err"'
 ESC="$(printf '\033')"; ESC_BIN="$W/bin-${ESC}[31mrojo"; mkdir -p "$ESC_BIN"; cp "$W/bin/pi" "$ESC_BIN/pi"
-launch_plain GEKKO_WORKSPACE=alpha PATH="$ESC_BIN:$PATH"
+launch_os GEKKO_WORKSPACE=alpha PATH="$ESC_BIN:$PATH"
 check "WS-015 la ruta de pi del banner no lleva caracteres de control" 'ran && ! grep -q "$ESC" "$W/err" && grep -Eq "runtime +pi .*\[31mrojo/pi" "$W/err"'
-launch_plain GEKKO_WORKSPACE=alpha GEKKO_ALLOW_SUBAGENTS=1
+launch_os GEKKO_WORKSPACE=alpha GEKKO_ALLOW_SUBAGENTS=1
 check "WS-015 con GEKKO_ALLOW_SUBAGENTS=1 el banner lo dice y avisa" 'grep -Eq "^ +subagentes +permitidos por el operador, SIN guard" "$W/err" && grep -Eq "^ +aviso +GEKKO_ALLOW_SUBAGENTS=1" "$W/err"'
+# REQ-WS-018: los archivos son datos; una sustitución de comando o un enlace se rehúsan sin filtrar secretos.
+printf '%s\n' 'export GEKKO_LLM_KEY=$(cat /tmp/secret-fixture)' > "$W/injected.env"
+launch_os GEKKO_WORKSPACE=alpha GEKKO_HITL_ENV="$W/injected.env"
+check "WS-018 sustitución de comando: falla antes de Pi, da remediación y no imprime el valor" '[ "$RC" -ne 0 ] && ! ran && grep -q "no se ejecuta shell" "$W/err" && ! grep -q "secret-fixture-value" "$W/err"'
+ln -s "$W/empty.env" "$W/linked.env"
+launch_os GEKKO_WORKSPACE=alpha GEKKO_HITL_ENV="$W/linked.env"
+check "WS-018 pi-hitl.env enlazado: falla cerrado antes de Pi" '[ "$RC" -ne 0 ] && ! ran && grep -qF "$W/linked.env" "$W/err"'
+printf '%s\n' 'export HOME=/tmp/x' > "$W/not-allowed.env"
+launch_os GEKKO_WORKSPACE=alpha GEKKO_HITL_ENV="$W/not-allowed.env"
+check "WS-018 variable fuera de GEKKO_*: falla cerrado y nombra sólo la clave" '[ "$RC" -ne 0 ] && ! ran && grep -q "variable '\''HOME'\'' no permitida" "$W/err"'
 # un guard vacío o ausente: el lanzador no arranca Pi (en una copia del lanzador, para no tocar el guard real)
 EMPTY_REPO="$W/empty-guard-repo"; mkdir -p "$EMPTY_REPO/tools" "$EMPTY_REPO/toolbox" "$EMPTY_REPO/docs/prompts"
-cp "$REPO/tools/pi-hitl.sh" "$EMPTY_REPO/tools/"; : > "$EMPTY_REPO/toolbox/gekko-guard.ts"
+cp "$REPO/tools/pi-hitl.sh" "$REPO/tools/setup_profile.py" "$EMPTY_REPO/tools/"; : > "$EMPTY_REPO/toolbox/gekko-guard.ts"
 reset_run; env GEKKO_WORKSPACE=alpha bash "$EMPTY_REPO/tools/pi-hitl.sh" </dev/null >"$W/out" 2>"$W/err"; RC=$?
 check "WS-015 con toolbox/gekko-guard.ts vacío el lanzador rehúsa y Pi no arranca" '[ "$RC" != 0 ] && ! ran && grep -q "gekko-guard.ts falta o está vacío" "$W/err"'
 rm -f "$EMPTY_REPO/toolbox/gekko-guard.ts"
@@ -172,6 +489,13 @@ check "WS-015 con toolbox/gekko-guard.ts ausente también" '[ "$RC" != 0 ] && ! 
 printf 'x' > "$EMPTY_REPO/toolbox/gekko-guard.ts"
 reset_run; env GEKKO_WORKSPACE=alpha bash "$EMPTY_REPO/tools/pi-hitl.sh" </dev/null >"$W/out" 2>"$W/err"; RC=$?
 check "WS-015 un guard de 1 byte (sin export gekkoGuard) tampoco arranca Pi" '[ "$RC" != 0 ] && ! ran && grep -q "no exporta gekkoGuard" "$W/err"'
+printf 'import { decide } from "./guard/decide.ts";\nexport default function gekkoGuard() {}\n' > "$EMPTY_REPO/toolbox/gekko-guard.ts"
+mkdir "$EMPTY_REPO/toolbox/guard"
+for state in ausente vacío; do
+  [ "$state" = ausente ] || : > "$EMPTY_REPO/toolbox/guard/decide.ts"
+  reset_run; env GEKKO_WORKSPACE=alpha bash "$EMPTY_REPO/tools/pi-hitl.sh" </dev/null >"$W/out" 2>"$W/err"; RC=$?
+  check "WS-015 con un módulo de guard/ $state Pi no arranca" '[ "$RC" != 0 ] && ! ran && grep -q "toolbox/guard/decide.ts falta o está vacío" "$W/err"'
+done
 CFG_REPO="$W/cfg-repo"; mkdir -p "$CFG_REPO/.pi"
 git -C "$CFG_REPO" init -q . && echo '{"compaction":{}}' > "$CFG_REPO/.pi/settings.json" && git -C "$CFG_REPO" add -A && git -C "$CFG_REPO" -c user.name=t -c user.email=t@example.invalid commit -q -m base
 check "WS-015 config de Pi sin cambios respecto de HEAD: sin avisos" '[ -z "$(bash "$REPO/tools/pi-config-warnings.sh" "$CFG_REPO")" ]'
@@ -193,19 +517,23 @@ mkdir -p "$CFG_REPO/toolbox"; echo x > "$CFG_REPO/toolbox/plantado.ts"; echo y >
 check "WS-015 archivos del arnés distintos de HEAD o sin trackear: una línea con la cuenta y los primeros nombres" '[ "$(bash "$REPO/tools/pi-config-warnings.sh" "$CFG_REPO" | grep -c "3 archivos del arnés.*difieren de HEAD.*: .pi/settings.json, toolbox/otro.ts, toolbox/plantado.ts$")" = 1 ]'
 mkdir -p "$CFG_REPO/toolbox"; echo x > "$CFG_REPO/toolbox/gekko-guard.ts"; : > "$CFG_REPO/toolbox/a.ts"; : > "$CFG_REPO/toolbox/b.ts"; : > "$CFG_REPO/toolbox/c.ts"
 check "WS-015 si el guard difiere de HEAD se nombra aparte aunque no esté entre los tres primeros" '[ "$(bash "$REPO/tools/pi-config-warnings.sh" "$CFG_REPO" | grep -cx "el guard difiere de HEAD: toolbox/gekko-guard.ts")" = 1 ]'
+mkdir "$CFG_REPO/toolbox/guard"; echo x > "$CFG_REPO/toolbox/guard/decide.ts"
+check "WS-015 un módulo del guard que difiere de HEAD también se nombra" 'bash "$REPO/tools/pi-config-warnings.sh" "$CFG_REPO" | grep -x "el guard difiere de HEAD: toolbox/gekko-guard.ts, toolbox/guard/decide.ts" >/dev/null'
 rm -rf "$CFG_REPO/toolbox"
 mkdir -p "$W/cfg/extensions"; echo x > "$W/cfg/extensions/viva.ts"
 check "WS-015 archivos en la carpeta de extensiones del operador (PI_CODING_AGENT_DIR) se avisan" 'bash "$REPO/tools/pi-config-warnings.sh" "$CFG_REPO" | grep "$W/cfg/extensions tiene archivos" >/dev/null'
 rm -rf "$W/cfg/extensions"
 
 # --- AC22: prompt generado ---
-launch_plain GEKKO_WORKSPACE=alpha
+launch_os GEKKO_WORKSPACE=alpha
 check "AC22 el prompt trae la ruta absoluta del workspace" 'grep -qF "$X" "$RUN/prompt.md"'
 check "AC22 el prompt base sigue ahí" 'grep -q "Gekko HITL operator" "$RUN/prompt.md"'
 check "AC22 el prompt ya no manda crear engagements/<codename>/" '! grep -q "engagements/<codename>" "$RUN/prompt.md" && ! grep -q "mkdir -p engagements" "$RUN/prompt.md"'
-launch_plain GEKKO_WORKSPACE=none
+launch_os GEKKO_WORKSPACE=none
 check "AC22 none: el prompt no nombra ningún workspace" '! grep -qF "$W/engagements" "$RUN/prompt.md" && ! grep -q "engagements/<codename>" "$RUN/prompt.md"'
+fi # inicio
 
+if [ "$PART" = reportes ]; then
 # --- spec 012 (AC17-AC21): el lanzador levanta o se acopla al módulo de reportes y le dice la URL a Pi ---
 free_port() { python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 http_code() { python3 -I -c 'import sys, urllib.request
@@ -218,14 +546,15 @@ other_root="$W/other-root"; mkdir -p "$other_root/engagements"
 
 # AC17 + AC18: sin módulo, el lanzador lo levanta; sobrevive al lanzador; el segundo arranque se acopla al mismo proceso
 RP="$(free_port)"; RURL="http://127.0.0.1:$RP/"
-launch_plain GEKKO_WORKSPACE=alpha GEKKO_REPORT=1 GEKKO_REPORT_PORT="$RP"
+launch_os GEKKO_WORKSPACE=alpha GEKKO_REPORT=1 GEKKO_REPORT_PORT="$RP" GEKKO_PYTHON="$W/selected-python" GEKKO_PG_ADMIN_PASSWORD=synthetic-secret
+check "093 Reportes y coordinación usan el intérprete explícito sin clave administrativa" '[ -f "$W/selected-python.report" ] && [ "$(pi_env GEKKO_PYTHON)" = "$W/selected-python" ]'
 check "AC17 Pi ve GEKKO_REPORT_URL con el puerto pedido" '[ "$(pi_env GEKKO_REPORT_URL)" = "$RURL" ]'
 check "AC17 el banner trae la URL del workspace en una línea reportes" 'grep -Eq "^ +reportes +${RURL}w/alpha/$" "$W/err"'
 check "AC17 la URL del workspace responde 200" '[ "$(http_code "${RURL}w/alpha/")" = 200 ]'
 MOD_PID="$(module_pids)"
 check "AC17 hay exactamente un módulo" '[ -n "$MOD_PID" ] && [ "$(echo "$MOD_PID" | wc -l)" -eq 1 ]'
 check "AC18 terminado el lanzador, la URL sigue respondiendo" '[ "$(http_code "${RURL}w/alpha/")" = 200 ]'
-launch_plain GEKKO_WORKSPACE=beta GEKKO_REPORT=1 GEKKO_REPORT_PORT="$RP"
+launch_os GEKKO_WORKSPACE=beta GEKKO_REPORT=1 GEKKO_REPORT_PORT="$RP"
 check "AC18 el segundo arranque deja un solo módulo, el mismo pid" '[ "$(module_pids)" = "$MOD_PID" ]'
 check "AC18 Pi ve otra vez la URL" '[ "$(pi_env GEKKO_REPORT_URL)" = "$RURL" ]'
 check "AC18 /w/beta/ responde 200" '[ "$(http_code "${RURL}w/beta/")" = 200 ]'
@@ -233,11 +562,11 @@ check "AC18 /w/beta/ responde 200" '[ "$(http_code "${RURL}w/beta/")" = 200 ]'
 # AC19: sin workspace o con GEKKO_REPORT=0 no hay URL, ni línea reportes, ni módulo
 stop_modules
 RP="$(free_port)"
-launch_plain GEKKO_WORKSPACE=none GEKKO_REPORT=1 GEKKO_REPORT_PORT="$RP"
+launch_os GEKKO_WORKSPACE=none GEKKO_REPORT=1 GEKKO_REPORT_PORT="$RP"
 check "AC19 none: Pi no ve GEKKO_REPORT_URL" 'ran && ! pi_has GEKKO_REPORT_URL'
 check "AC19 none: el banner no tiene línea reportes" '! grep -Eq "^ +reportes" "$W/err"'
 check "AC19 none: no se levantó ningún módulo" '! module_pids'
-launch_plain GEKKO_WORKSPACE=alpha GEKKO_REPORT=0 GEKKO_REPORT_PORT="$RP"
+launch_os GEKKO_WORKSPACE=alpha GEKKO_REPORT=0 GEKKO_REPORT_PORT="$RP"
 check "AC19 GEKKO_REPORT=0: Pi no ve GEKKO_REPORT_URL" 'ran && ! pi_has GEKKO_REPORT_URL'
 check "AC19 GEKKO_REPORT=0: el banner no tiene línea reportes" '! grep -Eq "^ +reportes" "$W/err"'
 check "AC19 GEKKO_REPORT=0: no se levantó ningún módulo" '! module_pids'
@@ -247,7 +576,7 @@ stop_modules
 RP="$(free_port)"
 python3 -I -m http.server "$RP" --bind 127.0.0.1 --directory "$W/panes" >/dev/null 2>&1 & FOREIGN_PID=$!
 poll "[ \"\$(http_code http://127.0.0.1:$RP/)\" != 0 ]"
-launch_plain GEKKO_WORKSPACE=alpha GEKKO_REPORT=1 GEKKO_REPORT_PORT="$RP"
+launch_os GEKKO_WORKSPACE=alpha GEKKO_REPORT=1 GEKKO_REPORT_PORT="$RP"
 check "AC20 puerto ajeno: el lanzador sale 0 y Pi corrió" '[ "$RC" -eq 0 ] && ran'
 check "AC20 puerto ajeno: el banner trae un aviso del módulo" 'grep -Eq "^ +aviso +.*(módulo|modulo)" "$W/err"'
 check "AC20 puerto ajeno: Pi no ve GEKKO_REPORT_URL" '! pi_has GEKKO_REPORT_URL'
@@ -263,7 +592,7 @@ other_profile_inventory() {
 other_profile_before="$(other_profile_inventory)"
 python3 "$REPO/.claude/tools/findings_web.py" serve --root "$other_root" --port "$RP" >/dev/null 2>&1 & FOREIGN_PID=$!
 poll "[ \"\$(http_code http://127.0.0.1:$RP/)\" = 200 ]"
-launch_plain GEKKO_WORKSPACE=alpha GEKKO_REPORT=1 GEKKO_REPORT_PORT="$RP"
+launch_os GEKKO_WORKSPACE=alpha GEKKO_REPORT=1 GEKKO_REPORT_PORT="$RP"
 check "AC20 módulo de otra raíz: el lanzador sale 0 y Pi corrió" '[ "$RC" -eq 0 ] && ran'
 check "AC20 módulo de otra raíz: el banner trae un aviso del módulo" 'grep -Eq "^ +aviso +.*(módulo|modulo)" "$W/err"'
 check "AC20 módulo de otra raíz: Pi no ve GEKKO_REPORT_URL" '! pi_has GEKKO_REPORT_URL'
@@ -278,8 +607,8 @@ for name in alpha beta; do
   python3 "$REPO/.claude/tools/findings.py" add --ledger "$(ws_dir $name)/findings.jsonl" --title "CANARY-${name}-9f3a" --severity low --target 192.0.2.1 >/dev/null 2>&1
 done
 reset_run
-env GEKKO_WORKSPACE=alpha GEKKO_REPORT=1 GEKKO_REPORT_PORT="$RP" bash "$LAUNCH" </dev/null >"$W/out.a" 2>"$W/err.a" & PA=$!
-env GEKKO_WORKSPACE=beta GEKKO_REPORT=1 GEKKO_REPORT_PORT="$RP" bash "$LAUNCH" </dev/null >"$W/out.b" 2>"$W/err.b" & PB=$!
+env GEKKO_WORKSPACE=alpha GEKKO_REPORT=1 GEKKO_REPORT_PORT="$RP" bash "$LAUNCH" --dangerously-skip-containment </dev/null >"$W/out.a" 2>"$W/err.a" & PA=$!
+env GEKKO_WORKSPACE=beta GEKKO_REPORT=1 GEKKO_REPORT_PORT="$RP" bash "$LAUNCH" --dangerously-skip-containment </dev/null >"$W/out.b" 2>"$W/err.b" & PB=$!
 wait "$PA" "$PB"
 check "AC21 un solo módulo tras dos arranques simultáneos" '[ "$(module_pids | wc -l)" -eq 1 ]'
 check "AC21 los dos banners traen el mismo puerto" 'grep -qF "${RURL}w/alpha/" "$W/err.a" && grep -qF "${RURL}w/beta/" "$W/err.b"'
@@ -289,23 +618,13 @@ check "AC21 beta muestra su canario y no el de alpha" 'b="$(http_body "${RURL}w/
 stop_modules
 
 # URL heredada: nunca llega a Pi
-launch_plain GEKKO_WORKSPACE=alpha GEKKO_REPORT=0 GEKKO_REPORT_URL=http://127.0.0.1:1/
+launch_os GEKKO_WORKSPACE=alpha GEKKO_REPORT=0 GEKKO_REPORT_URL=http://127.0.0.1:1/
 check "Heredada: con GEKKO_REPORT=0 Pi no ve la GEKKO_REPORT_URL del entorno" 'ran && ! pi_has GEKKO_REPORT_URL'
+fi # reportes
 
-# --- interactivo: el lanzador corre en un pane de un servidor tmux dedicado y se maneja con send-keys ---
-PS=0
-pane_start() { # pane_start CMD...  -> servidor propio en $W/panes/pN, sesión "t"; $PSOCK = socket
-  PS=$((PS+1)); PSOCK="$W/panes/p$PS"; reset_run; rm -f "$W/rc"
-  tmux -S "$PSOCK" -f /dev/null new-session -d -s t -x 200 -y 50 \
-    "bash '$LAUNCH' $*; echo \$? > '$W/rc'; sleep 60"
-}
-pane_cap() { tmux -S "$PSOCK" capture-pane -p -t t 2>/dev/null; }
-pane_keys() { tmux -S "$PSOCK" send-keys -t t "$@"; }
-pane_has() { pane_cap | grep -qF -- "$1"; }
-pane_end() { tmux -S "$PSOCK" kill-server 2>/dev/null; }
-# responde a cada pregunta del menú: espera el texto y escribe la respuesta
-answer() { poll "pane_has '$1'" && pane_keys -l "$2" && pane_keys Enter && sleep 0.1; }
-
+if [ "$PART" = menu ]; then
+docker_bins
+printf "toolbox\n" > "$(ws_dir beta)/exec"
 rm -f "$W/.gekko-state/last-workspace"   # los arranques con GEKKO_WORKSPACE de arriba también lo registran
 # AC1 + AC5: menú, Pi no corre hasta elegir, Enter = último usado, el último se recuerda y se descarta si ya no existe
 pane_start
@@ -344,30 +663,122 @@ check "AC6 un workspace sin shells no muestra conteo" '! pane_cap | grep -E "man
 pane_end
 tmux -S "$W/sockets/live" kill-server 2>/dev/null; rm -f "$W/sockets/live"
 
-# AC9: hostname -> IP, escrita sólo tras confirmar
+# DNS sigue pidiendo confirmación en el reemplazo de un workspace activo.
+for dns in resuelto rechazado; do
+  ws_new "$dns" 192.0.2.50
+  pane_start
+  answer "Elige" "$dns" && answer "¿Mantener este scope?" "r" && answer "Objetivos" "localhost"
+  pcheck "DNS $dns muestra IP" "pane_has 'localhost → 127.0.0.1'"
+  check "DNS $dns no escribe antes de confirmar" '! grep -q "^127.0.0.1" "$(ws_dir "$dns")/scope.txt"'
+  [ "$dns" = resuelto ] && confirm=s || confirm=n
+  answer "add?" "$confirm"
+  pcheck "DNS $dns arranca Pi" 'ran'
+  if [ "$confirm" = s ]; then
+    check "DNS confirmar escribe IP" 'grep -q "^127.0.0.1" "$(ws_dir "$dns")/scope.txt"'
+  else
+    check "DNS rechazar no escribe IP" '! grep -q "^127.0.0.1" "$(ws_dir "$dns")/scope.txt"'
+  fi
+  pane_end
+done
+
+# Spec 090 T3/T4: dos campos, reentrada protegida y recuperación.
+ws_cli() { node --no-warnings --experimental-strip-types "$REPO/toolbox/gekko-workspace.ts" "$@"; }
+decision090() { printf '%s/.gekko-state/onboarding/%s\n' "$W" "$1"; }
+pending_pi090() {
+  ran && [ "$(pi_env GEKKO_EXEC)" = pending ] && ! pi_has GEKKO_TOOLBOX && ! pi_has GEKKO_OVPN &&
+    grep -Fxq -- --no-extensions "$RUN/argv.txt" && ! grep -Fq gekko-coord.ts "$RUN/argv.txt" &&
+    [ "$(cat "$W/rc")" = 0 ]
+}
+P090="$(ws_dir alta090)"
+D090="$(decision090 alta090)"
+mkdir -p "$(ws_dir previo)"
+printf 'mis notas, no tocar\n' > "$(ws_dir previo)/notes.md"
+SHA090="$(sha256sum "$(ws_dir previo)/notes.md")"
 pane_start
-answer "Elige" "n" && answer "Nombre:" "resuelto" && answer "Elige [1/2]" "1" && answer "Objetivos" "localhost"
-pcheck "AC9 muestra la IP resuelta" "pane_has 'localhost → 127.0.0.1'"
-check "AC9 antes de confirmar scope.txt no tiene la IP" '! grep -q "^127.0.0.1" "$(ws_dir resuelto)/scope.txt" 2>/dev/null'
-answer "¿añadir?" "s" && answer "¿Dónde nacen" ""
-check "AC9 el workspace termina de crearse antes de revisar scope" 'poll "ran"'
-check "AC9 confirmado con 's': se escribe 127.0.0.1" 'grep -q "^127.0.0.1" "$(ws_dir resuelto)/scope.txt"'
+answer "Elige" "n" && answer "Nombre:" "previo"
+pcheck "090 T3 detecta nombre ocupado" "pane_has \"'previo' ya existe\""
+answer "Nombre:" "alta090" && answer "Elige [1/2]" "2"
+pcheck "090 T3 CLIENT arranca pendiente con dos campos" 'pending_pi090'
+check "090 T3 aviso privado único, sin preguntas sobre configuración" '[ "$(pane_cap | grep -Fc "Datos de cliente.")" = 1 ] && ! pane_cap | grep -Eq "Objetivos \(|¿Dónde nacen|¿Salida de red"'
+check "090 T3 la colisión conserva notas y no completa el directorio" '[ "$(sha256sum "$(ws_dir previo)/notes.md")" = "$SHA090" ] && [ ! -e "$(ws_dir previo)/scope.txt" ] && [ ! -e "$(decision090 previo)" ]'
+check "090 T3 publica alcance vacío, marca y decisión pendiente sin exec" '[ -f "$P090/AUTHORIZATION.md" ] && [ -z "$(ws_cli scope alta090)" ] && grep -Eq "^[0-9a-f]{32}$" "$P090/.gekko-onboarding" && grep -q "^pending " "$D090" && [ ! -e "$P090/exec" ]'
 pane_end
+ws_new previo 192.0.2.50
+check "CLI new completa el directorio previo sin pisar las notas" '[ "$(sha256sum "$(ws_dir previo)/notes.md")" = "$SHA090" ] && grep -qx "192.0.2.50" "$(ws_dir previo)/scope.txt" && [ -f "$(ws_dir previo)/AUTHORIZATION.md" ] && [ -f "$(ws_dir previo)/loot/creds.md" ] && [ -d "$(ws_dir previo)/scripts" ] && [ -d "$(ws_dir previo)/canaries" ]'
+
 pane_start
-answer "Elige" "n" && answer "Nombre:" "rechazado" && answer "Elige [1/2]" "1" && answer "Objetivos" "localhost" && answer "¿añadir?" "n" && answer "¿Dónde nacen" ""
-pcheck "AC9 respondiendo 'n' se crea el workspace" 'poll "[ -f \"$(ws_dir rechazado)/scope.txt\" ]"'
-check "AC9 respondiendo 'n' scope.txt no recibe la IP" '! grep -q "127.0.0.1" "$(ws_dir rechazado)/scope.txt"'
+answer "Elige" "n" && answer "Nombre:" "cancel090"
+pcheck "090 T3 llega a pedir tipo antes de cancelar" "pane_has 'Elige [1/2]'"
+pane_keys C-d
+pcheck "090 T3 cancelar no publica ni arranca Pi" '[ -s "$W/rc" ] && [ "$(cat "$W/rc")" != 0 ] && ! ran && [ ! -e "$(ws_dir cancel090)" ] && [ ! -e "$(decision090 cancel090)" ]'
 pane_end
 
-# AC10: crear sobre un directorio con notes.md no lo pisa y completa lo que falta
-mkdir -p "$W/engagements/previo"; printf 'mis notas, no tocar\n' > "$W/engagements/previo/notes.md"
-SHA_BEFORE="$(sha256sum "$W/engagements/previo/notes.md")"
 pane_start
-answer "Elige" "n" && answer "Nombre:" "previo" && answer "Elige [1/2]" "2" && answer "Objetivos" "192.0.2.50" && answer "¿Dónde nacen" ""
-pcheck "AC10 el lanzador sigue hasta arrancar Pi" 'ran'
-check "AC10 notes.md queda byte a byte igual" '[ "$(sha256sum "$W/engagements/previo/notes.md")" = "$SHA_BEFORE" ]'
-check "AC10 se agregan los archivos que faltaban" 'P="$(ws_dir previo)"; [ -f "$P/scope.txt" ] && [ -f "$P/AUTHORIZATION.md" ] && [ -f "$P/loot/creds.md" ] && [ -d "$P/scripts" ] && [ -d "$P/canaries" ]'
+answer "Elige" "n" && answer "Nombre:" "race090"
+pcheck "090 T3 permite probar una colisión después de preguntar el tipo" "pane_has 'Elige [1/2]'"
+ws_new race090 192.0.2.90
+cp "$(ws_dir race090)/scope.txt" "$W/race090.before"
+answer "Elige [1/2]" "1"
+pcheck "090 T3 vuelve a pedir nombre tras la colisión concurrente" "pane_has \"'race090' ya existe\""
+check "090 T3 conserva el workspace CLI ganador" 'cmp "$W/race090.before" "$(ws_dir race090)/scope.txt" && [ ! -e "$(decision090 race090)" ] && [ ! -e "$(ws_dir race090)/.gekko-onboarding" ] && ! ran'
+answer "Nombre:" "ctf090" && answer "Elige [1/2]" "1"
+pcheck "090 T3 CTF arranca pendiente con dos campos" 'pending_pi090 && [ "$(pi_env GEKKO_WORKSPACE)" = ctf090 ]'
+check "RPT-114 pendiente con GEKKO_REPORT=0: no se pide Reportes tras el alta" 'ran && ! pi_has GEKKO_REPORT_AFTER_SETUP'
 pane_end
+
+: > "$W/docker-calls"
+GEKKO_EXEC=toolbox GEKKO_OVPN="$W/no-usar.ovpn" GEKKO_ALLOW_SUBAGENTS=1 GEKKO_REPORT=1 pane_start
+answer "Elige" "alta090"
+pcheck "090 T4 reentrada por menú sigue pendiente" 'pending_pi090 && [ "$(pi_env GEKKO_WORKSPACE)" = alta090 ] && ! pi_has GEKKO_ALLOW_SUBAGENTS'
+check "RPT-114 pendiente con Reportes: queda pedido para después del alta y no se levanta aún" '[ "$(pi_env GEKKO_REPORT_AFTER_SETUP)" = 1 ] && [ "$(pi_env GEKKO_REPORT)" = 0 ] && ! pi_has GEKKO_REPORT_URL'
+check "090 T4 reentrada evita el editor y Docker/VPN" '! pane_has "¿Mantener este scope?" && ! grep -Eq "^(run|start|exec) " "$W/docker-calls"'
+pane_end
+GEKKO_WORKSPACE=alta090 pane_start -- probe
+pcheck "090 T4 rechaza argumentos iniciales antes de Pi" '[ -s "$W/rc" ] && [ "$(cat "$W/rc")" != 0 ] && pane_has "sin argumentos adicionales de Pi" && ! ran'
+pane_end
+launch_plain GEKKO_WORKSPACE=alta090 GEKKO_EXEC=toolbox
+check "090 T4 sin TTY o con toolbox directo no hay ejecución" '[ "$RC" != 0 ] && ! ran && ! ws_cli toolbox alta090 && ! grep -Eq "^(run|start|exec) " "$W/docker-calls"'
+
+C090="$(ws_dir copy090)"
+cp -a "$P090" "$C090"
+sed 's/^pending /active /' "$D090" > "$(decision090 copy090)"
+printf 'toolbox\n' > "$C090/exec"
+launch_plain GEKKO_WORKSPACE=copy090
+check "090 T4 rechaza decisión activa copiada" '[ "$RC" != 0 ] && ! ran && grep -q "no corresponde" "$W/err"'
+rm -- "$(decision090 copy090)"
+GEKKO_WORKSPACE=copy090 pane_start
+pcheck "090 T4 copia sin decisión sigue pendiente aun con exec" 'pending_pi090 && [ "$(pi_env GEKKO_WORKSPACE)" = copy090 ]'
+pane_end
+printf 'inválida\n' > "$C090/.gekko-onboarding"
+launch_plain GEKKO_WORKSPACE=copy090
+check "090 T4 una marca corrupta impide arrancar" '[ "$RC" != 0 ] && ! ran && grep -q "Identidad del alta inválida" "$W/err"'
+rm -- "$C090/.gekko-onboarding"
+ln -s "$P090/.gekko-onboarding" "$C090/.gekko-onboarding"
+launch_plain GEKKO_WORKSPACE=copy090
+check "090 T4 una marca enlazada impide arrancar" '[ "$RC" != 0 ] && ! ran'
+
+# Estado de una activación interrumpida después de guardar scope y exec.
+sed -i 's/^pending /applying /' "$D090"
+printf '192.0.2.92\n' >> "$P090/scope.txt"
+printf 'toolbox\n' > "$P090/exec"
+GEKKO_WORKSPACE=alta090 pane_start
+pcheck "090 T4 guardado interrumpido reabre restringido" 'pending_pi090 && grep -q "^applying " "$D090"'
+check "090 T4 conserva el borrador sin arrancar recursos" 'grep -qx "192.0.2.92" "$P090/scope.txt" && ! grep -Eq "^(run|start|exec) " "$W/docker-calls"'
+pane_end
+cp "$D090" "$W/applying090"
+printf 'active truncada\n' > "$D090"
+launch_plain GEKKO_WORKSPACE=alta090
+check "090 T4 decisión truncada bloquea" '[ "$RC" != 0 ] && ! ran && grep -q "no corresponde" "$W/err"'
+cp "$W/applying090" "$D090"
+rm -- "$P090/.gekko-onboarding"
+launch_plain GEKKO_WORKSPACE=alta090
+check "090 T4 decisión sin marca no degrada a legado" '[ "$RC" != 0 ] && ! ran && grep -q "Identidad del alta inválida" "$W/err"'
+ws_new legacy090
+launch_plain GEKKO_WORKSPACE=legacy090
+check "090/097 T4 legacy sin exec usa Toolbox por defecto y avisa el upgrade" '[ "$RC" = 0 ] && ran && [ "$(pi_env GEKKO_EXEC)" = toolbox ] && grep -qx toolbox "$(ws_dir legacy090)/exec" && [ -z "$(ws_cli scope legacy090)" ] && grep -q "has no exec file; Lite now defaults it to Toolbox" "$W/err"'
+ws_new legacy-no-image
+launch_plain GEKKO_WORKSPACE=legacy-no-image TBX_IMAGE_MISSING=1
+check "Lite upgrade: sin imagen avisa y no materializa exec" '[ "$RC" != 0 ] && ! ran && grep -q "has no exec file; Lite now defaults it to Toolbox" "$W/err" && grep -q "make -C toolbox build" "$W/err" && [ ! -e "$(ws_dir legacy-no-image)/exec" ]'
 
 # 067: leer y asignar metadatos en el selector, sin abrir sesiones.
 type_saved() {
@@ -375,7 +786,7 @@ type_saved() {
   [[ "$(stat -c %a "$file")" == 600 && "$(wc -l <"$file")" == 1 ]] &&
     grep -Eq "^$2 [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{3}Z$" "$file"
 }
-check "067 AC4: CLIENT y CTF se guardan con fecha UTC y modo privado" 'type_saved previo CLIENT && type_saved resuelto CTF'
+check "067 AC4: CLIENT y CTF se guardan con fecha UTC y modo privado" 'type_saved alta090 CLIENT && type_saved ctf090 CTF'
 pick_type() {
   printf '%s\n' "$@" | node --no-warnings --experimental-strip-types "$REPO/toolbox/gekko-workspace.ts" pick >"$W/picked" 2>"$W/menu" &&
     [ "$(cat "$W/picked")" = "$1" ]
@@ -400,7 +811,7 @@ ln -s "$D67/workspace-type" "$F67"
 check "067 AC3: un enlace no presta la categoría ni acepta escrituras" 'pick_type roto67 t 1 "" && grep -Fq "roto67 [Sin clasificar]" "$W/menu" && grep -Fq "No se pudo guardar el tipo" "$W/menu" && [ -L "$F67" ] && cmp "$F67" "$(ws_dir copia67)/workspace-type"'
 
 # AC11: reemplazar scope deja lo viejo como comentario fechado y no toca otros archivos
-ws_new reemplazo 192.0.2.60
+ws_new reemplazo --exec toolbox 192.0.2.60
 R="$(ws_dir reemplazo)"
 others() { (cd "$R" && find . -type f ! -name scope.txt ! -path './.pi-sessions/*' -exec sha256sum {} + | sort); }
 OTHERS_BEFORE="$(others)"
@@ -413,17 +824,31 @@ check "AC11 la entrada vieja ya no es una entrada viva" '! grep -q "^192.0.2.60"
 check "AC11 ningún otro archivo cambia" '[ "$(others)" = "$OTHERS_BEFORE" ]'
 pane_end
 
+# T5: el selector no aplica un reemplazo sobre el cambio de otro escritor.
+ws_new stale090 192.0.2.93
+stale_scope="$(ws_dir stale090)/scope.txt"
+pane_start
+answer "Elige" "stale090" && answer "¿Mantener este scope?" "r"
+pcheck "090 T5 el selector espera la edición tras leer el alcance" "pane_has 'Objetivos'"
+printf '192.0.2.94  # cambio concurrente\n' >> "$stale_scope"
+cp "$stale_scope" "$W/stale090.after"
+answer "Objetivos" "192.0.2.95"
+pcheck "090 T5 revisión obsoleta rechazada antes de Pi" '[ -s "$W/rc" ] && [ "$(cat "$W/rc")" != 0 ] && pane_has "The configuration changed" && ! ran'
+check "090 T5 conserva el cambio ajeno byte a byte" 'cmp "$stale_scope" "$W/stale090.after"'
+pane_end
+
 # spec 033 AC6-AC9: scope por editor (EDITOR falso; lo que se guarda pasa por el mismo validador que la línea de objetivos)
 printf '#!/bin/sh\nprintf "%%s\\n" "192.0.2.81 web" "192.0.2.82/30" >> "$1"\n' > "$W/ed-two"
 printf '#!/bin/sh\nprintf "%%s\\n" "192.0.2.71" >> "$1"\n' > "$W/ed-one"
 chmod +x "$W/ed-two" "$W/ed-one"
 no_drafts() { ! ls -d "$W/.gekko-state/"scope-draft-* >/dev/null 2>&1; }
+ws_new editnuevo
 EDITOR="$W/ed-two" pane_start
-answer "Elige" "n" && answer "Nombre:" "editnuevo" && answer "Elige [1/2]" "1" && answer "Objetivos" "e" && answer "¿Dónde nacen" ""
-pcheck "033 AC6 editor en workspace nuevo: Pi arranca con ese workspace" '[ "$(pi_env GEKKO_WORKSPACE)" = editnuevo ]'
+answer "Elige" "editnuevo" && answer "¿Mantener este scope?" "e"
+pcheck "033 AC6 editor con alcance vacío: Pi arranca con ese workspace" '[ "$(pi_env GEKKO_WORKSPACE)" = editnuevo ]'
 check "033 AC6 scope.txt tiene exactamente las dos entradas del editor" '[ "$(grep -vc "^#" "$(ws_dir editnuevo)/scope.txt")" = 2 ]'
 check "033 AC6 la etiqueta del borrador se escribió" 'grep -q "^192.0.2.81  # web" "$(ws_dir editnuevo)/scope.txt" && grep -q "^192.0.2.82/30" "$(ws_dir editnuevo)/scope.txt"'
-check "033 AC9 no queda borrador tras crear" 'no_drafts'
+check "033 AC9 no queda borrador tras editar alcance vacío" 'no_drafts'
 pane_end
 ws_new editviejo 192.0.2.70
 V="$(ws_dir editviejo)/scope.txt"
@@ -451,12 +876,12 @@ check "033 AC8 editor que sale 1: scope.txt idéntico" '[ "$(sha256sum "$V")" = 
 check "033 AC9 no queda borrador tras un editor que falla" 'no_drafts'
 pane_end
 if type -P vi >/dev/null; then
+  ws_new editvi
   EDITOR="vi -u NONE" pane_start
-  answer "Elige" "n" && answer "Nombre:" "editvi" && answer "Elige [1/2]" "1" && answer "Objetivos" "e"
+  answer "Elige" "editvi" && answer "¿Mantener este scope?" "e"
   pcheck "033 AC6 vi real: el editor se abre sobre el borrador" "pane_has 'scope.txt'"
   sleep 0.5
   pane_keys -l "o10.0.0.0/24 red"; pane_keys Escape; pane_keys -l ":wq"; pane_keys Enter
-  answer "¿Dónde nacen" ""
   pcheck "033 AC6 vi real: la entrada llega a scope.txt" 'grep -q "^10.0.0.0/24  # red" "$(ws_dir editvi)/scope.txt"'
   check "033 AC9 no queda borrador tras vi" 'no_drafts'
   pane_end
@@ -475,11 +900,11 @@ tmux -S "$PSOCK" kill-server 2>/dev/null
 # --- REQ-WS-009: el estado del panel es de UN lanzamiento. Dos Pi vivos sobre el mismo workspace no comparten
 # archivo, y lo que dejó un lanzamiento muerto se borra al lanzar (lo de uno vivo no se toca). ---
 touch "$W/hold"
-reset_run; env GEKKO_WORKSPACE=alpha bash "$LAUNCH" </dev/null >/dev/null 2>&1 & L1=$!
+reset_run; env GEKKO_WORKSPACE=alpha bash "$LAUNCH" --dangerously-skip-containment </dev/null >/dev/null 2>&1 & L1=$!
 poll ran; P1="$(pi_env GEKKO_PANEL_STATE)"
 DEAD="$W/.gekko-state/panel.alpha.999999999.json"; : > "$DEAD"; : > "$DEAD.alive"   # pid imposible: nunca vivo
 case "$P1" in */.gekko-state/panel.alpha.*.json) : > "$P1" ;; esac                      # estado del lanzamiento vivo
-reset_run; env GEKKO_WORKSPACE=alpha bash "$LAUNCH" </dev/null >/dev/null 2>&1 & L2=$!
+reset_run; env GEKKO_WORKSPACE=alpha bash "$LAUNCH" --dangerously-skip-containment </dev/null >/dev/null 2>&1 & L2=$!
 poll ran; P2="$(pi_env GEKKO_PANEL_STATE)"
 check "REQ-WS-009 el archivo de panel lleva el workspace y es propio del lanzamiento" 'case "$P1" in */.gekko-state/panel.alpha.*.json) true ;; *) false ;; esac'
 check "REQ-WS-009 dos Pi vivos sobre el mismo workspace publican en archivos distintos" '[ -n "$P1" ] && [ -n "$P2" ] && [ "$P1" != "$P2" ]'
@@ -487,10 +912,14 @@ check "REQ-WS-009 lo de un lanzamiento muerto se borra al lanzar" '[ ! -e "$DEAD
 check "REQ-WS-009 el estado de un lanzamiento vivo no se toca" 'case "$P1" in */.gekko-state/panel.alpha.*.json) [ -e "$P1" ] ;; *) false ;; esac'
 rm -f "$W/hold" "$DEAD" "$DEAD.alive"; wait "$L1" "$L2" 2>/dev/null
 case "$P1" in */.gekko-state/panel.alpha.*.json) rm -f "$P1" ;; esac
+fi # menu
 
+if [ "$PART" = espejo ]; then
+docker_bins
+printf "toolbox\n" > "$(ws_dir alpha)/exec"
+printf "toolbox\n" > "$(ws_dir many)/exec"
 # --- Espejo de shells (spec 011): el lanzador DENTRO de tmux espera a Pi, marca su sesión, instala los atajos
 # sin prefijo y al salir barre ventanas espejo muertas y devuelve todo. Servidores propios en $W/panes. ---
-KS="$W/panes/k1"; KN="$W/panes/kn"; KC="$W/panes/kc"
 ks() { tmux -S "$KS" "$@"; }
 kn() { tmux -S "$KN" "$@"; }
 win_of() { ks display-message -p -t "$1" '#{window_id}'; }                      # ventana activa de una sesión
@@ -535,7 +964,7 @@ ks kill-server 2>/dev/null; kn kill-server 2>/dev/null
 
 # REQ-TUI-025: un lanzador muerto con SIGKILL deja su marca; el siguiente en salir debe limpiarla y devolver los atajos.
 # Tres lanzadores en un servidor propio: la sesión a (SIGKILL), b (salida normal) y c (salida normal, última).
-KT="$W/panes/kt"
+KT="$W/panes/kt"; ws_new beta2 203.0.113.99
 kt() { tmux -S "$KT" "$@"; }
 launcher_session() { # launcher_session <sesión> <workspace>: lanza en segundo plano y anota su pid y su fin
   kt new-session -d -s "$1" -x 100 -y 30 "GEKKO_WORKSPACE=$2 bash '$LAUNCH' </dev/null & echo \$! > '$W/pid.$1'; wait \$!; touch '$W/done.$1'; sleep 60"
@@ -594,7 +1023,7 @@ tmux -S "$KC" kill-server 2>/dev/null; rm -f "$W/pi-rc"
 # Relanzamiento en tmux: lanzador FUERA de tmux con TTY (pty) -> el pi falso recibe el workspace y el
 # servidor tmux (nacido del relanzamiento) NO lo guarda en su entorno global.
 reset_run; touch "$W/hold"
-GEKKO_WORKSPACE=alpha GEKKO_SIDEBAR=1 GEKKO_MOUSE=0 GEKKO_TMUX_THEME=0 python3 -I - "$LAUNCH" <<'PY' >/dev/null 2>&1 &
+GEKKO_PYTHON="$W/selected-python" GEKKO_PG_ADMIN_PASSWORD=synthetic-secret GEKKO_WORKSPACE=alpha GEKKO_SIDEBAR=1 GEKKO_MOUSE=0 GEKKO_TMUX_THEME=0 python3 -I - "$LAUNCH" <<'PY' >/dev/null 2>&1 &
 import fcntl, os, pty, select, struct, sys, termios, time
 pid, fd = pty.fork()
 if pid == 0:
@@ -619,6 +1048,7 @@ PTY_PID=$!
 pcheck "Relanzamiento: el pi falso corre dentro de tmux con el workspace elegido" '[ "$(pi_env GEKKO_WORKSPACE)" = alpha ]'
 check "Relanzamiento: el scope es el del workspace" '[ "$(pi_env GEKKO_SCOPE)" = "$(ws_dir alpha)/scope.txt" ]'
 check "Relanzamiento: ocurrió dentro de tmux (TMUX presente)" 'pi_has TMUX'
+check "093 tmux conserva el intérprete elegido y excluye la clave administrativa" '[ "$(pi_env GEKKO_PYTHON)" = "$W/selected-python" ] && ! pi_has GEKKO_PG_ADMIN_PASSWORD && ! tmux show-environment -g | grep -q "^GEKKO_PG_ADMIN_PASSWORD="'
 check "Relanzamiento: el entorno GLOBAL del servidor tmux no contiene GEKKO_WORKSPACE" 'tmux show-environment -g >/dev/null 2>&1 && ! tmux show-environment -g | grep -q "^GEKKO_WORKSPACE"'
 # REQ-WS-009: el rail lee el archivo que publica SU Pi, también cuando lo reabre el hook de redimensionado
 # (el hook corre desde el servidor tmux, que no hereda el entorno de Pi).
@@ -631,116 +1061,18 @@ tmux resize-window -t "$RWIN" -x 180 -y 50 2>/dev/null
 pcheck "REQ-WS-009 el rail reabierto por el redimensionado sigue leyendo ese archivo" '[ -n "$PSTATE" ] && rail pane_start_command | grep -qF "$PSTATE"'
 rm -f "$W/hold"
 wait "$PTY_PID" 2>/dev/null
+fi # espejo
 
+if [ "$PART" = toolbox ]; then
 # Spec 013: launcher wiring with local Docker/ACL doubles.
-cat > "$W/bin/docker" <<'DOCKER'
-#!/bin/bash
-printf '%s\n' "$*" >> "$GEKKO_WS_ROOT/docker-calls"
-TBX_ID="${TBX_ID:-$(printf 'ab%.0s' $(seq 1 32))}"
-TBX_NET_ID="$(printf 'cd%.0s' $(seq 1 32))"
-TBX_OP_ID="$(printf 'ef%.0s' $(seq 1 32))"
-TBX_CLASH_NET_ID="$(printf '99%.0s' $(seq 1 32))"
-case "$1" in
-  version) [ "${TBX_DOCKER_MISSING:-0}" = 0 ] || { echo ENOENT >&2; exit 127; }; [ "${TBX_DOCKER_FAIL:-0}" = 0 ] || { echo "daemon unavailable" >&2; exit 1; }; echo 29 ;;
-  image) [ "${TBX_IMAGE_MISSING:-0}" = 0 ] || exit 1; echo sha256:test ;;
-  inspect)
-    if [ "${4:-}" = "--format" ]; then # consulta del aviso de salida del lanzador (REQ-WS-012) o gekko-op.sh
-      fmt="${5:-}"; target="${@: -1}"
-      if [ "$fmt" = '{{.Id}} {{.State.Running}} {{.HostConfig.NetworkMode}}' ]; then
-        case "$target" in
-          gekko-op-*)  st="${OP_EXIT:-absent}"; id="$TBX_OP_ID"; nm="${OP_NET_MODE:-container:$TBX_NET_ID}" ;;
-          gekko-net-*) st="${NET_EXIT:-${TBX_EXIT:-absent}}"; id="$TBX_NET_ID"; nm="bridge" ;;
-          *)           st="${TBX_EXIT:-absent}"; id="$TBX_ID"; nm="container:$TBX_NET_ID" ;;
-        esac
-        case "$st" in
-          absent) echo 'Error: No such object' >&2; exit 1 ;;
-          error)  echo 'daemon timeout' >&2; exit 1 ;;
-          running) echo "$id true $nm" ;;
-          *) echo "$id false $nm" ;;
-        esac
-        exit 0
-      fi
-      case "$target" in
-        gekko-op-*)  st="${OP_EXIT:-absent}" ;;
-        gekko-net-*) st="${NET_EXIT:-absent}" ;;
-        *)           st="${TBX_EXIT:-stopped}" ;;
-      esac
-      case "$st" in absent) exit 1 ;; hang) exec sleep 30 ;; running) echo true ;; *) echo false ;; esac
-      exit 0
-    fi
-    # Spec 030: dos contenedores. El lateral gekko-net-<ws> acompaña al del modelo salvo que TBX_NET_STATE diga otra cosa.
-    hostcfg='"Privileged":false,"Init":true,"CapDrop":["CAP_MKNOD"],"PidMode":"","IpcMode":"private","UsernsMode":"","SecurityOpt":null,"PortBindings":{},"PublishAllPorts":false,"ExtraHosts":null,"Dns":null,"DeviceRequests":null,"RestartPolicy":{"Name":"no"}'
-    case "${@: -1}" in
-      "$TBX_CLASH_NET_ID")
-        echo "[{\"Id\":\"$TBX_CLASH_NET_ID\",\"Name\":\"/gekko-net-${TBX_OVPN_CLASH_WS:-other}\",\"State\":{\"Running\":${TBX_OVPN_CLASH_RUN:-true}},\"Mounts\":[{\"Destination\":\"/vpn/target.ovpn\",\"Source\":\"${TBX_OVPN_CLASH_PATH:-}\"}]}]"
-        exit 0 ;;
-      gekko-net-*)
-        case "${TBX_NET_STATE:-${TBX_STATE:-absent}}" in
-          absent) echo 'Error: No such object' >&2; exit 1 ;;
-          stopped) net_running=false ;;
-          *) net_running=true ;;
-        esac
-        [ "${TBX_STATE:-absent}" != stopped ] || [ -n "${TBX_NET_STATE:-}" ] || net_running=true
-        echo "[{\"Id\":\"$TBX_NET_ID\",\"Image\":\"sha256:test\",\"NetworkSettings\":{\"Networks\":{\"bridge\":{}}},\"Config\":{\"Cmd\":[\"sleep\",\"infinity\"],\"Entrypoint\":null,\"User\":\"\"},\"HostConfig\":{\"NetworkMode\":\"bridge\",\"CapAdd\":[\"CAP_NET_ADMIN\"],\"Devices\":[{\"PathOnHost\":\"/dev/net/tun\",\"PathInContainer\":\"/dev/net/tun\",\"CgroupPermissions\":\"rwm\"}],$hostcfg},\"State\":{\"Running\":$net_running},\"Mounts\":[]}]"
-        exit 0 ;;
-      gekko-op-*)
-        case "${OP_STATE:-absent}" in
-          absent) echo 'Error: No such object' >&2; exit 1 ;;
-          refuse) echo '[{"State":{"Running":true},"Mounts":[]}]'; exit 0 ;;
-          stopped|running)
-            op_running=false; [ "$OP_STATE" = running ] && op_running=true
-            ws="$GEKKO_WS_ROOT/engagements/boxed"
-            sdir="$GEKKO_WS_ROOT/.gekko-state/op-socks/boxed"
-            ro() { printf ',{"Type":"bind","Propagation":"rprivate","Source":"%s","Destination":"%s","RW":false}' "$1" "$1"; }
-            echo "[{\"Id\":\"$TBX_OP_ID\",\"Image\":\"sha256:test\",\"NetworkSettings\":{\"Networks\":{}},\"Config\":{\"Cmd\":[\"sleep\",\"infinity\"],\"Entrypoint\":null,\"User\":\"\"},\"HostConfig\":{\"NetworkMode\":\"container:$TBX_NET_ID\",\"CapAdd\":null,\"Devices\":[],$hostcfg},\"State\":{\"Running\":$op_running},\"Mounts\":[{\"Type\":\"bind\",\"Propagation\":\"rprivate\",\"Source\":\"$ws\",\"Destination\":\"$ws\",\"RW\":true}$(ro "$GEKKO_WS_ROOT/.claude/tools")$(ro "$ws/exec")$(ro "$ws/scope.txt")$(ro "$ws/AUTHORIZATION.md"),{\"Type\":\"bind\",\"Propagation\":\"rprivate\",\"Source\":\"$sdir\",\"Destination\":\"/run/gekko-op\",\"RW\":true},{\"Type\":\"tmpfs\",\"Source\":\"\",\"Destination\":\"$ws/.pi-sessions\",\"RW\":true,\"Propagation\":\"\"}]}]"
-            exit 0 ;;
-        esac ;;
-    esac
-    case "${TBX_STATE:-absent}" in
-      absent) echo 'Error: No such object' >&2; exit 1 ;;
-      refuse) echo '[{"State":{"Running":true},"Mounts":[]}]' ;;
-      stopped|running)
-        running=false; [ "$TBX_STATE" = running ] && running=true
-        ws="$GEKKO_WS_ROOT/engagements/boxed"
-        ro() { printf ',{"Type":"bind","Propagation":"rprivate","Source":"%s","Destination":"%s","RW":false}' "$1" "$1"; }
-        echo "[{\"Id\":\"$TBX_ID\",\"Image\":\"sha256:test\",\"NetworkSettings\":{\"Networks\":{}},\"Config\":{\"Cmd\":[\"sleep\",\"infinity\"],\"Entrypoint\":null,\"User\":\"\"},\"HostConfig\":{\"NetworkMode\":\"container:$TBX_NET_ID\",\"CapAdd\":null,\"Devices\":[],$hostcfg},\"State\":{\"Running\":$running},\"Mounts\":[{\"Type\":\"bind\",\"Propagation\":\"rprivate\",\"Source\":\"$ws\",\"Destination\":\"$ws\",\"RW\":true}$(ro "$GEKKO_WS_ROOT/.claude/tools")$(ro "$ws/exec")$(ro "$ws/scope.txt")$(ro "$ws/AUTHORIZATION.md"),{\"Type\":\"tmpfs\",\"Source\":\"\",\"Destination\":\"$ws/.pi-sessions\",\"RW\":true,\"Propagation\":\"\"}]}]"
-        ;;
-    esac ;;
-  exec) # el filtro en el lateral: cargar, releer, ¿corre openvpn?
-    case " $* " in
-      *" flush ruleset;"*)
-        case " $* " in
-          *"set private {"*) printf internet > "$GEKKO_WS_ROOT/.fake-egress-ruleset" ;;
-          *'oifname "tun*"'*) printf vpn > "$GEKKO_WS_ROOT/.fake-egress-ruleset" ;;
-          *) printf scope > "$GEKKO_WS_ROOT/.fake-egress-ruleset" ;;
-        esac ;;
-      *" list "*) [ "${TBX_FILTER_FAIL:-0}" = 0 ] || exit 1
-        case "$(cat "$GEKKO_WS_ROOT/.fake-egress-ruleset" 2>/dev/null || echo scope)" in
-          internet)
-            printf 'table inet gekko {\n set private { type ipv4_addr; flags interval; auto-merge; elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } }\n chain c_out { type filter hook output priority filter; policy drop;\n  oifname "lo" accept\n  ip daddr @scope accept\n  oifname "eth*" ip daddr != @private accept\n }\n chain c_in { type filter hook input priority filter; policy drop;\n  iifname "lo" accept\n  ip saddr @scope accept\n  iifname "eth*" meta nfproto ipv4 ct state established,related accept\n }\n chain c_fwd { type filter hook forward priority filter; policy drop;\n }\n}\ntable netdev gekko {\n set private { type ipv4_addr; flags interval; auto-merge; elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } }\n chain c_egress { type filter hook egress devices = { "eth*", "tun*" } priority filter; policy drop;\n  oifname "eth*" ether type arp accept\n  ip daddr @scope accept\n  oifname "eth*" ip daddr != @private accept\n }\n}\n' ;;
-          vpn)
-            printf 'table inet gekko {\n chain c_out { type filter hook output priority filter; policy drop;\n  oifname "lo" accept\n  oifname "tun*" ip daddr @scope accept\n  oifname "eth0" ip daddr 203.0.113.7 udp dport 1194 accept\n }\n chain c_in { type filter hook input priority filter; policy drop;\n  iifname "lo" accept\n  iifname "tun*" ip saddr @scope accept\n  iifname "eth0" ip saddr 203.0.113.7 udp sport 1194 accept\n }\n chain c_fwd { type filter hook forward priority filter; policy drop;\n }\n}\ntable netdev gekko {\n chain c_egress { type filter hook egress devices = { "eth*", "tun*" } priority filter; policy drop;\n  oifname "eth*" ether type arp accept\n  oifname "tun*" ip daddr @scope accept\n  oifname "eth0" ip daddr 203.0.113.7 udp dport 1194 accept\n }\n}\n' ;;
-          *)
-            printf 'table inet gekko {\n chain c_out { type filter hook output priority filter; policy drop;\n  oifname "lo" accept\n  ip daddr @scope accept\n }\n chain c_in { type filter hook input priority filter; policy drop;\n  iifname "lo" accept\n  ip saddr @scope accept\n }\n chain c_fwd { type filter hook forward priority filter; policy drop;\n }\n}\ntable netdev gekko {\n chain c_egress { type filter hook egress devices = { "eth*", "tun*" } priority filter; policy drop;\n  oifname "eth*" ether type arp accept\n  ip daddr @scope accept\n }\n}\n' ;;
-        esac ;;
-      *" pgrep "*) exit 1 ;;
-    esac ;;
-  ps)
-    [ -n "${TBX_OVPN_CLASH_WS:-}" ] && echo "$TBX_CLASH_NET_ID"
-    exit 0 ;;
-  stop) : ;;
-  run) case " $* " in *" --name gekko-net-"*) echo "$TBX_NET_ID"; exit 0 ;; *" --name gekko-op-"*) echo "$TBX_OP_ID"; exit 0 ;; esac
-       [ -d "$GEKKO_WS_ROOT/engagements/${TBX_RUN_WS:-boxed}/.pi-sessions" ] && echo yes > "$GEKKO_WS_ROOT/sessions-dir-at-run"; echo "$TBX_ID" ;;
-  start) echo "$2" ;;
-  *) exit 1 ;;
-esac
-DOCKER
-printf '#!/bin/sh\n[ "${TBX_ACL_FAIL:-0}" = 0 ] || exit 1\nexit 0\n' > "$W/bin/setfacl"
-chmod +x "$W/bin/docker" "$W/bin/setfacl"
-TBX_FAKE_ID="$(printf 'ab%.0s' $(seq 1 32))"
-ws_new boxed --exec toolbox 192.0.2.20
+docker_double
 TBX_STATE=stopped node --no-warnings --experimental-strip-types "$REPO/toolbox/gekko-workspace.ts" new clash 192.0.2.30 >/dev/null 2>"$W/err"; RC=$?
 check "TBX-013 CLI new: con gekko-tb-<nombre> existente sale ≠ 0, no crea el workspace y dice cómo borrarlo" '[ "$RC" -ne 0 ] && [ ! -e "$(ws_dir clash)" ] && grep -q "docker rm -f gekko-tb-clash" "$W/err"'
+TBX_STATE=stopped pane_start
+answer "Elige" "n" && answer "Nombre:" "clash-menu090"
+pcheck "090 T3 detecta contenedor del mismo nombre antes del tipo" 'pane_has "gekko-tb-clash-menu090" && ! pane_has "Elige [1/2]"'
+check "090 T3 esa colisión no publica ni arranca Pi" '[ ! -e "$(ws_dir clash-menu090)" ] && [ ! -e "$(decision090 clash-menu090)" ] && ! ran'
+pane_end
 TBX_STATE=running ws_new boxed --exec toolbox 192.0.2.20
 check "TBX-013 CLI new sobre un workspace existente con su contenedor sigue funcionando" '[ $? -eq 0 ] && [ -f "$(ws_dir boxed)/scope.txt" ]'
 launch_plain GEKKO_WORKSPACE=boxed GEKKO_TMUX_DIR=/tmp/foreign-sockets TBX_EXIT=running
@@ -755,10 +1087,6 @@ check "030 launcher: orden lateral, filtro con el scope del archivo, relectura, 
 check "TBX H2: .pi-sessions existía en el host cuando se creó el contenedor y Pi usa esa ruta" '[ -f "$W/sessions-dir-at-run" ] && [ "$(pi_env PI_CODING_AGENT_SESSION_DIR)" = "$(ws_dir boxed)/.pi-sessions" ]'
 check "TBX H2/M3: run enmascara .pi-sessions con tmpfs y monta exec, scope.txt y AUTHORIZATION.md de sólo lectura" 'grep -q -- "--mount type=tmpfs,destination=$W/engagements/boxed/.pi-sessions" "$W/docker-calls" && for f in exec scope.txt AUTHORIZATION.md; do grep -q -- "-v $W/engagements/boxed/$f:$W/engagements/boxed/$f:ro" "$W/docker-calls" || exit 1; done'
 check "TBX launcher: run monta workspace rw y tools ro" 'grep -q -- "-v $W/engagements/boxed:$W/engagements/boxed" "$W/docker-calls" && grep -q -- "-v $W/.claude/tools:$W/.claude/tools:ro" "$W/docker-calls"'
-pane_start
-answer "Elige" "n" && answer "Nombre:" "boxedmenu" && answer "Elige [1/2]" "1" && answer "Objetivos" "192.0.2.21" && answer "¿Dónde nacen" "toolbox" && answer "¿Salida de red" ""
-pcheck "TBX menú: toolbox se guarda y Pi recibe el modo" '[ "$(cat "$(ws_dir boxedmenu)/exec")" = toolbox ] && [ "$(pi_env GEKKO_EXEC)" = toolbox ]'
-pane_end
 ws_new boxedmenu --exec toolbox 192.0.2.21
 launch_plain GEKKO_WORKSPACE=boxedmenu
 check "TBX modo guardado: toolbox sin preguntar" '[ "$RC" = 0 ] && [ "$(pi_env GEKKO_EXEC)" = toolbox ]'
@@ -775,6 +1103,9 @@ check "TBX montajes ajenos: rehúsa y Pi no arranca" '[ "$RC" != 0 ] && ! ran &&
 : > "$W/docker-calls"
 launch_plain GEKKO_WORKSPACE=boxed TBX_FILTER_FAIL=1
 check "030 filtro que no se puede releer: Pi no arranca, no se crea el contenedor del modelo y el lateral nuevo se detiene" '[ "$RC" != 0 ] && ! ran && grep -q "sin filtro no hay toolbox" "$W/err" && ! grep -q "^run .*gekko-tb-boxed" "$W/docker-calls" && grep -q "^stop $(printf "cd%.0s" $(seq 1 32))$" "$W/docker-calls"'
+: > "$W/docker-calls"
+launch_plain GEKKO_WORKSPACE=boxed
+check "090 T7 reintento después de filtro fallido conserva Toolbox" '[ "$RC" = 0 ] && ran && [ "$(pi_env GEKKO_EXEC)" = toolbox ] && grep -q "^run .*gekko-tb-boxed" "$W/docker-calls"'
 launch_plain GEKKO_WORKSPACE=boxed TBX_STATE=running TBX_NET_STATE=absent
 check "030 contenedor del modelo sin su lateral: rehúsa y Pi no arranca" '[ "$RC" != 0 ] && ! ran && grep -q "no se adopta" "$W/err"'
 : > "$W/docker-calls"
@@ -783,11 +1114,11 @@ check "TBX imagen ausente: falla antes de Pi y nombra build" '[ "$RC" != 0 ] && 
 launch_plain GEKKO_WORKSPACE=boxed TBX_ACL_FAIL=1
 check "TBX ACL fallida: falla antes de Docker run y Pi" '[ "$RC" != 0 ] && ! ran && ! grep -q "^run " "$W/docker-calls"'
 mkdir -p "$W/no-docker-bin"
-for cmd in bash pi node tmux python3 grep head sed git dirname mkdir chmod; do ln -sf "$(command -v "$cmd")" "$W/no-docker-bin/$cmd"; done
+for cmd in bash pi node tmux python3 grep head sed git dirname mkdir chmod flock; do ln -sf "$(command -v "$cmd")" "$W/no-docker-bin/$cmd"; done
 reset_run; env GEKKO_WORKSPACE=boxed PATH="$W/no-docker-bin" bash "$LAUNCH" </dev/null >"$W/out" 2>"$W/err"; RC=$?
 check "TBX Docker ausente real en PATH: falla antes de Pi" '[ "$RC" != 0 ] && ! ran && grep -q "docker no está instalado" "$W/err"'
 : > "$W/docker-calls"
-launch_plain GEKKO_WORKSPACE=alpha GEKKO_EXEC=toolbox GEKKO_TOOLBOX=foreign
+launch_os GEKKO_WORKSPACE=alpha GEKKO_EXEC=toolbox GEKKO_TOOLBOX=foreign
 check "TBX modo OS: no usa Docker y descarta entorno toolbox" '[ "$RC" = 0 ] && [ "$(pi_env GEKKO_EXEC)" = os ] && ! pi_has GEKKO_TOOLBOX && ! grep -qv -- "--format" "$W/docker-calls"'
 check "TBX AC6: banner y prompt explican modo OS" 'grep -Eq "shells[[:space:]]+os" "$W/err" && grep -q "born on this host" "$RUN/prompt.md"'
 launch_plain GEKKO_WORKSPACE=boxed TBX_DOCKER_FAIL=1
@@ -804,7 +1135,10 @@ check "TBX M3: exec FIFO impide Pi sin quedarse leyendo" '[ "$RC" != 0 ] && ! ra
 rm -f "$(ws_dir boxed)/exec"; printf 'toolbox\n' > "$(ws_dir boxed)/exec"
 launch_plain GEKKO_WORKSPACE=boxed TBX_STATE=running
 check "TBX L9: el prompt sale del modo ya resuelto" '[ "$RC" = 0 ] && grep -q "INSIDE the container" "$RUN/prompt.md"'
+fi # toolbox
 
+if [ "$PART" = salida ]; then
+docker_double
 # Spec 014 (REQ-WS-011, REQ-WS-012, AC11, AC19, AC20): enlace simbólico, aviso de salida, banner, modo guardado.
 ln -s "$(ws_dir beta)" "$W/engagements/linked"
 launch_plain GEKKO_WORKSPACE=linked
@@ -819,28 +1153,28 @@ launch_plain GEKKO_WORKSPACE=boxed TBX_STATE=running TBX_EXIT=stopped
 check "WS-012 fuera de tmux, contenedor detenido al salir: no avisa" '[ "$RC" = 0 ] && ! grep -q "contenedor activo" "$W/err"'
 launch_plain GEKKO_WORKSPACE=boxed TBX_STATE=running TBX_EXIT=absent
 check "WS-012 fuera de tmux, contenedor inexistente al salir: no avisa" '[ "$RC" = 0 ] && ! grep -q "contenedor activo" "$W/err"'
-launch_plain GEKKO_WORKSPACE=alpha TBX_EXIT=running
+launch_os GEKKO_WORKSPACE=alpha TBX_EXIT=running
 check "WS-012 fuera de tmux, lanzado en os pero con el contenedor levantado en vivo: avisa por el estado, no por el modo" '[ "$RC" = 0 ] && [ "$(pi_env GEKKO_EXEC)" = os ] && grep -qF "gekko-tb-alpha (y su red gekko-net-alpha); apagar: docker rm -f gekko-tb-alpha gekko-net-alpha" "$W/err"'
 : > "$W/docker-calls"
-launch_plain GEKKO_WORKSPACE=none TBX_EXIT=running
+launch_os GEKKO_WORKSPACE=none TBX_EXIT=running
 check "WS-012 sin workspace (none): no consulta docker ni avisa" '[ "$RC" = 0 ] && ! grep -q "contenedor activo" "$W/err" && ! grep -q -- "--format" "$W/docker-calls"'
-reset_run; start=$SECONDS; env GEKKO_WORKSPACE=alpha TBX_EXIT=hang bash "$LAUNCH" </dev/null >"$W/out" 2>"$W/err"; RC=$?
+reset_run; start=$SECONDS; env GEKKO_WORKSPACE=alpha TBX_EXIT=hang bash "$LAUNCH" --dangerously-skip-containment </dev/null >"$W/out" 2>"$W/err"; RC=$?
 check "WS-012 un docker colgado no cuelga la salida (plazo) ni avisa" '[ "$RC" = 0 ] && [ $((SECONDS - start)) -lt 15 ] && ! grep -q "contenedor activo" "$W/err"'
 mkdir -p "$W/no-docker-bin2"
 for cmd in bash pi node tmux python3 grep head sed git dirname mkdir chmod cat rm env sort tr date timeout awk uname mktemp ls id cp touch; do c="$(command -v "$cmd")" && ln -sf "$c" "$W/no-docker-bin2/$cmd"; done
-reset_run; env GEKKO_WORKSPACE=alpha PATH="$W/no-docker-bin2" bash "$LAUNCH" </dev/null >"$W/out" 2>"$W/err"; RC=$?
-check "WS-012 sin binario docker: lanza, sale 0 y no imprime aviso ni error" '[ "$RC" = 0 ] && ran && ! grep -q "contenedor activo" "$W/err" && ! grep -v "^ *runtime " "$W/err" | grep -qi "docker"'  # la línea runtime trae la ruta real de pi, que aquí se llama no-docker-bin2
+reset_run; env GEKKO_WORKSPACE=alpha PATH="$W/no-docker-bin2" bash "$LAUNCH" --dangerously-skip-containment </dev/null >"$W/out" 2>"$W/err"; RC=$?
+check "WS-012 sin binario docker: lanza, sale 0 y no imprime aviso ni error" '[ "$RC" = 0 ] && ran && ! grep -q "contenedor activo" "$W/err" && ! grep -v "^ *runtime \| archivos del arnés " "$W/err" | grep -qi "docker"'  # runtime trae la ruta de pi (no-docker-bin2); el aviso del arnés, archivos sin commit (Dockerfile.pi)
 echo 7 > "$W/pi-rc"
-launch_plain GEKKO_WORKSPACE=alpha TBX_EXIT=running
+launch_os GEKKO_WORKSPACE=alpha TBX_EXIT=running
 check "WS-012 fuera de tmux en os (sin exec): el código de salida de Pi se conserva y el aviso sale" '[ "$RC" = 7 ] && grep -q "contenedor activo" "$W/err"'
 launch_plain GEKKO_WORKSPACE=boxed TBX_STATE=running TBX_EXIT=running
 check "WS-012 fuera de tmux en toolbox: el código de salida de Pi se conserva" '[ "$RC" = 7 ]'
 rm -f "$W/pi-rc"
 
 # Aviso de salida DENTRO de tmux: antes lo tapaba `exec >/dev/null` de cleanup_after_pi.
-tmux_notice_case() { # nombre workspace TBX_EXIT esperado(1 = debe avisar)
+tmux_notice_case() { # nombre workspace TBX_EXIT esperado(1 = debe avisar) [flag]
   NOTICE_WS="$2"; rm -f "$W/rc.n" "$W/err.n"
-  tmux -S "$KC" -f /dev/null new-session -d -s n -x 200 -y 50 "GEKKO_WORKSPACE=$2 TBX_EXIT=$3 bash '$LAUNCH' 2>'$W/err.n'; echo \$? > '$W/rc.n'; sleep 30"
+  tmux -S "$KC" -f /dev/null new-session -d -s n -x 200 -y 50 "GEKKO_WORKSPACE=$2 TBX_EXIT=$3 bash '$LAUNCH' ${5:-} </dev/null 2>'$W/err.n'; echo \$? > '$W/rc.n'; sleep 30"
   pcheck "WS-012 dentro de tmux ($1): el lanzador termina" '[ -f "$W/rc.n" ]'
   if [ "$4" = 1 ]; then check "WS-012 dentro de tmux ($1): avisa" 'grep -qF "contenedor activo: gekko-tb-$NOTICE_WS (y su red gekko-net-$NOTICE_WS); apagar: docker rm -f gekko-tb-$NOTICE_WS gekko-net-$NOTICE_WS" "$W/err.n"'
   else check "WS-012 dentro de tmux ($1): no avisa" '! grep -q "contenedor activo" "$W/err.n"'; fi
@@ -851,12 +1185,12 @@ tmux_notice_case "toolbox en marcha" boxed running 1
 check "WS-012 dentro de tmux: el código de Pi se conserva junto al aviso" '[ "$(cat "$W/rc.n")" = 7 ]'
 rm -f "$W/pi-rc"
 tmux_notice_case "toolbox detenido" boxed stopped 0
-tmux_notice_case "os con contenedor levantado en vivo" alpha running 1
+tmux_notice_case "os con contenedor levantado en vivo" alpha running 1 --dangerously-skip-containment
 
 # AC11: el modo guardado en `exec` (lo que escribe writeExecMode) manda en el siguiente lanzamiento, sin preguntar.
 save_mode() { WM_MODULE="$REPO/toolbox/gekko-workspace.ts" WM_DIR="$(ws_dir boxed)" WM_MODE="$1" node --no-warnings --experimental-strip-types -e 'import(process.env.WM_MODULE).then((m) => m.writeExecMode(process.env.WM_DIR, process.env.WM_MODE))'; }
 save_mode os
-launch_plain GEKKO_WORKSPACE=boxed
+launch_os GEKKO_WORKSPACE=boxed
 check "AC11 un modo guardado como os: el lanzamiento arranca en os sin preguntar ni tocar docker" '[ "$RC" = 0 ] && [ "$(pi_env GEKKO_EXEC)" = os ] && ! pi_has GEKKO_TOOLBOX'
 check "AC20 el banner dice que el modo es el del lanzamiento" 'grep -Eq "^ +shells +os \(al lanzar\)" "$W/err"'
 save_mode toolbox
@@ -867,10 +1201,10 @@ check "AC11 un modo guardado como toolbox: el lanzamiento arranca en toolbox sin
 mkdir -p "$W/setup-bin"
 for cmd in node npm tmux git python3 grep head sed dirname; do ln -sf "$(command -v "$cmd")" "$W/setup-bin/$cmd"; done
 GEKKO_SETUP_CHECK_ONLY=1 PATH="$W/setup-bin" /bin/bash "$REPO/setup.sh" > "$W/setup.out" 2>&1; SETUP_RC=$?
-check "T11 setup: Docker/setfacl faltantes no bloquean OS y se avisan" '[ "$SETUP_RC" = 0 ] && grep -q "modo OS disponible; modo toolbox requiere: docker setfacl" "$W/setup.out"'
+check "T11 setup: Docker/setfacl faltantes no bloquean OS y se avisan" '[ "$SETUP_RC" = 0 ] && grep -q "OS mode available; toolbox mode requires: docker setfacl" "$W/setup.out"'
 ln -sf "$(command -v docker)" "$W/setup-bin/docker"
 GEKKO_SETUP_CHECK_ONLY=1 PATH="$W/setup-bin" /bin/bash "$REPO/setup.sh" > "$W/setup.out" 2>&1; SETUP_RC=$?
-check "T11 setup: avisa que setfacl sólo hace falta en toolbox" '[ "$SETUP_RC" = 0 ] && grep -q "modo toolbox requiere: setfacl" "$W/setup.out"'
+check "T11 setup: avisa que setfacl sólo hace falta en toolbox" '[ "$SETUP_RC" = 0 ] && grep -q "toolbox mode requires: setfacl" "$W/setup.out"'
 
 # Spec 072: copia y perfil descartables. Ni Pi ni el Provider hacen trabajo real.
 setup_copy="$W/setup-copy"
@@ -878,37 +1212,66 @@ setup_cfg="$W/setup-profile"
 mkdir -p "$setup_copy/tools" "$setup_copy/toolbox" "$setup_copy/.claude/tools/findings_pkg" "$setup_cfg"
 cp "$REPO/setup.sh" "$setup_copy/"
 cp "$REPO"/tools/setup_profile.py "$REPO"/tools/setup_compat.py "$REPO"/tools/setup-capabilities.json "$setup_copy/tools/"
+cp "$REPO"/tools/setup_onboarding.py "$REPO"/tools/setup-pi-lock.json "$setup_copy/tools/"
 cp "$REPO/toolbox/models.json" "$setup_copy/toolbox/"
 cp "$REPO"/.claude/tools/findings_pkg/*.py "$setup_copy/.claude/tools/findings_pkg/"
 printf '%s\n' '#!/bin/sh' 'if [ "$1" = --version ]; then echo 1.12.0; else exit 90; fi' > "$W/setup-bin/pi"
 printf '%s\n' '#!/bin/sh' 'printf 200' > "$W/setup-bin/curl"
 chmod 700 "$W/setup-bin/pi" "$W/setup-bin/curl"
+
+# REQ-CFG-003: con IUTF8 desactivado, Retroceso puede dejar el primer byte de la ñ antes del puerto.
+cp -R "$setup_copy" "$W/setup-tty"
+cp "$REPO/toolbox/scope.txt.example" "$W/setup-tty/toolbox/"
+PATH="$W/setup-bin:$PATH" HOME="$W" PI_CODING_AGENT_DIR="$W/tty-profile" GEKKO_LLM_URL='' GEKKO_LLM_KEY=fixture GEKKO_PROVIDER_KEY=fixture GEKKO_MODEL=fixture-model \
+  LC_ALL=C INPUTRC=/dev/null TERM=xterm python3 -I - "$W/setup-tty/setup.sh" > "$W/setup-tty.out" 2>&1 <<'PY'
+import os, pty, select, subprocess, sys, termios
+master, slave = pty.openpty()
+attrs = termios.tcgetattr(slave)
+attrs[0] &= ~getattr(termios, "IUTF8", 0x4000)  # Linux
+attrs[6][termios.VERASE] = b"\x7f"
+termios.tcsetattr(slave, termios.TCSANOW, attrs)
+child = subprocess.Popen(["/bin/bash", sys.argv[1]], stdin=slave, stderr=slave)
+try:
+    output = b""
+    while b"Own server endpoint" not in output:
+        if not select.select([master], [], [], 5)[0]:
+            sys.exit(1)
+        output += os.read(master, 4096)
+    os.write(master, "http://192.0.2.1ñ\x7f:8080/v1\n".encode())
+    sys.exit(child.wait(timeout=60))
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+PY
+SETUP_RC=$?
+check "setup: Retroceso borra el carácter completo al escribir el endpoint" '[ "$SETUP_RC" = 0 ] && grep -Fxq "export GEKKO_LLM_URL=\"$GEKKO_LLM_URL\"" "$W/setup-tty/.gekko-state/env"'
+
 printf '%s\n' '{"providers":{"propio":{"baseUrl":"local"}}}' > "$setup_cfg/models.json"
 profile_before="$(sha256sum "$setup_cfg/models.json")"
-lite_model_saved="$GEKKO_MODEL"; unset GEKKO_MODEL  # Gekko-Lite: the suite exports GEKKO_MODEL for the launcher; spec 072 needs it unset (saved model wins)
 profile_setup() {
-  PATH="$W/setup-bin:$PATH" PI_CODING_AGENT_DIR="$setup_cfg" GEKKO_LLM_KEY=private-fixture-token \
+  PATH="$W/setup-bin:$PATH" PI_CODING_AGENT_DIR="$setup_cfg" GEKKO_MODEL="${GEKKO_MODEL:-fixture-custom}" GEKKO_LLM_KEY=private-fixture-token \
     GEKKO_PROVIDER_KEY=private-fixture-provider /bin/bash "$setup_copy/setup.sh" "$@"
 }
-GEKKO_MODEL=fixture-base profile_setup --update </dev/null > "$W/setup-cancel.out" 2>&1; SETUP_RC=$?
-check "095 vista previa: incluye el Pi efectivo" 'grep -Fq "ejecutable $W/setup-bin/pi" "$W/setup-cancel.out"'
-check "072 cancelar: perfil y estado local intactos" '[ "$SETUP_RC" = 0 ] && grep -q cancelada "$W/setup-cancel.out" && [ ! -e "$setup_cfg/.gekko-profile" ] && [ ! -e "$setup_copy/.gekko-state" ]'
-check "072 vista previa: creación y modificación sin datos privados" 'grep -q "crear settings.json" "$W/setup-cancel.out" && grep -q "modificar models.json" "$W/setup-cancel.out" && ! grep -q private-fixture "$W/setup-cancel.out"'
+profile_setup --update </dev/null > "$W/setup-cancel.out" 2>&1; SETUP_RC=$?
+check "095 vista previa: incluye el Pi efectivo" 'grep -Fq "executable $W/setup-bin/pi" "$W/setup-cancel.out"'
+check "072 cancelar: perfil y estado local intactos" '[ "$SETUP_RC" = 0 ] && grep -q "update cancelled" "$W/setup-cancel.out" && [ ! -e "$setup_cfg/.gekko-profile" ] && [ ! -e "$setup_copy/.gekko-state" ]'
+check "072 vista previa: creación y modificación sin datos privados" 'grep -q "create settings.json" "$W/setup-cancel.out" && grep -q "modify models.json" "$W/setup-cancel.out" && ! grep -q private-fixture "$W/setup-cancel.out"'
 GEKKO_MODEL=fixture-custom profile_setup --update --yes > "$W/setup-apply.out" 2>&1; SETUP_RC=$?
-profile_operation="$(sed -n 's/.*operación de recuperación //p' "$W/setup-apply.out")"
+profile_operation="$(sed -n 's/.*recovery operation //p' "$W/setup-apply.out")"
 check "072 aplicar: proveedor propio, credenciales privadas y operación recuperable" '[ "$SETUP_RC" = 0 ] && [ -n "$profile_operation" ] && grep -q propio "$setup_cfg/models.json" && [ "$(stat -c %a "$setup_copy/.gekko-state/env")" = 600 ] && ! grep -q private-fixture "$W/setup-apply.out"'
 profile_receipt="$(sha256sum "$setup_cfg/.gekko-profile")"
 profile_setup --update --yes > "$W/setup-repeat.out" 2>&1; SETUP_RC=$?
 check "072 repetir: el perfil idéntico no crea otro recibo" '[ "$SETUP_RC" = 0 ] && [ "$(sha256sum "$setup_cfg/.gekko-profile")" = "$profile_receipt" ]'
-check "072 modelo guardado y vista previa sin cambios" 'grep -q "provider/fixture-custom" "$setup_cfg/modealias.json" && grep -q "perfil sin cambios" "$W/setup-repeat.out"'
+check "072 modelo guardado y vista previa sin cambios" 'grep -q "provider/fixture-custom" "$setup_cfg/modealias.json" && grep -q "profile unchanged" "$W/setup-repeat.out"'
 GEKKO_MODEL=fixture-other profile_setup --update </dev/null > "$W/setup-preview.out" 2>&1
-check "072 cambio explícito solo enumera destinos afectados" 'grep -q "modificar modealias.json" "$W/setup-preview.out" && ! grep -q "settings.json" "$W/setup-preview.out" && ! grep -q "subagents.json" "$W/setup-preview.out"'
+check "072 cambio explícito solo enumera destinos afectados" 'grep -q "modify modealias.json" "$W/setup-preview.out" && ! grep -q "settings.json" "$W/setup-preview.out" && ! grep -q "subagents.json" "$W/setup-preview.out"'
 profile_setup --recover-profile "$profile_operation" > "$W/setup-recover.out" 2>&1; SETUP_RC=$?
 check "072 recuperar: vuelve el contenido original y se conserva la ausencia anterior" '[ "$SETUP_RC" = 0 ] && [ "$(sha256sum "$setup_cfg/models.json")" = "$profile_before" ] && [ ! -e "$setup_cfg/settings.json" ] && [ ! -e "$setup_copy/.gekko-state/env" ]'
 # Simulate an edit after approval while the fake provider is answering.
 printf '%s\n' '#!/bin/sh' 'echo "{}" > "$PI_CODING_AGENT_DIR/settings.json"' 'printf 200' > "$W/setup-bin/curl"
-GEKKO_MODEL=fixture-base profile_setup --update --yes > "$W/setup-stale.out" 2>&1; SETUP_RC=$?
-check "072 vista previa obsoleta conserva edición externa" '[ "$SETUP_RC" = 1 ] && grep -q "después de la vista previa" "$W/setup-stale.out" && [ "$(cat "$setup_cfg/settings.json")" = "{}" ] && [ "$(sha256sum "$setup_cfg/models.json")" = "$profile_before" ] && [ ! -e "$setup_copy/.gekko-state/env" ]'
+profile_setup --update --yes > "$W/setup-stale.out" 2>&1; SETUP_RC=$?
+check "072 vista previa obsoleta conserva edición externa" '[ "$SETUP_RC" = 1 ] && grep -q "after the preview" "$W/setup-stale.out" && [ "$(cat "$setup_cfg/settings.json")" = "{}" ] && [ "$(sha256sum "$setup_cfg/models.json")" = "$profile_before" ] && [ ! -e "$setup_copy/.gekko-state/env" ]'
 printf '%s\n' '#!/bin/sh' 'printf 200' > "$W/setup-bin/curl"
 python3 "$REPO/tools/setup_profile_selftest.py" > "$W/setup-journal.out" 2>&1; SETUP_RC=$?
 check "072 diario: cortes sintéticos, reversión, conflictos y contención de rutas" '[ "$SETUP_RC" = 0 ]'
@@ -918,9 +1281,13 @@ profile_setup --compat-check > "$W/setup-compat.out" 2>&1; SETUP_RC=$?
 check "072 compatibilidad: chequeo declarado y lectura sin efectos" '[ "$SETUP_RC" = 0 ] && grep -q compatible "$W/setup-compat.out" && [ "$setup_compat_before" = "$(find "$setup_copy" "$setup_cfg" -type f -print0 | sort -z | xargs -0 sha256sum)" ]'
 python3 -B "$REPO/tools/setup_compat_selftest.py" > "$W/setup-compat-matrix.out" 2>&1; SETUP_RC=$?
 check "072 compatibilidad: huella, evidencia independiente y generación obsoleta" '[ "$SETUP_RC" = 0 ]'
-export GEKKO_MODEL="$lite_model_saved"
+python3 -B "$REPO/tools/setup_onboarding_selftest.py" --installer > "$W/setup-easy.out" 2>&1; SETUP_RC=$?
+check "093 instalación en terminal y repetición" '[ "$SETUP_RC" = 0 ]'
+fi # salida
 
-# Spec 051 (T3): CLI del operador tools/gekko-op.sh (shell, status, stop, falla cerrada, modo os).
+if [ "$PART" = red ]; then
+docker_double
+# Spec 051/098 (T3): CLI del operador tools/gekko-op.sh (motor Go estático, shell, status, stop, falla cerrada, modo os).
 OP_CLI="$REPO/tools/gekko-op.sh"
 TBX_NET_FAKE_ID="$(printf 'cd%.0s' $(seq 1 32))"
 TBX_OP_FAKE_ID="$(printf 'ef%.0s' $(seq 1 32))"
@@ -930,8 +1297,59 @@ check "051 gekko-op: modo os se rehúsa sin tocar docker" '[ "$OP_RC" -ne 0 ] &&
 
 : > "$W/docker-calls"
 env bash "$OP_CLI" shell boxed -- echo hola </dev/null >"$W/op.out" 2>"$W/op.err"; OP_RC=$?
-check "051 gekko-op: arranque autónomo D1(a) crea lateral, carga/relee filtro, crea gekko-op con /run/gekko-op y ejecuta en /root por ID" '[ "$OP_RC" -eq 0 ] && grep -q "^run .*--name gekko-net-boxed" "$W/docker-calls" && grep -q "^exec .* nft flush ruleset" "$W/docker-calls" && grep -q "^exec .* nft list ruleset" "$W/docker-calls" && grep -q "^run .*--name gekko-op-boxed .*--network container:$TBX_NET_FAKE_ID .*:/run/gekko-op" "$W/docker-calls" && ! grep "^run .*--name gekko-op-boxed" "$W/docker-calls" | grep -q "NET_ADMIN\|/dev/net/tun" && grep -q "^exec -i -w /root -e GEKKO_WORKSPACE_DIR=$(ws_dir boxed) $TBX_OP_FAKE_ID echo hola$" "$W/docker-calls"'
+check "051 gekko-op: arranque autónomo D1(a) crea lateral, carga/relee filtro, crea gekko-op con /run/gekko-op y ejecuta en /root por ID" '[ "$OP_RC" -eq 0 ] && grep -q "^run .*--name gekko-net-boxed" "$W/docker-calls" && grep -q "^exec .* nft flush ruleset" "$W/docker-calls" && grep -q "^exec .* nft list ruleset" "$W/docker-calls" && grep -q "^run .*--name gekko-op-boxed .*--network container:$TBX_NET_FAKE_ID .*:/run/gekko-op" "$W/docker-calls" && grep -q "^run .*--name gekko-op-boxed .*:/usr/local/libexec/gekko-op:ro" "$W/docker-calls" && ! grep "^run .*--name gekko-op-boxed" "$W/docker-calls" | grep -q "NET_ADMIN\|/dev/net/tun" && grep -q "^exec -i -w /root -e GEKKO_WORKSPACE_DIR=$(ws_dir boxed) $TBX_OP_FAKE_ID echo hola$" "$W/docker-calls"'
 check "051 gekko-op: salir de la shell no detiene gekko-net ni gekko-tb ni gekko-op" '! grep -q "^stop " "$W/docker-calls"'
+
+# Spec 096/098: policy_token por FD 3 (nunca en argv), --http-port validado, DNS explícito y subcomandos sin Go.
+echo '192.0.2.20  # portal.example' >> "$(ws_dir boxed)/scope.txt"
+: > "$W/op-daemon-calls"
+env bash "$OP_CLI" socks boxed --dns 192.0.2.20 --port 0 </dev/null >"$W/op.out" 2>"$W/op.err"; OP_RC=$?
+check "098 AC2: socks usa /usr/local/libexec/gekko-op/gekko-op --daemon sin python3 ni policy_token en argv" 'grep -q "/usr/local/libexec/gekko-op/gekko-op --daemon" "$W/op-daemon-calls" && ! grep -qE "python3|--policy|eyJ" "$W/op-daemon-calls"'
+: > "$W/op-daemon-calls"
+env bash "$OP_CLI" forward boxed 80:portal.example:80 </dev/null >"$W/op.out" 2>"$W/op.err"; OP_RC=$?
+check "096 T3: forward rechaza puerto local privilegiado antes de tocar docker exec" '[ "$OP_RC" -ne 0 ] && [ ! -s "$W/op-daemon-calls" ]'
+: > "$W/op-daemon-calls"
+env bash "$OP_CLI" forward boxed 1445:portal.example:445 </dev/null >"$W/op.out" 2>"$W/op.err"; OP_RC=$?
+check "096/098 T3: forward lanza gekko-op --daemon sin python3 ni policy_token en argv" 'grep -q "/usr/local/libexec/gekko-op/gekko-op --daemon" "$W/op-daemon-calls" && ! grep -qE "python3|--policy|eyJ" "$W/op-daemon-calls"'
+mkdir -p "$W/fake-browser"; mkdir -p -m 700 "$W/rt"
+printf '#!/bin/sh\nexit 0\n' > "$W/fake-browser/chromium"; chmod 700 "$W/fake-browser/chromium"
+: > "$W/op-daemon-calls"
+env XDG_RUNTIME_DIR="$W/rt" GEKKO_OP_BROWSER="$W/fake-browser/chromium" bash "$OP_CLI" browser boxed file:///etc/passwd </dev/null >"$W/op.out" 2>"$W/op.err"; OP_RC=$?
+check "096 T4: browser rechaza URL no-http/s antes de tocar docker exec" '[ "$OP_RC" -ne 0 ] && [ ! -s "$W/op-daemon-calls" ]'
+: > "$W/op-daemon-calls"
+env XDG_RUNTIME_DIR="$W/rt" GEKKO_OP_BROWSER="$W/fake-browser/chromium" bash "$OP_CLI" browser boxed https://portal.example/ </dev/null >"$W/op.out" 2>"$W/op.err"; OP_RC=$?
+check "096/098 T4: browser valida navegador/URL y lanza gekko-op --daemon sin python3 ni policy_token en argv" 'grep -q "/usr/local/libexec/gekko-op/gekko-op --daemon" "$W/op-daemon-calls" && ! grep -qE "python3|--policy|eyJ" "$W/op-daemon-calls"'
+for bad_hp in 0 70000 abc; do
+  env bash "$OP_CLI" socks boxed --port 0 --http-port "$bad_hp" </dev/null >"$W/op.out" 2>"$W/op.err"; OP_RC=$?
+  check "098 AC6: --http-port $bad_hp se rechaza con salida distinta de 0" '[ "$OP_RC" -ne 0 ] && grep -q -- "--http-port" "$W/op.err"'
+done
+env bash "$OP_CLI" socks boxed --port 1080 --http-port 1080 </dev/null >"$W/op.out" 2>"$W/op.err"; OP_RC=$?
+check "098 AC6: --http-port igual a --port se rechaza con salida distinta de 0" '[ "$OP_RC" -ne 0 ] && grep -q -- "--http-port" "$W/op.err"'
+NO_GO_BIN="$W/no-go-bin"; mkdir -p "$NO_GO_BIN"
+python3 -I -c '
+import os, sys
+dst, raw_path = sys.argv[1], sys.argv[2]
+for d in raw_path.split(":"):
+    if not d or not os.path.isdir(d):
+        continue
+    for name in os.listdir(d):
+        if name in ("go", "gofmt"):
+            continue
+        out = os.path.join(dst, name)
+        if not os.path.lexists(out):
+            os.symlink(os.path.join(d, name), out)
+' "$NO_GO_BIN" "$PATH"
+env PATH="$NO_GO_BIN" NET_EXIT=running OP_EXIT=running TBX_EXIT=running bash "$OP_CLI" status boxed </dev/null >"$W/op-nogo.out" 2>"$W/op-nogo.err"; OP_NOGO_ST=$?
+env PATH="$NO_GO_BIN" NET_EXIT=running OP_EXIT=running TBX_EXIT=absent bash "$OP_CLI" stop boxed </dev/null >"$W/op-nogo.out" 2>"$W/op-nogo.err"; OP_NOGO_SP=$?
+env PATH="$NO_GO_BIN" bash "$OP_CLI" shell boxed -- echo sin-go </dev/null >"$W/op-nogo.out" 2>"$W/op-nogo.err"; OP_NOGO_SH=$?
+check "098 AC1: status, stop y shell funcionan sin go en PATH" '! env PATH="$NO_GO_BIN" sh -c "command -v go" >/dev/null 2>&1 && [ "$OP_NOGO_ST" -eq 0 ] && [ "$OP_NOGO_SP" -eq 0 ] && [ "$OP_NOGO_SH" -eq 0 ]'
+ws_new dnsinet --exec toolbox --egress internet 192.0.2.20
+env bash "$OP_CLI" socks dnsinet --dns 198.51.100.10 --port 0 </dev/null >"$W/op.out" 2>"$W/op.err"; OP_RC=$?
+check "096 T2: DNS público fuera de scope se rechaza headless con aviso de fuga" '[ "$OP_RC" -ne 0 ] && grep -q -- "--allow-public-dns" "$W/op.err"'
+: > "$W/op-daemon-calls"
+env bash "$OP_CLI" socks dnsinet --dns 198.51.100.10 --allow-public-dns --port 0 </dev/null >"$W/op.out" 2>"$W/op.err"; OP_RC=$?
+check "096 T2: --allow-public-dns habilita explícitamente DNS público sin filtrar policy_token en argv" 'grep -q "/usr/local/libexec/gekko-op/gekko-op --daemon" "$W/op-daemon-calls" && ! grep -qE -- "--policy|eyJ" "$W/op-daemon-calls"'
+rm -f "$W/.fake-egress-ruleset"
 
 : > "$W/docker-calls"
 env TBX_NET_STATE=running bash "$OP_CLI" shell boxed -- echo vivo </dev/null >"$W/op.out" 2>"$W/op.err"; OP_RC=$?
@@ -973,7 +1391,7 @@ rm -f "$(ws_dir boxed)/.pi-sessions"; mkdir -p -m 700 "$(ws_dir boxed)/.pi-sessi
 # Spec 051 (T4): aviso de salida de pi-hitl.sh con gekko-op-<ws> activo (con y sin gekko-tb-<ws>).
 launch_plain GEKKO_WORKSPACE=boxed TBX_STATE=running TBX_EXIT=running OP_EXIT=running
 check "051 WS-012 aviso de salida con tb y op activos nombra ambos y gekko-net" '[ "$RC" = 0 ] && grep -qF "contenedores activos: gekko-tb-boxed, gekko-op-boxed (y su red gekko-net-boxed); apagar: docker rm -f gekko-tb-boxed gekko-op-boxed gekko-net-boxed" "$W/err"'
-launch_plain GEKKO_WORKSPACE=alpha TBX_EXIT=absent OP_EXIT=running
+launch_os GEKKO_WORKSPACE=alpha TBX_EXIT=absent OP_EXIT=running
 check "051 WS-012 aviso de salida con sólo gekko-op activo nombra gekko-op y gekko-net" '[ "$RC" = 0 ] && grep -qF "contenedor activo: gekko-op-alpha (y su red gekko-net-alpha); apagar: docker rm -f gekko-op-alpha gekko-net-alpha" "$W/err"'
 
 # ── Spec 052 (T7): salida a internet opcional en modo toolbox y wildcards *.dominio en el lanzador ──
@@ -1001,24 +1419,27 @@ rm -f "$W/.gekko-state/egress/inetws"; ln -s "$(ws_dir boxed)/scope.txt" "$W/.ge
 launch_plain GEKKO_WORKSPACE=inetws
 check "052-AC1 archivo egress enlace simbólico impide arrancar Pi" '[ "$RC" != 0 ] && ! ran && grep -q "enlace simbólico" "$W/err"'
 rm -f "$W/.gekko-state/egress/inetws"
-# Menú interactivo: crear en toolbox eligiendo salida internet + wildcard
+# Wildcard y modo por CLI; cambio de red desde un workspace activo.
+ws_new inetmenu --exec toolbox '*.ejemplo.org'
 pane_start
-answer "Elige" "n" && answer "Nombre:" "inetmenu" && answer "Elige [1/2]" "1" && answer "Objetivos" "*.ejemplo.org" && answer "¿Dónde nacen" "t" && answer "¿Salida de red" "i"
-pcheck "052 menú: crea workspace toolbox con salida internet y wildcard" '[ "$(cat "$W/.gekko-state/egress/inetmenu")" = internet ] && grep -qxF "*.ejemplo.org" "$(ws_dir inetmenu)/scope.txt" && [ "$(pi_env GEKKO_EGRESS)" = internet ]'
+answer "Elige" "inetmenu" && answer "¿Mantener este scope?" "n" && answer "¿Salida de red" "i"
+pcheck "052 menú: guarda Internet desde un workspace activo" '[ "$(cat "$W/.gekko-state/egress/inetmenu")" = internet ]'
+pane_keys Enter
+pcheck "052 menú: aplica Internet y conserva wildcard" '[ "$(pi_env GEKKO_EGRESS)" = internet ] && grep -qxF "*.ejemplo.org" "$(ws_dir inetmenu)/scope.txt"'
 pane_end
 
 # ── Spec 053 (T5): red por workspace (scope / vpn / internet), tecla n en menú, aviso pi-hitl.env (A2a) y aislamiento tmux (AC3) ──
-OVPN53="$W/lab-053.ovpn"
+OVPN53="$W/htb-053.ovpn"
 printf 'dev tun\nremote 203.0.113.7 1194 udp\n' > "$OVPN53"
-ws_new vpnws53 --exec toolbox --ovpn "$OVPN53" 10.10.11.5
+ws_new vpnws53 --exec toolbox --ovpn "$OVPN53" 10.40.11.5
 check "053 CLI new --exec toolbox --ovpn guarda .gekko-state/ovpn/<ws>" '[ $? -eq 0 ] && [ "$(cat "$W/.gekko-state/ovpn/vpnws53")" = "$OVPN53" ]'
 : > "$W/docker-calls"
 launch_plain GEKKO_WORKSPACE=vpnws53 TBX_RUN_WS=vpnws53
-check "053-AC2 launcher: workspace VPN monta su .ovpn guardado sin GEKKO_OVPN y lo muestra en banner" '[ "$RC" = 0 ] && grep -q -- "-v $OVPN53:/vpn/target.ovpn:ro" "$W/docker-calls" && grep -q "salida    VPN (lab-053.ovpn) (workspace)" "$W/err"'
+check "053-AC2 launcher: workspace VPN monta su .ovpn guardado sin GEKKO_OVPN y lo muestra en banner" '[ "$RC" = 0 ] && grep -q -- "-v $OVPN53:/vpn/target.ovpn:ro" "$W/docker-calls" && grep -q "salida    VPN (htb-053.ovpn) (workspace)" "$W/err"'
 # gekko-op.sh status y shell usan automáticamente el .ovpn guardado del workspace sin GEKKO_OVPN
 : > "$W/docker-calls"
 env bash "$OP_CLI" status vpnws53 </dev/null >"$W/op53.out" 2>"$W/op53.err"; OP53_RC=$?
-check "053-AC7 gekko-op status muestra la VPN guardada del workspace" '[ "$OP53_RC" -eq 0 ] && grep -q "red       : VPN (lab-053.ovpn)" "$W/op53.out"'
+check "053-AC7 gekko-op status muestra la VPN guardada del workspace" '[ "$OP53_RC" -eq 0 ] && grep -q "red       : VPN (htb-053.ovpn)" "$W/op53.out"'
 env bash "$OP_CLI" shell vpnws53 -- echo ok </dev/null >"$W/op53.out" 2>"$W/op53.err"; OP53_RC=$?
 check "053-AC2/AC7 gekko-op shell levanta lateral con el .ovpn guardado sin GEKKO_OVPN" '[ "$OP53_RC" -eq 0 ] && grep -q -- "-v $OVPN53:/vpn/target.ovpn:ro" "$W/docker-calls"'
 # A2a: si GEKKO_OVPN viene de pi-hitl.env sobre workspace internet, rechaza e indica que vino de pi-hitl.env
@@ -1046,9 +1467,9 @@ TMUX_TMPDIR="$TMUX53_DIR" tmux kill-server 2>/dev/null || true
 
 # Enmienda 053: aviso (nunca bloqueo) cuando otro gekko-net-<otro> en marcha monta el mismo .ovpn
 launch_plain GEKKO_WORKSPACE=vpnws53 TBX_RUN_WS=vpnws53 TBX_OVPN_CLASH_WS=otrobox TBX_OVPN_CLASH_PATH="$OVPN53"
-check "053-enmienda banner: mismo .ovpn en otro workspace en marcha avisa en banner sin bloquear" '[ "$RC" = 0 ] && ran && grep -Eq "^ +aviso +mismo \.ovpn \(lab-053\.ovpn\) ya en uso en el workspace '\''otrobox'\'' .*desconectarán" "$W/err"'
+check "053-enmienda banner: mismo .ovpn en otro workspace en marcha avisa en banner sin bloquear" '[ "$RC" = 0 ] && ran && grep -Eq "^ +aviso +mismo \.ovpn \(htb-053\.ovpn\) ya en uso en el workspace '\''otrobox'\'' .*desconectarán" "$W/err"'
 env TBX_OVPN_CLASH_WS=otrobox TBX_OVPN_CLASH_PATH="$OVPN53" bash "$OP_CLI" shell vpnws53 -- echo ok </dev/null >"$W/op53c.out" 2>"$W/op53c.err"; OP53C_RC=$?
-check "053-enmienda gekko-op: mismo .ovpn en otro workspace en marcha avisa en stderr sin bloquear" '[ "$OP53C_RC" -eq 0 ] && grep -q "\[gekko-op\] AVISO: mismo \.ovpn (lab-053\.ovpn) ya en uso en el workspace '\''otrobox'\''" "$W/op53c.err"'
+check "053-enmienda gekko-op: mismo .ovpn en otro workspace en marcha avisa en stderr sin bloquear" '[ "$OP53C_RC" -eq 0 ] && grep -q "\[gekko-op\] AVISO: mismo \.ovpn (htb-053\.ovpn) ya en uso en el workspace '\''otrobox'\''" "$W/op53c.err"'
 # Lateral detenido, modo scope sin VPN o modo internet → sin aviso
 launch_plain GEKKO_WORKSPACE=vpnws53 TBX_RUN_WS=vpnws53 TBX_OVPN_CLASH_WS=otrobox TBX_OVPN_CLASH_PATH="$OVPN53" TBX_OVPN_CLASH_RUN=false
 check "053-enmienda: otro lateral detenido no dispara aviso en banner" '[ "$RC" = 0 ] && ! grep -q "mismo \.ovpn" "$W/err"'
@@ -1061,6 +1482,7 @@ check "053-enmienda: workspace internet no dispara aviso" '[ "$RC" = 0 ] && ! gr
 PC073="$(mktemp -d "$W/precommit-073-XXXXXX")"
 mkdir -p "$PC073/.githooks" "$PC073/specs" "$PC073/toolbox" "$PC073/.claude/tools"
 cp "$REPO/.githooks/pre-commit" "$PC073/.githooks/pre-commit"
+cp "$REPO/.githooks/trust-boundary.txt" "$PC073/.githooks/trust-boundary.txt"
 chmod +x "$PC073/.githooks/pre-commit"
 cp "$REPO/specs/SECURITY-GUARDRAILS-SPEC.md" "$PC073/specs/SECURITY-GUARDRAILS-SPEC.md"
 printf '// base\n' > "$PC073/toolbox/gekko-coord.ts"
@@ -1078,6 +1500,50 @@ git -C "$PC073" add specs/SECURITY-GUARDRAILS-SPEC.md
 (cd "$PC073" && bash .githooks/pre-commit >/dev/null 2>&1); PC073_ALLOW_RC=$?
 check "073A-T6 pre-commit aprueba cambios preparados cuando SECURITY-GUARDRAILS-SPEC.md también está preparada" '[ "$PC073_ALLOW_RC" -eq 0 ]'
 rm -rf "$PC073"
+# Spec 099 (REQ-WS-025): tools/gekko-endpoint.sh contra un servidor /v1/models local; todo el perfil vive en $EP.
+EP="$W/endpoints099"; mkdir -p -m 700 "$EP/agent" "$EP/state"
+cat > "$EP/srv.py" <<'PYEOF'
+import http.server, json, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"data": [{"id": "qwen3-32b"}, {"id": "llama-8b"}]}).encode() if self.path == "/v1/models" else b"{}"
+        self.send_response(200 if self.path == "/v1/models" else 404)
+        self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+open(sys.argv[1], "w").write(str(s.server_address[1]))
+s.serve_forever()
+PYEOF
+python3 -I "$EP/srv.py" "$EP/port" & EP_SRV=$!
+poll '[ -s "$EP/port" ]'
+EP_URL="http://127.0.0.1:$(cat "$EP/port" 2>/dev/null)/v1"
+printf '%s\n' '{"providers":{"primary":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"${GEKKO_LLM_KEY}","models":[{"id":"m0"}]}}}' > "$EP/agent/models.json"
+printf '%s\n' '{"aliases":[{"id":"sub-128k","target":"primary/m0"}]}' > "$EP/agent/modealias.json"
+printf '%s\n' '{"maxConcurrent":1,"maxConcurrentForeground":1,"maxSubagentDepth":0,"backgroundByDefault":false}' > "$EP/agent/subagents.json"
+printf 'GEKKO_LLM_URL=http://127.0.0.1:9/v1\nGEKKO_LLM_KEY=primary-token-1\n' > "$EP/state/env"; chmod 600 "$EP/state/env"
+epe() { env PI_CODING_AGENT_DIR="$EP/agent" GEKKO_CRED_ENV="$EP/state/env" GEKKO_HITL_ENV="$EP/state/pi-hitl.env" GEKKO_WS_ROOT="$EP" bash "$REPO/tools/gekko-endpoint.sh" "$@"; }
+epe set x --url "$EP_URL" --api-key=abc-secret > "$W/ep.out" 2> "$W/ep.err"; EP_RC=$?
+check "099-EP gekko-endpoint.sh rechaza --api-key en argv (exit 2) sin eco del valor" '[ "$EP_RC" = 2 ] && grep -q "no pases secretos por argv" "$W/ep.err" && ! grep -q abc-secret "$W/ep.out" "$W/ep.err"'
+check "099-EP probe descubre modelos del servidor local" '[ "$(epe probe "$EP_URL" | sort | tr "\n" " ")" = "llama-8b qwen3-32b " ]'
+epe set basalt --url "$EP_URL" --no-key --default qwen3-32b > "$W/ep.out" 2> "$W/ep.err"; EP_RC=$?
+check "099-EP set --no-key autodescubre modelos, guarda 'local' 0600 y fija el predeterminado" '[ "$EP_RC" = 0 ] && grep -q "GEKKO_BASALT_KEY=.local." "$EP/state/env" && [ "$(stat -c %a "$EP/state/env")" = 600 ] && grep -q "GEKKO_PROVIDER=.basalt." "$EP/state/pi-hitl.env" && grep -q "GEKKO_MODEL=.qwen3-32b." "$EP/state/pi-hitl.env" && grep -q "GEKKO_LLM_KEY=primary-token-1" "$EP/state/env"'
+printf 'tok$1_2\n' | epe set basalt --url "$EP_URL" --models qwen3-32b --prompt-key --default qwen3-32b --subagent qwen3-32b > "$W/ep.out" 2> "$W/ep.err"; EP_RC=$?
+check "099-EP set --prompt-key por stdin: models.json sólo lleva \${GEKKO_BASALT_KEY}, la clave sólo en cred_env, sin eco" '[ "$EP_RC" = 0 ] && grep -qF "\${GEKKO_BASALT_KEY}" "$EP/agent/models.json" && ! grep -qF "tok\$1_2" "$EP/agent/models.json" "$W/ep.out" "$W/ep.err" && grep -qF "GEKKO_BASALT_KEY='"'"'tok\$1_2'"'"'" "$EP/state/env" && [ "$(stat -c %a "$EP/state/env")" = 600 ] && grep -q "\"basalt\"" "$EP/agent/modealias.json"'
+check "099-EP default <proveedor>/<modelo> --subagent actualiza pi-hitl.env y sub-128k" 'epe default basalt/qwen3-32b --subagent >/dev/null 2>&1 && grep -q "GEKKO_MODEL=.qwen3-32b." "$EP/state/pi-hitl.env" && python3 -c "import json,sys; a=json.load(open(sys.argv[1]))[\"aliases\"]; sys.exit(0 if any(x[\"id\"]==\"sub-128k\" and x[\"target\"]==\"basalt/qwen3-32b\" for x in a) else 1)" "$EP/agent/modealias.json"'
+check "099-EP doctor sobre el perfil mutado valida models.json, entorno y sub-128k" 'D="$(env GEKKO_WS_ROOT="$EP" python3 -I -B "$REPO/tools/setup_profile.py" doctor 0.0.0 "$REPO" "$EP/agent" "$EP/state/pi-hitl.env" "$EP/state/env" "$EP/state/env" 2>&1)"; grep -q "\[OK\] models.json válido" <<<"$D" && grep -q "\[OK\] archivos de entorno declarativos válidos" <<<"$D" && grep -q "\[OK\] modealias.json contiene sub-128k" <<<"$D" && grep -q "\[OK\] subagents.json fija" <<<"$D"'
+check "099-EP remove --remove-key elimina el proveedor y su clave sin tocar GEKKO_LLM_*" 'epe remove basalt --remove-key >/dev/null 2>&1 && ! grep -q basalt "$EP/agent/models.json" && ! grep -q GEKKO_BASALT_KEY "$EP/state/env" && grep -q "GEKKO_LLM_KEY=primary-token-1" "$EP/state/env" && grep -q "GEKKO_LLM_URL=" "$EP/state/env"'
+kill "$EP_SRV" 2>/dev/null; wait "$EP_SRV" 2>/dev/null
+
+# Spec 099 AC3: GEKKO_OVPN_SOURCE nace sólo en el lanzador (hitl-env | caller); lo heredado se descarta.
+OVPN99="$W/src-099.ovpn"; printf 'dev tun\nremote 203.0.113.7 1194 udp\n' > "$OVPN99"
+HITL99="$W/hitl-099.env"; printf 'export GEKKO_OVPN=%q\n' "$OVPN99" > "$HITL99"
+launch_plain GEKKO_WORKSPACE=vpnws53 GEKKO_HITL_ENV="$HITL99"
+check "099-AC3 GEKKO_OVPN en pi-hitl.env exporta GEKKO_OVPN_SOURCE=hitl-env" '[ "$RC" = 0 ] && [ "$(pi_env GEKKO_OVPN_SOURCE)" = hitl-env ]'
+launch_plain GEKKO_WORKSPACE=vpnws53 GEKKO_OVPN="$OVPN99"
+check "099-AC3 GEKKO_OVPN del entorno del llamador exporta GEKKO_OVPN_SOURCE=caller" '[ "$RC" = 0 ] && [ "$(pi_env GEKKO_OVPN_SOURCE)" = caller ]'
+launch_plain GEKKO_WORKSPACE=vpnws53 GEKKO_OVPN_SOURCE=hitl-env
+check "099-AC3 GEKKO_OVPN_SOURCE inyectada sin GEKKO_OVPN se descarta en drop_inherited" '[ "$RC" = 0 ] && ! pi_has GEKKO_OVPN_SOURCE'
+fi # red
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

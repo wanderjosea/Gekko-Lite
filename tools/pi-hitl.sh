@@ -2,13 +2,26 @@
 set -euo pipefail
 
 # Lo heredado que NO es del operador: un servidor tmux viejo (o un `tmux set-environment -g` del modelo) lo trae. Se descarta antes
-# de usar nada, y otra vez tras cada archivo de entorno que se sourcea (REQ-WS-015): GEKKO_EGRESS_SCOPE le dice al CLI de workspace
+# de usar nada, y otra vez tras aplicar el frame declarativo de entorno (REQ-WS-015): GEKKO_EGRESS_SCOPE le dice al CLI de workspace
 # qué scope aplicar al filtro de salida; NODE_OPTIONS, BASH_ENV/ENV y PYTHONPATH/PYTHONHOME/PYTHONSTARTUP cargan código en cada
 # node, bash o python que lance el lanzador; los GIT_* redirigen el repositorio que lee (manifiesto de KB, rama, estado). Lo que
 # el operador exporta a propósito (GEKKO_WS_ROOT, VISUAL, EDITOR, …) no se toca. Una BASH_ENV ya corrió en la línea 1 de ESTE
 # script, antes de poder descartarla: lo que se evita es que llegue a sus hijos (GAP-85).
+# Spec 097: --dangerously-skip-containment se acepta EXCLUSIVAMENTE del argv directo, nunca de env/tmux/.env.
+skip_containment=0
+_pi_user_args=()
+_saw_dd=0
+for _arg in "$@"; do
+  if [ "$_saw_dd" -eq 0 ] && [ "$_arg" = "--" ]; then _saw_dd=1; _pi_user_args+=("$_arg"); continue; fi
+  if [ "$_saw_dd" -eq 0 ] && [ "$_arg" = "--dangerously-skip-containment" ]; then skip_containment=1; continue; fi
+  _pi_user_args+=("$_arg")
+done
+unset _arg _saw_dd
+
 drop_inherited() {
-  unset GEKKO_EGRESS_SCOPE GEKKO_EGRESS_HOSTS GEKKO_EGRESS DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG \
+  unset GEKKO_EXEC GEKKO_EGRESS_SCOPE GEKKO_EGRESS_HOSTS GEKKO_EGRESS GEKKO_OVPN_SOURCE DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG \
+    GEKKO_PG_ADMIN_PASSWORD GEKKO_PG_ADMIN_ROLE PGPASSWORD \
+    GEKKO_ONBOARDING_READY GEKKO_ONBOARDING_SESSION GEKKO_CONFIG_LOCK \
     GEKKO_CONSOLE_PANE GEKKO_CONSOLE_STYLE_BEFORE GEKKO_CONSOLE_ACTIVE_STYLE_BEFORE \
     GEKKO_COORD_STATE GEKKO_SESSION_ID \
     NODE_OPTIONS BASH_ENV ENV PYTHONPATH PYTHONHOME PYTHONSTARTUP \
@@ -18,38 +31,87 @@ drop_inherited() {
 }
 drop_inherited
 
+frame_error() { echo "error: $1" >&2; exit 1; }
+
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Un guard vacío, o sin su export por defecto, no frena a Pi (carga la extensión, no encuentra la función y sigue): sin el guard
+# real no se lanza. El arranque pendiente comprueba además la señal del guard (REQ-WS-019).
+if ! grep -q '^export default function gekkoGuard' "$repo_root/toolbox/gekko-guard.ts" 2>/dev/null; then
+  echo "error: toolbox/gekko-guard.ts falta o está vacío (o no exporta gekkoGuard): Pi arrancaría sin guard. Pi no arranca." >&2
+  exit 1
+fi
+# Comprueba cada módulo ./{guard,workspace,panel}/*.ts importado (detecta módulos ausentes) y cada módulo presente en esos subdirectorios.
+while IFS= read -r rel_mod; do
+  [ -n "$rel_mod" ] || continue
+  if [ ! -r "$repo_root/$rel_mod" ] || ! grep -q '^export ' "$repo_root/$rel_mod" 2>/dev/null; then
+    echo "error: $rel_mod falta o está vacío: Pi no arranca." >&2
+    exit 1
+  fi
+done < <(
+  {
+    for f in "$repo_root"/toolbox/*.ts; do
+      [ -r "$f" ] || continue
+      case "$f" in *-selftest.ts|*.test.ts) continue ;; esac
+      grep -hoE '"\./(guard|workspace|panel)/[a-z-]+\.ts"' "$f" 2>/dev/null | tr -d '"' | sed 's|^\./|toolbox/|' || true
+    done
+    for sub in guard workspace panel; do
+      [ -d "$repo_root/toolbox/$sub" ] || continue
+      for f in "$repo_root/toolbox/$sub"/*.ts; do
+        [ -e "$f" ] || continue
+        case "$f" in *-selftest.ts|*.test.ts) continue ;; esac
+        printf 'toolbox/%s/%s\n' "$sub" "${f##*/}"
+        [ -r "$f" ] || continue
+        grep -hoE '"\./[a-z-]+\.ts"' "$f" 2>/dev/null | tr -d '"' | sed "s|^\./|toolbox/$sub/|" || true
+        grep -hoE '"\.\./(guard|workspace|panel)/[a-z-]+\.ts"' "$f" 2>/dev/null | tr -d '"' | sed 's|^\.\./|toolbox/|' || true
+      done
+    done
+  } | sort -u
+)
+# Las cuatro extensiones cargadas con -e deben existir cuando están en el árbol completo del repo.
+if [ -r "$repo_root/toolbox/shell-session.ts" ] || [ -d "$repo_root/toolbox/workspace" ]; then
+  for extension in shell-session.ts gekko-guard.ts gekko-coord.ts gekko-banner.ts; do
+    if [ ! -r "$repo_root/toolbox/$extension" ]; then
+      echo "error: toolbox/$extension falta o no es legible: Pi no arranca." >&2
+      exit 1
+    fi
+  done
+fi
+# Pi cambia al repositorio. Resolvé antes la raíz de datos para el alta y las reaperturas.
+if [[ "${GEKKO_WS_ROOT:-/}" != /* ]]; then export GEKKO_WS_ROOT="$PWD/$GEKKO_WS_ROOT"; fi
 state_dir="${GEKKO_WS_ROOT:-$repo_root}/.gekko-state"
 
-# Config de arranque LOCAL y gitignoreada (knobs NO-secretos: URL, provider, model). Se sourcea si
-# existe, para que `tools/pi-hitl.sh` corra sin exports manuales. El secreto (GEKKO_LLM_KEY) vive en
-# tu shell/~/.bashrc o se deriva del archivo local de clave; NUNCA se commitea. Plantilla:
-# tools/pi-hitl.env.example -> copiala a .gekko-state/pi-hitl.env.
+# Config local y credenciales se interpretan como datos declarativos, nunca como shell (REQ-WS-018).
 _ovpn_caller="${GEKKO_OVPN:-}"
 env_file="${GEKKO_HITL_ENV:-$state_dir/pi-hitl.env}"
-[ -f "$env_file" ] && { set -a; . "$env_file"; set +a; }
-drop_inherited
+env_out="$(python3 -I -B "$repo_root/tools/setup_profile.py" parse-env "$env_file" "${GEKKO_CRED_ENV:-}" "$state_dir/env")" || frame_error "no se pudo interpretar el entorno declarativo"
+[ "${env_out##*$'\n'}" = $'OK\t1' ] || frame_error "frame de entorno sin sentinel OK"
 _ovpn_from_env_file=0
-[ -z "$_ovpn_caller" ] && [ -n "${GEKKO_OVPN:-}" ] && _ovpn_from_env_file=1
-# Credenciales guardadas por setup.sh (.gekko-state/env, 0600, gitignored): se cargan solas, sin
-# `source` manual, también dentro de la sesión tmux nueva. Solo COMPLETAN lo que falte: lo que ya
-# esté exportado (tu shell o pi-hitl.env) gana, así `GEKKO_MODEL=x tools/pi-hitl.sh` sigue andando.
-cred_file="${GEKKO_CRED_ENV:-$state_dir/env}"
-if [ -f "$cred_file" ]; then _pre="$(export -p)"; set -a; . "$cred_file"; set +a; eval "$_pre"; unset _pre; fi
+while IFS=$'\t' read -r kind key value; do
+  case "$kind" in
+    META) [ "$key" = ovpn_from_env ] && [[ "$value" =~ ^[01]$ ]] || frame_error "META inválido en frame de entorno"; _ovpn_from_env_file="$value" ;;
+    SET) [[ "$key" =~ ^GEKKO_[A-Z0-9_]+$ || "$key" = NO_COLOR ]] || frame_error "clave inválida en frame de entorno"; export "$key=$value" ;;
+    OK) [ "$key" = 1 ] || frame_error "sentinel inválido en frame de entorno" ;;
+    *) frame_error "registro desconocido en frame de entorno" ;;
+  esac
+done <<< "$env_out"
+unset env_out
 drop_inherited
+if [ "$_ovpn_from_env_file" -eq 1 ]; then export GEKKO_OVPN_SOURCE=hitl-env
+elif [ -n "$_ovpn_caller" ]; then export GEKKO_OVPN_SOURCE=caller
+fi
 
 prompt_file="$repo_root/docs/prompts/pi-hitl.md"
-model="${GEKKO_MODEL:?falta GEKKO_MODEL (id del modelo que sirve el Provider) — corré ./setup.sh o exportalo}"
-# Provider id registrado en models.json (setup.sh crea `provider`). Override con GEKKO_PROVIDER.
-provider="${GEKKO_PROVIDER:-provider}"
-# La key del provider de Pi; por defecto la misma GEKKO_LLM_KEY.
-export GEKKO_PROVIDER_KEY="${GEKKO_PROVIDER_KEY:-${GEKKO_LLM_KEY:-}}"
+provider_selection=default
+if [ -n "${GEKKO_PROVIDER:-}${GEKKO_MODEL:-}" ]; then provider_selection=explicit; fi
+model="${GEKKO_MODEL:-}"
+provider="${GEKKO_PROVIDER:-}"
 
 # Pi config (providers, models, modealias, extensions) comes from the OPERATOR's own
 # Pi config dir — PI_CODING_AGENT_DIR, default ~/.pi/agent — so `pi install` extensions
 # and the hand-maintained models.json / modealias.json are actually loaded. The launcher
 # does NOT override that dir and does NOT generate or overwrite models.json. Only local
-# SESSION state is redirected into the gitignored repo state dir.
+# SESSION state is redirected into the gitignored repo state dir by launch-prepare.
 session_dir="${GEKKO_PI_SESSION_DIR:-$state_dir/pi-sessions}"
 
 if ! command -v pi >/dev/null 2>&1; then
@@ -57,23 +119,19 @@ if ! command -v pi >/dev/null 2>&1; then
   exit 1
 fi
 
-# Un guard vacío, o sin su export por defecto, no frena a Pi (carga la extensión, no encuentra la función y sigue): sin el guard
-# real no se lanza. Que lance al cargarse no se detecta acá (REQ-WS-015, límite).
-if ! grep -q '^export default function gekkoGuard' "$repo_root/toolbox/gekko-guard.ts" 2>/dev/null; then
-  echo "error: toolbox/gekko-guard.ts falta o está vacío (o no exporta gekkoGuard): Pi arrancaría sin guard. Pi no arranca." >&2
-  exit 1
-fi
 
 if ! command -v tmux >/dev/null 2>&1; then
   echo "error: tmux is required by the shell-session extension (apt install tmux)" >&2
   exit 1
 fi
 
-# GEKKO_PROVIDER_KEY stays in the environment: your ~/.pi/agent/models.json uses
-# apiKey "$GEKKO_PROVIDER_KEY" and pi interpolates it at request time (never written).
-# NOTE: pi does NOT interpolate baseUrl — it must be a LITERAL URL in models.json.
-: "${GEKKO_LLM_URL:?falta GEKKO_LLM_URL — corré ./setup.sh una vez (lo guarda en .gekko-state/env) o exportalo}"
-: "${GEKKO_LLM_KEY:?falta GEKKO_LLM_KEY — corré ./setup.sh una vez (lo guarda en .gekko-state/env) o exportalo}"
+# El CLI corre TypeScript: se mide la capacidad del node antes de leer models.json.
+case "$(node -p 'process.features.typescript' 2>/dev/null)" in strip|transform) ;; *)
+  echo "error: pi-hitl necesita un node que ejecute TypeScript (el actual: $(node --version 2>/dev/null || echo 'ausente'))." >&2
+  echo "       Instalá el oficial: nvm install 22  (o nodejs.org). Después REINICIÁ LA SHELL (terminal nueva)" >&2
+  echo "       y cerrá tmux (tmux kill-server): si no, sigue viendo el node viejo." >&2
+  exit 1 ;;
+esac
 
 # Catch the common mistake early — otherwise pi fails at request time with an opaque
 # "url invalid": pi does not interpolate ${...} in baseUrl, only in apiKey/headers.
@@ -81,30 +139,31 @@ cfg_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 if [ -f "$cfg_dir/models.json" ] && grep -qE '"baseUrl":[[:space:]]*"\$' "$cfg_dir/models.json"; then
   echo "error: $cfg_dir/models.json has a non-literal baseUrl (pi does not interpolate \$... there)." >&2
   echo "       Set baseUrl to the literal URL (the value of \$GEKKO_LLM_URL);" >&2
-  echo "       apiKey CAN stay \"\$GEKKO_PROVIDER_KEY\". See docs/pi-hitl.md." >&2
+  echo "       apiKey CAN stay \"\$GEKKO_LLM_KEY\". See docs/pi-hitl.md." >&2
   exit 1
 fi
 
-# Validate the launch model dynamically against what is registered in models.json —
-# no hardcoded allowlist, so a newly added model works once it is in models.json.
-# (Change the parent model inside pi with /model; subagents follow the sub-128k alias.)
-if [ -f "$cfg_dir/models.json" ] && command -v python3 >/dev/null 2>&1; then
-  if ! python3 -c "import json,sys;d=json.load(open('$cfg_dir/models.json'));ids=[m['id'] for p in d['providers'].values() for m in p['models']];sys.exit(0 if '$model' in ids else 1)" 2>/dev/null; then
-    echo "error: model '$model' no está registrado en $cfg_dir/models.json." >&2
-    echo "       Agregalo a models.json o elegí uno existente (GEKKO_MODEL)." >&2
-    exit 1
-  fi
-fi
+# Pi es la única fuente del catálogo y de la disponibilidad de credenciales. El checker usa
+# `auth check --no-refresh` y `--list-models --offline`: no copia el catálogo ni abre red.
+provider_check="$(node --no-warnings --experimental-strip-types "$repo_root/toolbox/workspace/provider-launch.ts" \
+  "$provider" "$model" "$cfg_dir/models.json" "$provider_selection")" || exit 1
+launch_model=1
+provider_destination=""  # sólo la que declara el proveedor elegido: la de otro sería falsa
+case "$provider_check" in
+  EMPTY) launch_model=0 ;;
+  READY$'\t'*)
+    IFS=$'\t' read -r _check_status _check_provider _check_model _check_destination <<< "$provider_check"
+    [ "$_check_provider" = "$provider" ] && [ "$_check_model" = "$model" ] || frame_error "respuesta inválida del comprobador de proveedor"
+    provider_destination="$_check_destination"
+    ;;
+  *) frame_error "respuesta inválida del comprobador de proveedor" ;;
+esac
+unset provider_check _check_status _check_provider _check_model _check_destination
+coord_provider="$provider"; coord_model="$model"
+if [ "$launch_model" = 0 ]; then coord_provider=""; coord_model=""; fi
 
 # Workspace (spec 010): sin workspace no arranca Pi. Se resuelve ANTES del relanzamiento en tmux para que el
 # menú salga en la terminal del operador. Sin terminal interactiva hay que dar GEKKO_WORKSPACE=<nombre>|none.
-# El CLI corre TypeScript: se mide la capacidad del node (el de Debian/Kali suele venir sin ella).
-case "$(node -p 'process.features.typescript' 2>/dev/null)" in strip|transform) ;; *)
-  echo "error: pi-hitl necesita un node que ejecute TypeScript (el actual: $(node --version 2>/dev/null || echo 'ausente'))." >&2
-  echo "       Instalá el oficial: nvm install 22  (o nodejs.org). Después REINICIÁ LA SHELL (terminal nueva)" >&2
-  echo "       y cerrá tmux (tmux kill-server): si no, sigue viendo el node viejo." >&2
-  exit 1 ;;
-esac
 ws_cli() { node --no-warnings --experimental-strip-types "$repo_root/toolbox/gekko-workspace.ts" "$@"; }
 
 ws="${GEKKO_WORKSPACE:-}"
@@ -125,46 +184,112 @@ fi
 
 # Fuera de tmux el panel lateral no puede existir: nos relanzamos dentro de una sesión nueva (lo que
 # prepara la sesión del operador). Solo con terminal interactiva; GEKKO_SIDEBAR=0 lo evita.
-# shortcut: si ya hay un server tmux, la sesión nueva hereda SU entorno, no el de este shell — un
-# export hecho después de arrancarlo no llega. Lo guardado por setup.sh sí (se relee adentro).
+# Pasar el intérprete resuelto al servidor existente. Nunca poner contraseñas en argv.
+GEKKO_PYTHON="$(python3 -IB "$repo_root/tools/setup_onboarding.py" python)" || exit 1
+export GEKKO_PYTHON
 if [ -z "${TMUX:-}" ] && [ "${GEKKO_SIDEBAR:-1}" != "0" ] && [ -t 0 ] && [ -t 1 ]; then
   # si el launcher falla adentro, tmux cerraría la sesión al instante y el error no se vería: se espera un Enter
   # `env -u`: el servidor tmux no debe capturar el workspace en su entorno (lo heredaría otra ventana), ni reinyectar
   # un GEKKO_OVPN viejo capturado en el servidor tmux cuando la shell invocadora no lo definió (spec 053 AC3).
   tmux_ovpn=(-u GEKKO_OVPN)
   [ -z "$_ovpn_caller" ] || tmux_ovpn=(GEKKO_OVPN="$_ovpn_caller")
-  exec env -u GEKKO_WORKSPACE -u GEKKO_WORKSPACE_DIR tmux new-session env -u GEKKO_COORD_STATE -u GEKKO_SESSION_ID "${tmux_ovpn[@]}" GEKKO_HITL_ENV="$env_file" GEKKO_WORKSPACE="$ws" \
+  _skip_flag=()
+  [ "$skip_containment" -eq 0 ] || _skip_flag=(--dangerously-skip-containment)
+  unset GEKKO_PG_PASSWORD
+  exec env -u GEKKO_WORKSPACE -u GEKKO_WORKSPACE_DIR tmux new-session env -u GEKKO_COORD_STATE -u GEKKO_SESSION_ID -u GEKKO_PG_PASSWORD "${tmux_ovpn[@]}" GEKKO_HITL_ENV="$env_file" GEKKO_WORKSPACE="$ws" GEKKO_PYTHON="$GEKKO_PYTHON" \
     ${GEKKO_SESSION_NAME:+GEKKO_SESSION_NAME="$GEKKO_SESSION_NAME"} \
     GEKKO_REPORT="${GEKKO_REPORT:-1}" ${GEKKO_DNS:+GEKKO_DNS="$GEKKO_DNS"} sh -c \
     '"$@" && exit 0; rc=$?; printf "\n[pi-hitl] el launcher terminó con error %s dentro de tmux (motivo arriba). Enter para cerrar. " "$rc"; read -r _; exit "$rc"' \
-    sh "$repo_root/tools/pi-hitl.sh" "$@"
+    sh "$repo_root/tools/pi-hitl.sh" "${_skip_flag[@]}" "${_pi_user_args[@]}"
 fi
 
-GEKKO_EXEC="$(ws_cli mode "$ws")" || exit 1
-export GEKKO_EXEC
-GEKKO_EGRESS="$(ws_cli egress "$ws")" || exit 1
-export GEKKO_EGRESS
-ws_ovpn="$(ws_cli ovpn "$ws")" || exit 1
+# Coordinación multimodelo: estado de ESTE lanzamiento, calculado después del relanzamiento tmux.
+mkdir -p -- "$state_dir"
+for stale in "$state_dir"/coord.*.json; do
+  [ -e "$stale" ] || continue
+  cpid="${stale%.json}"; cpid="${cpid##*.}"
+  case "$cpid" in ''|*[!0-9]*) continue ;; esac
+  kill -0 "$cpid" 2>/dev/null || rm -f -- "$stale" "$stale.tmp"
+done
+if [ "$ws" = "none" ]; then GEKKO_COORD_STATE="$state_dir/coord.$$.json"
+else GEKKO_COORD_STATE="$state_dir/coord.$ws.$$.json"; fi
+export GEKKO_COORD_STATE
+if [ -n "${GEKKO_SESSION_NAME:-}" ] && ! [[ "$GEKKO_SESSION_NAME" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then
+  echo "error: GEKKO_SESSION_NAME inválido (debe cumplir [a-z0-9][a-z0-9_-]{0,31}); Pi no arranca." >&2
+  exit 1
+fi
+
+if [[ -t 0 && -t 2 && -z ${GEKKO_PG_PASSWORD:-} && -f "$state_dir/findings-installation.json" ]] &&
+    "$GEKKO_PYTHON" -IB "$repo_root/tools/setup_onboarding.py" needs-password "$state_dir"; then
+  read -rsp 'Clave operativa de PostgreSQL para esta sesión (Enter para omitir) ' GEKKO_PG_PASSWORD || true
+  printf '\n' >&2
+  export GEKKO_PG_PASSWORD
+fi
+
+if [ "$skip_containment" -eq 1 ] && [ -t 0 ] && [ -t 2 ]; then
+  printf '\n[pi-hitl] ALERTA: --dangerously-skip-containment ejecuta bash SIN contenedor, con tus privilegios del host.\n' >&2
+  printf '          Escribí exactamente "host" para confirmar esta sesión (no se guarda): ' >&2
+  read -r _confirm_host || { echo "error: confirmación cancelada; Pi no arranca." >&2; exit 1; }
+  [ "$_confirm_host" = "host" ] || { echo "error: confirmación rechazada; Pi no arranca." >&2; exit 1; }
+  unset _confirm_host
+fi
+
+generated_prompt="$state_dir/pi-hitl.prompt.$ws.md"
+prep_args=(launch-prepare --workspace "$ws" --repo-root "$repo_root" --prompt-base "$prompt_file" --prompt-out "$generated_prompt"
+  --coord-state "$GEKKO_COORD_STATE" --provider "$coord_provider" --model "$coord_model" --llm-url "${GEKKO_LLM_URL:-}"
+  --models-file "$cfg_dir/models.json" --hitl-env "$env_file" --ovpn-from-env-file "$_ovpn_from_env_file"
+  --skip-containment "$skip_containment")
+[ -z "${GEKKO_SESSION_NAME:-}" ] || prep_args+=(--session-name "$GEKKO_SESSION_NAME")
+prep_out="$(ws_cli "${prep_args[@]}")" || frame_error "launch-prepare falló"
+[ "${prep_out##*$'\n'}" = $'OK\t1' ] || frame_error "frame de launch-prepare sin sentinel OK"
+ws_dir=""; GEKKO_EXEC=""; GEKKO_EGRESS=""; ws_ovpn=""; toolbox_id=""; session_dir=""; scope_n=""; scope_desc=""
+prep_warnings=()
+while IFS=$'\t' read -r prep_key prep_value prep_extra; do
+  [ -z "$prep_extra" ] || frame_error "registro con campos extra en frame de launch-prepare"
+  case "$prep_key" in
+    ws_dir) ws_dir="$prep_value" ;; exec_mode) GEKKO_EXEC="$prep_value" ;; egress) GEKKO_EGRESS="$prep_value" ;;
+    ws_ovpn) ws_ovpn="$prep_value" ;; toolbox_id) toolbox_id="$prep_value" ;; session_dir) session_dir="$prep_value" ;;
+    scope_n) scope_n="$prep_value" ;; scope_desc) scope_desc="$prep_value" ;; skip_containment) ;; WARN) prep_warnings+=("$prep_value") ;;
+    OK) [ "$prep_value" = 1 ] || frame_error "sentinel inválido en frame de launch-prepare" ;; *) frame_error "clave desconocida en frame de launch-prepare" ;;
+  esac
+done <<< "$prep_out"
+unset prep_out prep_args prep_key prep_value prep_extra
+[[ "$GEKKO_EXEC" =~ ^(pending|os|toolbox)$ && "$GEKKO_EGRESS" =~ ^(scope|internet)$ && "$scope_n" =~ ^[0-9]+$ ]] || frame_error "valores inválidos en frame de launch-prepare"
+export GEKKO_EXEC GEKKO_EGRESS
+unset GEKKO_ONBOARDING_READY GEKKO_ONBOARDING_SESSION GEKKO_CONFIG_LOCK
+if [ "$GEKKO_EXEC" = pending ]; then
+  if [ "${#_pi_user_args[@]}" -ne 0 ] || [ ! -t 0 ] || [ ! -t 1 ]; then
+    echo "error: la configuración pendiente requiere la TUI sin argumentos adicionales de Pi." >&2
+    exit 1
+  fi
+  unset GEKKO_OVPN GEKKO_GUARD_SELFTEST GEKKO_PANEL_STATE GEKKO_TMUX_DIR GEKKO_COORD_STATE
+  while IFS= read -r switch; do unset "$switch"; done < <(compgen -e | grep '^GEKKO_ALLOW_' || true)
+  [[ "$cfg_dir" = /* ]] || cfg_dir="$PWD/$cfg_dir"
+  if [ "${GEKKO_REPORT:-1}" = 0 ]; then unset GEKKO_REPORT_AFTER_SETUP; else export GEKKO_REPORT_AFTER_SETUP=1; fi
+  export GEKKO_REPORT=0
+  export GEKKO_AUDIT="$state_dir/decisions.jsonl"
+fi
 unset GEKKO_TOOLBOX
 toolbox_name="gekko-tb-$ws"
-if [ "$GEKKO_EXEC" = "toolbox" ]; then
-  if [ "$GEKKO_EGRESS" = "internet" ] && [ -n "${GEKKO_OVPN:-}" ] && [ "$_ovpn_from_env_file" -eq 1 ]; then
-    echo "aviso: GEKKO_OVPN='$GEKKO_OVPN' vino de $env_file — ahora la VPN se guarda por workspace (tecla 'n' en el menú); quita esa línea de $env_file para lanzar workspaces 'internet'." >&2
-  fi
-  # El contenedor enmascara .pi-sessions con un tmpfs: el directorio tiene que existir ANTES, o dockerd lo crea de root.
-  mkdir -p -- "$ws_dir/.pi-sessions"
-  chmod 700 -- "$ws_dir/.pi-sessions"
-  # GEKKO_TOOLBOX es el ID del contenedor ya validado: un contenedor reemplazado bajo Pi hace fallar cada `docker exec`.
-  GEKKO_TOOLBOX="$(ws_cli toolbox "$ws")" || exit 1
-  export GEKKO_TOOLBOX
+if [ -n "$toolbox_id" ]; then
+  export GEKKO_TOOLBOX="$toolbox_id"
   export GEKKO_TMUX_DIR="$ws_dir/.gekko-sockets"
+fi
+if [ "$ws" != "none" ]; then
+  export GEKKO_WORKSPACE="$ws"
+  export GEKKO_WORKSPACE_DIR="$ws_dir"
+  export GEKKO_SCOPE="$ws_dir/scope.txt"
+  export GEKKO_FINDINGS="$ws_dir/findings.jsonl"
+else
+  export GEKKO_WORKSPACE="none"
+  unset GEKKO_WORKSPACE_DIR
 fi
 
 # Aviso de salida (REQ-WS-012): lo decide `docker inspect` al salir, no el modo del lanzamiento (con Pi abierto se
 # puede levantar el contenedor). Sin docker, sin workspace o con docker colgado no imprime nada y no se queda esperando.
 notify_running_toolbox() {
   if [ "$(type -t close_coord_session 2>/dev/null || true)" = function ]; then close_coord_session; fi
-  [ "$ws" != "none" ] && command -v docker >/dev/null 2>&1 || return 0
+  [ "$GEKKO_EXEC" != pending ] && [ "$ws" != "none" ] && command -v docker >/dev/null 2>&1 || return 0
   local tb_up=0 op_up=0 op_name="gekko-op-$ws" net_name="gekko-net-$ws" out="" rc=0
   out="$(timeout 5 docker inspect --type container --format '{{.State.Running}}' "$toolbox_name" 2>/dev/null)" || rc=$?
   [ "$rc" -eq 124 ] && return 0
@@ -193,61 +318,17 @@ while IFS= read -r switch; do
   if flag_on "${!switch}"; then env_warnings+=("$switch=${!switch} está encendido en el entorno"); fi
 done < <(compgen -e | grep '^GEKKO_ALLOW_' || true)
 [ -z "${GEKKO_DNS:-}" ] || env_warnings+=("GEKKO_DNS=${GEKKO_DNS} está definido en el entorno")
-if [ "$GEKKO_EXEC" = "toolbox" ] && [ "$GEKKO_EGRESS" != "internet" ] && [ -n "${GEKKO_OVPN:-$ws_ovpn}" ]; then
-  ovpn_conflict_warn="$(ws_cli ovpn-conflicts "$ws" 2>/dev/null || true)"
-  [ -z "$ovpn_conflict_warn" ] || env_warnings+=("$ovpn_conflict_warn")
-fi
+env_warnings+=("${prep_warnings[@]}")
 # Configuración de Pi del repo que el lanzador no puso (extensiones, SYSTEM.md, mcp.json, packages): se avisa, no se rehúsa.
 while IFS= read -r pi_config_note; do
   [ -z "$pi_config_note" ] || env_warnings+=("$pi_config_note")
 done < <(bash "$repo_root/tools/pi-config-warnings.sh" "$repo_root")
-if [ "$ws" != "none" ]; then
-  [ -z "${GEKKO_SCOPE:-}" ] || [ "$GEKKO_SCOPE" = "$ws_dir/scope.txt" ] || env_warnings+=("GEKKO_SCOPE del entorno ($GEKKO_SCOPE) pisado por el workspace")
-  [ -z "${GEKKO_FINDINGS:-}" ] || [ "$GEKKO_FINDINGS" = "$ws_dir/findings.jsonl" ] || env_warnings+=("GEKKO_FINDINGS del entorno ($GEKKO_FINDINGS) pisado por el workspace")
-  export GEKKO_WORKSPACE="$ws"
-  export GEKKO_WORKSPACE_DIR="$ws_dir"
-  export GEKKO_SCOPE="$ws_dir/scope.txt"
-  export GEKKO_FINDINGS="$ws_dir/findings.jsonl"
-  session_dir="$ws_dir/.pi-sessions"
-  ws_cli touch "$ws"
-else
-  export GEKKO_WORKSPACE="none"
-  unset GEKKO_WORKSPACE_DIR
-fi
-
-# Coordinación multimodelo (spec 073A): estado privado 0600 de ESTE lanzamiento (después del relanzamiento tmux para que $$ sea el PID real).
-mkdir -p -- "$state_dir"
-for stale in "$state_dir"/coord.*.json; do
-  [ -e "$stale" ] || continue
-  cpid="${stale%.json}"; cpid="${cpid##*.}"
-  case "$cpid" in ''|*[!0-9]*) continue ;; esac
-  kill -0 "$cpid" 2>/dev/null || rm -f -- "$stale" "$stale.tmp"
-done
-if [ "$ws" = "none" ]; then
-  GEKKO_COORD_STATE="$state_dir/coord.$$.json"
-else
-  GEKKO_COORD_STATE="$state_dir/coord.$ws.$$.json"
-fi
-export GEKKO_COORD_STATE
-if [ -n "${GEKKO_SESSION_NAME:-}" ] && ! [[ "$GEKKO_SESSION_NAME" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then
-  echo "error: GEKKO_SESSION_NAME inválido (debe cumplir [a-z0-9][a-z0-9_-]{0,31}); Pi no arranca." >&2
-  exit 1
-fi
-coord_warnings=""
-coord_rc=0
-coord_warnings="$(ws_cli coord-launch --root "$repo_root" --workspace "$ws" ${GEKKO_SESSION_NAME:+--name "$GEKKO_SESSION_NAME"} --provider "$provider" --model "$model" --llm-url "$GEKKO_LLM_URL" --models-file "$cfg_dir/models.json" --state-file "$GEKKO_COORD_STATE")" || coord_rc=$?
-if [ "$coord_rc" -ne 0 ]; then
-  exit 1
-fi
-while IFS= read -r coord_warn; do
-  [ -z "$coord_warn" ] || env_warnings+=("$coord_warn")
-done <<< "$coord_warnings"
 coord_closed=0
 close_coord_session() {
   [ "${coord_closed:-0}" = 1 ] && return 0
   coord_closed=1
   [ -n "${GEKKO_COORD_STATE:-}" ] || return 0
-  ws_cli coord-close --root "$repo_root" --state-file "$GEKKO_COORD_STATE" >/dev/null 2>&1 || true
+  ws_cli coord-close --root "${GEKKO_WS_ROOT:-$repo_root}" --state-file "$GEKKO_COORD_STATE" >/dev/null 2>&1 || true
   rm -f -- "$GEKKO_COORD_STATE" "${GEKKO_COORD_STATE}.tmp"
 }
 
@@ -260,7 +341,7 @@ if [ "$ws" != "none" ] && [ "${GEKKO_REPORT:-1}" != "0" ]; then
     pdf_note="$(/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C.UTF-8 /usr/bin/python3 -IB "$repo_root/toolbox/pdf/install.py" offer)" ||
       pdf_note="No se pudo preparar la descarga con índice. Podés usar «Exportar PDF»."
   fi
-  report_out="$(python3 "$repo_root/.claude/tools/findings_web.py" ensure 2>&1)" && report_ok=1 || report_ok=0
+  report_out="$("$GEKKO_PYTHON" "$repo_root/.claude/tools/findings_web.py" ensure 2>&1)" && report_ok=1 || report_ok=0
   if [ "$report_ok" = 1 ] && [[ "$report_out" =~ ^http://127\.0\.0\.1:[0-9]+/$ ]]; then
     export GEKKO_REPORT_URL="$report_out"
   else
@@ -268,11 +349,12 @@ if [ "$ws" != "none" ] && [ "${GEKKO_REPORT:-1}" != "0" ]; then
   fi
 fi
 
+# Do NOT set PI_CODING_AGENT_DIR: let pi use its default (~/.pi/agent of the launching
+# user), which is where the operator installed extensions and wrote models.json/modealias.
 mkdir -p -- "$session_dir"
 chmod 700 -- "$session_dir"
 
-# Do NOT set PI_CODING_AGENT_DIR: let pi use its default (~/.pi/agent of the launching
-# user), which is where the operator installed extensions and wrote models.json/modealias.
+# El historial se guarda en el workspace aunque el perfil de Pi sea temporal.
 export PI_CODING_AGENT_SESSION_DIR="$session_dir"
 export PI_TELEMETRY=0
 export PI_SKIP_VERSION_CHECK=1
@@ -280,41 +362,48 @@ export PI_SKIP_VERSION_CHECK=1
 # gekko-guard: broker (scope/DoS) + firewall en cada tool-call, in-process e
 # independiente del modelo. scope.txt = allowlist de targets del engagement (fail-closed).
 export GEKKO_SCOPE="${GEKKO_SCOPE:-$repo_root/scope.txt}"
-if [ "$ws" != "none" ]; then mapfile -t scope_entries < <(ws_cli scope "$ws")
-else mapfile -t scope_entries < <(grep -vE '^[[:space:]]*(#|$)' "$GEKKO_SCOPE" 2>/dev/null | sed -E 's/[[:space:]]*#.*$//' || true); fi
-scope_n="${#scope_entries[@]}"
 
-# Gekko-Lite no trae el playbook de KB verificado por hash (spec 020): sin manifiesto, toda lectura de la KB llega
-# cercada como contenido no confiable (el guard deja esa vía apagada cuando faltan las dos variables).
+# Manifiesto de KB (spec 020, REQ-FW-015): huellas de las entradas de kb/ que coinciden con HEAD, y su sello por
+# entorno. Con él, un `read` de una entrada sin cambios llega como playbook del equipo; sin él, todo cercado como siempre.
+kb_manifest="$state_dir/kb-manifest.$ws.json"
+kb_err="$state_dir/kb-manifest.$ws.err"
 mkdir -p -- "$state_dir"
-unset GEKKO_KB_MANIFEST GEKKO_KB_MANIFEST_SHA256
-
-# Prompt del modelo = base + bloque de workspace (ruta real, o "sin workspace"). Un archivo POR workspace:
-# dos lanzamientos simultáneos de engagements distintos no se pisan el prompt (ni el banner ni el panel, abajo).
-generated_prompt="$state_dir/pi-hitl.prompt.$ws.md"
-mkdir -p -- "${generated_prompt%/*}"
-{ cat -- "$prompt_file"; echo; ws_cli prompt "$ws" "$GEKKO_EXEC" "$GEKKO_EGRESS"; } > "$generated_prompt" \
-  || { echo "error: no pude generar $generated_prompt (prompt base + bloque de workspace)." >&2; exit 1; }
+kb_manifest_ok=0
+if kb_pin="$(python3 -I "$repo_root/.claude/tools/kb_manifest.py" --kb "$repo_root/kb" --root "$repo_root/kb" --git-clean --out "$kb_manifest" 2>"$kb_err")"; then
+  kb_manifest_ok=1
+fi
+kb_err_line="$(tail -n 1 -- "$kb_err" 2>/dev/null || true)"
+rm -f -- "$kb_err"
+if [[ "$kb_err_line" =~ ([0-9]+)\ señaladas,\ ([0-9]+)\ omitidas ]] && (( BASH_REMATCH[1] > 0 || BASH_REMATCH[2] > 0 )); then
+  env_warnings+=("KB: ${BASH_REMATCH[1]} señaladas, ${BASH_REMATCH[2]} omitidas (llegan cercadas)")
+fi
+if (( kb_manifest_ok == 1 )) && [[ "$kb_pin" =~ ^[0-9a-f]{64}$ ]]; then
+  export GEKKO_KB_MANIFEST="$kb_manifest" GEKKO_KB_MANIFEST_SHA256="$kb_pin"
+else
+  unset GEKKO_KB_MANIFEST GEKKO_KB_MANIFEST_SHA256
+  [ -z "$kb_err_line" ] || printf '%s\n' "$kb_err_line" >&2
+  echo "aviso: no pude escribir el manifiesto de KB: las lecturas de la KB llegan cercadas." >&2
+fi
 
 # Banner estilo neofetch: logo Gekko (izq) + estado de la sesión (der). A stderr, para no
 # ensuciar stdout si pi corre no-interactivo con `-- <cmd>`. Color sólo si stderr es TTY.
 banner() {
   local r='' bold='' line
   if [ -t 2 ]; then r=$'\033[0m'; bold=$'\033[1m'; fi
-  local pv pi_path br sess scope_desc ws_desc warning
+  local pv pi_path br sess ws_desc warning
   pv="$(python3 -IB "$repo_root/tools/setup_compat.py" --pi-version 2>/dev/null)" || pv=""
   pi_path="$(readlink -f -- "$(command -v pi)" 2>/dev/null || command -v pi)"; pi_path="$(printf '%s' "$pi_path" | tr -d '[:cntrl:]')"
   br="$(git -C "$repo_root" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '-')"
   sess="${session_dir/#$HOME/\~}"
-  if [ "$scope_n" -gt 0 ]; then
-    scope_desc="$(IFS=,; echo "${scope_entries[*]:0:6}" | sed 's/,/, /g')"
-    [ "$scope_n" -le 6 ] || scope_desc+=" +$((scope_n - 6)) más"
-  else scope_desc="0 host → FAIL-CLOSED (editá scope.txt)"; fi
+  if [ "$GEKKO_EXEC" = pending ]; then
+    printf 'GEKKO · %s · Configuración pendiente al iniciar · Alt+W\n' "$ws"
+    return 0
+  fi
   if [ "$ws" = "none" ]; then ws_desc="ninguno (GEKKO_WORKSPACE=none)"; else ws_desc="$ws"; fi
   local I=(
     "${bold}GEKKO${r}  ·  AI Red-Team  ·  modo HITL (humano en el loop)"
-    "model     ${model}"
-    "provider  ${provider} · ${GEKKO_LLM_URL}"
+    "model     $([ "$launch_model" = 1 ] && printf '%s' "$model" || printf 'el predeterminado de Pi')"
+    "provider  $([ "$launch_model" = 1 ] && printf '%s%s' "$provider" "${provider_destination:+ · $provider_destination}" || printf 'el que Pi tenga conectado; si no hay, usá /login')"
     "workspace ${ws_desc}"
     "shells    ${GEKKO_EXEC} (al lanzar) ${GEKKO_TOOLBOX:+$toolbox_name}"
     "scope     ${scope_desc}"
@@ -333,6 +422,9 @@ banner() {
     else
       I+=("salida    sólo scope")
     fi
+  fi
+  if [ "$skip_containment" -eq 1 ]; then
+    I+=("ALERTA    SIN CONTENCIÓN / host (--dangerously-skip-containment)")
   fi
   [ -z "${GEKKO_REPORT_URL:-}" ] || I+=("reportes  ${GEKKO_REPORT_URL}w/${ws}/")
   [ -z "$pdf_note" ] || I+=("PDF       $pdf_note")
@@ -354,22 +446,30 @@ export GEKKO_BANNER_FILE="$state_dir/banner.$ws.ans"
 mkdir -p -- "${GEKKO_BANNER_FILE%/*}"
 {
   banner
-  [ "$scope_n" -gt 0 ] 2>/dev/null || \
+  [ "$GEKKO_EXEC" = pending ] || [ "$scope_n" -gt 0 ] 2>/dev/null || \
     echo "[pi-hitl] WARN sin targets en $GEKKO_SCOPE → gekko-guard bloquea todo comando con IP."
 } > "$GEKKO_BANNER_FILE"
 cat -- "$GEKKO_BANNER_FILE" >&2
 
 cd -- "$repo_root"
 
+_skip_flag=()
+[ "$skip_containment" -eq 0 ] || _skip_flag=(--dangerously-skip-containment)
+pi_model_args=()
+[ "$launch_model" = 0 ] || pi_model_args=(--provider "$provider" --model "$model")
 pi_cmd=(pi
-  --provider "$provider"
-  --model "$model"
+  "${pi_model_args[@]}"
   -e "$repo_root/toolbox/shell-session.ts"
   -e "$repo_root/toolbox/gekko-guard.ts"
   -e "$repo_root/toolbox/gekko-coord.ts"
   -e "$repo_root/toolbox/gekko-banner.ts"
   --append-system-prompt "$generated_prompt"
-  -- "$@")
+  "${_skip_flag[@]}"
+  -- "${_pi_user_args[@]}")
+
+if [ "$GEKKO_EXEC" = pending ]; then
+  pi_cmd=(python3 -I "$repo_root/tools/pi-pending.py" "$state_dir" "$cfg_dir" "${pi_cmd[@]}")
+fi
 
 # Panel GEKKO fijo a la derecha (split tmux angosto, SOLO-LECTURA). Activo dentro de tmux salvo
 # GEKKO_SIDEBAR=0. El guard escribe su estado en GEKKO_PANEL_STATE y el renderer lo pinta en vivo;
@@ -483,6 +583,13 @@ if [ "$tmux_ok" = 1 ]; then
       tmux set -t "$sess" status-style 'bg=#141e1f,fg=#e7efec' 2>/dev/null || true
       tmux set -t "$sess" pane-active-border-style 'fg=#7fdfd4' 2>/dev/null || true
       tmux set -t "$sess" pane-border-style 'fg=#405254' 2>/dev/null || true
+      _app_file="${XDG_CONFIG_HOME:-$HOME/.config}/gekko/appearance.json"
+      if [ -f "$_app_file" ] && [ ! -L "$_app_file" ] && grep -qE '"tmuxStatus"[[:space:]]*:[[:space:]]*"Visible"' "$_app_file" 2>/dev/null; then
+        tmux set -t "$sess" status on 2>/dev/null || true
+      else
+        tmux set -t "$sess" status off 2>/dev/null || true
+      fi
+      unset _app_file
     fi
     # Abre el panel con el MISMO script que /gekko-sidebar usa para reabrirlo si lo cerrás por error
     # (responsivo + hook de re-ajuste + mouse, todo adentro; idempotente).

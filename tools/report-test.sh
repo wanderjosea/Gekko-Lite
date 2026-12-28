@@ -10,7 +10,8 @@ W="$(realpath -- "$(mktemp -d)")"
 export GEKKO_JSONL_FIXTURE_ROOT="$W"
 # Spec 027: la biblioteca de marcas sale del entorno; nunca el ~/.config real del operador.
 mkdir -p "$W/home"
-export XDG_CONFIG_HOME="$W/xdg" HOME="$W/home"
+printf '%s' '{"language":"Español","theme":"Oscuro","position":"Derecha","width":"Normal","greeting":"Visible","separator":"Línea","footer":"Completo"}' > "$W/appearance.json"
+export XDG_CONFIG_HOME="$W/xdg" HOME="$W/home" GEKKO_APPEARANCE_FILE="$W/appearance.json"
 SERVE_PID=""; TEMPLATE_SERVE_PID=""; PROVIDER_PID=""; SPEC24_PID=""; SPEC23B_PID=""; SERVE55_PID=""; SERVE56_PID=""; SERVE57_PID=""; SERVE64B_PID=""; SERVE66_PID=""; SERVE66W5_PID=""
 cleanup() { [ -n "$SERVE_PID" ] && kill -9 "$SERVE_PID" 2>/dev/null; [ -n "$TEMPLATE_SERVE_PID" ] && kill -9 "$TEMPLATE_SERVE_PID" 2>/dev/null; [ -n "$PROVIDER_PID" ] && kill -9 "$PROVIDER_PID" 2>/dev/null; [ -n "$SPEC24_PID" ] && kill -9 "$SPEC24_PID" 2>/dev/null; [ -n "$SPEC23B_PID" ] && kill -9 "$SPEC23B_PID" 2>/dev/null; [ -n "$SERVE55_PID" ] && kill -9 "$SERVE55_PID" 2>/dev/null; [ -n "$SERVE56_PID" ] && kill -9 "$SERVE56_PID" 2>/dev/null; [ -n "$SERVE57_PID" ] && kill -9 "$SERVE57_PID" 2>/dev/null; [ -n "$SERVE64B_PID" ] && kill -9 "$SERVE64B_PID" 2>/dev/null; [ -n "$SERVE66_PID" ] && kill -9 "$SERVE66_PID" 2>/dev/null; [ -n "$SERVE66W5_PID" ] && kill -9 "$SERVE66W5_PID" 2>/dev/null; rm -rf "$W"; }
 trap cleanup EXIT
@@ -40,6 +41,7 @@ print(re.search(r'name="%s" value="([a-f0-9]+)"' % sys.argv[3], page)[1])
 PY
 }
 
+check "selftest de la tarjeta de evidencia (evidence_shot.py, REQ-RPT-113)" "python3 -I '$REPO/.claude/tools/evidence_shot.py' selftest"
 check "selftest del ledger (findings.py)" "python3 '$REPO/.claude/tools/findings.py' selftest > '$W/L.log'"
 echo "L $(grep -c '^ok REQ-' "$W/L.log")"
 check "selftest del saneador (sanitize_target_content.py)" "python3 '$REPO/.claude/tools/sanitize_target_content.py' --selftest"
@@ -71,6 +73,10 @@ poll "[ -s '$W/serve.out' ]"
 URL="$(head -n1 "$W/serve.out")"
 check "serve: la primera línea de stdout es la URL base" "[ '$URL' = 'http://127.0.0.1:$PORT/' ]"
 check "serve: el índice responde 200 y trae el workspace" "[ \"\$(curl -s -o '$W/index.html' -w '%{http_code}' '$URL')\" = 200 ] && grep -q demo-ws '$W/index.html'"
+check "092 sin instalación no se ofrece migración y el GET no escribe" \
+  "! grep -q 'Migrar ahora' '$W/index.html' && [ \"\$(curl -s -o '$W/no-migration' -w '%{http_code}' '${URL}w/demo-ws/migrar')\" = 409 ] && ! grep -q 'needle' '$W/no-migration' && [ ! -e '$W/root/engagements/demo-ws/.gekko-cut' ]"
+check "092 una confirmación demasiado grande no inicia la migración" \
+  "[ \"\$(head -c 65537 /dev/zero | curl -s -o /dev/null -w '%{http_code}' -H 'Origin: http://127.0.0.1:$PORT' --data-binary @- '${URL}w/demo-ws/migrar')\" = 413 ] && [ ! -e '$W/root/engagements/demo-ws/.gekko-cut' ]"
 check "HTTP: filtros GET intersectan búsqueda, severidad y estado exacto" "[ \"\$(curl -s -o '$W/filtered.html' -w '%{http_code}' '${URL}w/demo-ws/?q=needle&sev=high&status=needs_validation')\" = 200 ] && grep -q F-S2 '$W/filtered.html' && ! grep -q F-S1 '$W/filtered.html' && ! grep -q F-S3 '$W/filtered.html'"
 check "HTTP: status inválido vuelve a Todos sin reclasificar el estado desconocido" "[ \"\$(curl -s -o '$W/all.html' -w '%{http_code}' '${URL}w/demo-ws/?status=confirmed%20')\" = 200 ] && grep -q F-S1 '$W/all.html' && grep -q F-S2 '$W/all.html' && grep -q F-S3 '$W/all.html'"
 check "HTTP: detalle incluye secciones y aviso de bloqueo persistente" "[ \"\$(curl -s -o '$W/detail.html' -w '%{http_code}' '${URL}w/demo-ws/f/2')\" = 200 ] && grep -q 'href=\"#evidencia\"' '$W/detail.html' && grep -q 'Por validar · bloqueo' '$W/detail.html' && grep -q 'id=\"registro\"' '$W/detail.html'"
@@ -383,11 +389,11 @@ check "serve: el puerto queda libre" "! curl -s -o /dev/null --max-time 2 '$URL'
 TEMPLATE_CODE="$W/code"
 mkdir -p "$TEMPLATE_CODE"
 cp "$REPO/.claude/tools/findings.py" "$REPO/.claude/tools/findings_web.py" "$REPO/.claude/tools/findings_fixtures.py" \
-  "$REPO/.claude/tools/sanitize_target_content.py" "$TEMPLATE_CODE/"
+  "$REPO/.claude/tools/sanitize_target_content.py" "$REPO/.claude/tools/kb_manifest.py" "$TEMPLATE_CODE/"
 cp -R "$REPO/.claude/tools/findings_pkg" "$REPO/.claude/tools/findings_web_pkg" "$TEMPLATE_CODE/"
 cp -R "$REPO/.claude/tools/report-templates" "$TEMPLATE_CODE/report-templates"
-check "copia aislada: ningún .py de findings_pkg/findings_web_pkg falta en TEMPLATE_CODE" \
-  "python3 -I -c 'from pathlib import Path; import sys; src, dst = Path(sys.argv[1]), Path(sys.argv[2]); miss = [f\"{p}/{f.name}\" for p in (\"findings_pkg\",\"findings_web_pkg\") for f in sorted((src/p).glob(\"*.py\")) if not (dst/p/f.name).is_file()]; assert not miss, miss' '$REPO/.claude/tools' '$TEMPLATE_CODE'"
+check "copia aislada: ningún archivo de findings_pkg/findings_web_pkg falta en TEMPLATE_CODE" \
+  "python3 -I -c 'from pathlib import Path; import sys; src, dst = Path(sys.argv[1]), Path(sys.argv[2]); miss = [f\"{p}/{f.relative_to(src/p)}\" for p in (\"findings_pkg\",\"findings_web_pkg\") for f in sorted((src/p).rglob(\"*\")) if f.is_file() and \"__pycache__\" not in f.parts and not (dst/p/f.relative_to(src/p)).is_file()]; assert not miss, miss' '$REPO/.claude/tools' '$TEMPLATE_CODE'"
 python3 -I -c 'from pathlib import Path; import json,sys; sys.path.insert(0,sys.argv[1]); from findings_fixtures import SELFTEST_TEMPLATE; Path(sys.argv[2]).write_text(json.dumps(SELFTEST_TEMPLATE,ensure_ascii=False), encoding="utf-8")' \
   "$TEMPLATE_CODE" "$TEMPLATE_CODE/report-templates/prueba.json"
 cp "$TEMPLATE_CODE/report-templates/prueba.json" "$W/prueba-original.json"
@@ -565,7 +571,7 @@ TECH_TEMPLATE="$(template_field "$W/marca-tecnico-page.html" 'Plantilla SHA-256'
 TECH_QUERY="tipo=tecnico&idioma=es&ledger=$TECH_LEDGER&borrador=$TECH_DRAFT&plantilla=$TECH_TEMPLATE"
 TECH_HTML_CODE="$(curl -s -o "$W/marca-tecnico.html" -D "$W/marca-tecnico.html.headers" -w '%{http_code}' "${TEMPLATE_URL}w/demo-ws/reporte.html?$TECH_QUERY")"
 BRAND_TYPE_CODE="$(curl -s -o "$W/marca-prueba-page.html" -w '%{http_code}' "${TEMPLATE_URL}w/demo-ws/reporte?tipo=marca-prueba&idioma=es")"
-check "T12h AC11: marca en la plantilla = clave desconocida que nombra archivo y raíz.marca; Técnico sigue con su logo por defecto" "[ '$TECH_PAGE_CODE' = 200 ] && [ '$TECH_HTML_CODE' = 200 ] && grep -q 'marca-prueba.json' '$W/marca-tecnico-page.html' && grep -q 'marca-rota.json' '$W/marca-tecnico-page.html' && grep -q 'raíz.marca' '$W/marca-tecnico-page.html' && grep -q 'clave desconocida' '$W/marca-tecnico-page.html' && ! grep -q 'class=\"dmarca\"' '$W/marca-tecnico-page.html' && ! grep -aq 'Empresa Ficticia' '$W/marca-tecnico.html'"
+check "T12h AC11: marca en la plantilla = clave desconocida que nombra archivo y raíz.marca; Técnico sigue con su marca de Gekko" "[ '$TECH_PAGE_CODE' = 200 ] && [ '$TECH_HTML_CODE' = 200 ] && grep -q 'marca-prueba.json' '$W/marca-tecnico-page.html' && grep -q 'marca-rota.json' '$W/marca-tecnico-page.html' && grep -q 'raíz.marca' '$W/marca-tecnico-page.html' && grep -q 'clave desconocida' '$W/marca-tecnico-page.html' && ! grep -q 'class=\"dmarca\"' '$W/marca-tecnico-page.html' && ! grep -aq 'Empresa Ficticia' '$W/marca-tecnico.html'"
 cat > "$W/verify-brand.py" <<'PY_VERIFY_BRAND'
 import base64,re,sys
 from pathlib import Path
@@ -575,13 +581,13 @@ _,code,tech_html,planted_png=sys.argv
 tech=Path(tech_html).read_text(encoding="utf-8")
 found=re.findall(r"<style>(.*?)</style>",tech,re.S)
 if len(found)!=1: raise SystemExit("tecnico HTML style count")
-if "url(data:image/png;base64,"+BRAND_PNG["horizontal-claro"]+")" not in found[0]: raise SystemExit("tecnico HTML missing default logo")
+if "url(data:image/png;base64,"+BRAND_PNG["horizontal-claro"]+")" not in found[0]: raise SystemExit("tecnico HTML missing Gekko logo")
 if base64.b64encode(Path(planted_png).read_bytes()).decode() in tech or b"T12H-PNG-CANARY" in tech.encode(): raise SystemExit("tecnico HTML leaked the planted marcas/ logo")
 print("planted marcas/ and marca-in-template change no output OK")
 PY_VERIFY_BRAND
 python3 -I "$W/verify-brand.py" "$TEMPLATE_CODE" "$W/marca-tecnico.html" "$TEMPLATE_CODE/report-templates/marcas/marca-prueba.png"
 BRAND_VERIFY_CODE=$?
-check "T12h AC11: un marcas/ plantado no cambia ninguna salida de Técnico (logo por defecto, sin el plantado ni su canario)" "[ '$BRAND_VERIFY_CODE' = 0 ]"
+check "T12h AC11: un marcas/ plantado no cambia ninguna salida de Técnico (logo de Gekko, sin el plantado ni su canario)" "[ '$BRAND_VERIFY_CODE' = 0 ]"
 check "T12h AC11: la plantilla con marca no se ofrece como tipo (sin su marca ni su canario en la página)" "! grep -aq 'T12H-PNG-CANARY' '$W/marca-prueba-page.html' && ! grep -aq 'class=\"dmarca\"' '$W/marca-prueba-page.html'"
 # Spec 027 T6, reescrito por D10 en T12 (AC1, AC3, AC4, AC7, AC9, AC10, AC17): la biblioteca por HTTP real. Subir dos marcas por POST /w/<ws>/reporte/marca (PNG y JPEG con canarios),
 # elegirlas por borrador, verificar las tres salidas, pin viejo = cambiar el archivo de marca en disco, borrar, /marcas = 404, y el logo del cliente subido y quitado.
@@ -614,13 +620,13 @@ if page!=printed: fail(".html and .imprimir differ")
 styles=re.findall(r"<style>(.*?)</style>",page,re.S)
 if len(styles)!=1: fail("style count")
 if "url(data:"+mime+";base64,"+brand["logo"]+")" not in styles[0]: fail("clean logo not in the signed CSS")
-if BRAND_PNG["horizontal-claro"] in page: fail("default logo still in the page")
+if BRAND_PNG["horizontal-claro"] in page: fail("Gekko logo still in the page")
 if "acento-marca" in page or "--al:#7a3e9d" in page or "--al:#2b5d8c" in page: fail("brand colour or accent reached the output (spec 027 D7)")
 foot=re.search(r'<tfoot class="print-foot"><tr><td>(.*?)</td></tr></tfoot>',page,re.S)
 if not foot or pie in page or color in page or brand["nombre"].replace("&","&amp;") in foot[1]: fail("footer is the classification only (spec 027 D7)")
 digest=base64.b64encode(hashlib.sha256(styles[0].encode()).digest()).decode()
 if "sha256-"+digest not in page.replace("&#x27;",""): fail("CSP style hash")
-for control in ("<input","<form","<label","Marca del emisor","Dato del cliente","Logo por defecto"):
+for control in ("<input","<form","<label","Marca del emisor","Dato del cliente","Gekko (por defecto)"):
     if control in page: fail("control in the deliverable: "+control)
 if base64.b64encode(Path(planted).read_bytes()).decode() in page or b"T12H-PNG-CANARY" in page.encode(): fail("planted marcas/ logo leaked")
 if "gekko" in md.casefold() or "gekko" in re.sub(r"data:image/[a-z]+;base64,[A-Za-z0-9+/=]+","",page).casefold(): fail("«gekko» in an output")
@@ -711,7 +717,7 @@ check "T6 AC8: borrar sin la casilla da 422 (dentro del bloque del emisor) y con
 BACK_CODE="$(choose_brand "" brand-page-gone.html)"
 curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/brand-page-back.html"
 BACK_DL="$(fetch_dl brand-back html brand-page-back.html)"
-check "T6 AC8: volver a «Logo por defecto» deja la elección del workspace vacía y la descarga vuelve a 200" "[ '$BACK_CODE' = 303 ] && [ -f '$DEMO_WS/.gekko-web/marca-elegida' ] && [ ! -s '$DEMO_WS/.gekko-web/marca-elegida' ] && [ '$BACK_DL' = 200 ]"
+check "T6 AC8: volver a «Gekko (por defecto)» deja la elección del workspace vacía y la descarga vuelve a 200" "[ '$BACK_CODE' = 303 ] && [ -f '$DEMO_WS/.gekko-web/marca-elegida' ] && [ ! -s '$DEMO_WS/.gekko-web/marca-elegida' ] && [ '$BACK_DL' = 200 ]"
 # AC9: el logo del cliente, subido y quitado
 curl -fsS "${TEMPLATE_URL}w/demo-ws/reporte?tipo=tecnico&idioma=es" > "$W/client-page-0.html"
 CLIENT_HTML_BEFORE="$W/client-before.html"
@@ -1221,98 +1227,7 @@ SERVE63_PID=""
 check "spec 063a: el bloque E2E no toca el árbol de trabajo (git status --porcelain igual antes y después)" \
   "[ \"$GIT63_ANT\" = \"$({ git -C "$REPO" status --porcelain || true; })\" ]"
 
-# Spec 063b (T12, AC4 y AC5): crear, editar y guardar, exportar, importar y rechazos en la biblioteca de plantillas sobre HTTP real
-mkdir -p "$W/root63b/engagements"
-GIT63B_ANT="$({ git -C "$REPO" status --porcelain || true; })"
-PORT63B="$(report_test_free_port)"
-python3 -I "$REPO/tools/report-test-serve.py" --double-dir "$W/pdf-other-PORT63B" serve --root "$W/root63b" --port "$PORT63B" > "$W/serve63b.out" 2> "$W/serve63b.err" &
-SERVE63B_PID=$!
-poll "[ -s '$W/serve63b.out' ]"
-URL63B="$(head -n1 "$W/serve63b.out")"
-PL63B_CODE="$(curl -s -o "$W/pl63b-list.html" -w '%{http_code}' -H 'Sec-Fetch-Site: same-origin' "${URL63B}plantillas")"
-FICHA_CREA="$(sed -n 's|.*action="/plantillas/crear"||p' "$W/pl63b-list.html" | grep -o 'name="ficha" value="[0-9a-f]*"' | head -n1 | cut -d'"' -f4)"
-FICHA_IMPU="$(sed -n 's|.*action="/plantillas/importar"||p' "$W/pl63b-list.html" | grep -o 'name="ficha" value="[0-9a-f]*"' | head -n1 | cut -d'"' -f4)"
-check "spec 063b E2E: GET /plantillas da 200 y la página trae la ficha de crear y la de importar" "[ '$PL63B_CODE' = 200 ] && [ -n '$FICHA_CREA' ] && [ -n '$FICHA_IMPU' ]"
-CREA_CODE="$(curl -s -o /dev/null -D "$W/pl63b-crear.headers" -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' --data "base=tecnico&nombre=e2e63b&ficha=$FICHA_CREA" "${URL63B}plantillas/crear")"
-check "spec 063b E2E: crear a partir de tecnico da 303 a /plantillas/editar/e2e63b?hecho=creada" "[ '$CREA_CODE' = 303 ] && grep -qi 'Location: /plantillas/editar/e2e63b?hecho=creada' '$W/pl63b-crear.headers'"
-curl -fsS "${URL63B}plantillas/editar/e2e63b" > "$W/pl63b-editor.html"
-PL63B_BODY="$(python3 -I -c 'import sys,html.parser as hp,urllib.parse as up
-from pathlib import Path
-class P(hp.HTMLParser):
-    def __init__(s):
-        super().__init__(); s.f={}; s.on=False; s.ta=None; s.buf=""; s.cur=None; s.sel=None
-    def handle_starttag(s,t,a):
-        d=dict(a)
-        if t=="form" and d.get("id")=="plantilla": s.on=True
-        if not s.on: return
-        if t=="input":
-            n=d.get("name"); ty=d.get("type","text")
-            if not n or ty in ("submit","button"): return
-            if ty in ("checkbox","radio"):
-                if "checked" in d: s.f.setdefault(n,[]).append(d.get("value","on"))
-            else: s.f.setdefault(n,[]).append(d.get("value",""))
-        elif t=="select":
-            s.cur=d.get("name"); s.sel=None
-        elif t=="option" and s.cur is not None and "selected" in d: s.sel=d.get("value","")
-        elif t=="textarea": s.ta=d.get("name"); s.buf=""
-    def handle_endtag(s,t):
-        if t=="select" and s.cur is not None:
-            s.f.setdefault(s.cur,[]).append(s.sel if s.sel is not None else ""); s.cur=None
-        elif t=="textarea" and s.ta is not None:
-            s.f.setdefault(s.ta,[]).append(s.buf); s.ta=None
-        elif t=="form": s.on=False
-    def handle_data(s,d):
-        if s.ta is not None: s.buf+=d
-p=P(); p.feed(Path(sys.argv[1]).read_text(encoding="utf-8"))
-p.f["etiqueta"]=[sys.argv[2]]; p.f["accion"]=["guardar"]
-sys.stdout.write(up.urlencode(p.f,doseq=True))' "$W/pl63b-editor.html" "E2E 63B")"
-GUARD_CODE="$(curl -s -o "$W/pl63b-guard.out" -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' -H 'Content-Type: application/x-www-form-urlencoded' --data-binary "$PL63B_BODY" "${URL63B}plantillas/editar/e2e63b")"
-check "spec 063b E2E: guardar el formulario entero del editor da 303 y el archivo queda con la etiqueta nueva" "[ '$GUARD_CODE' = 303 ] && grep -q '\"etiqueta\": \"E2E 63B\"' '$XDG_CONFIG_HOME/gekko/plantillas/e2e63b.json'"
-# Spec 064a (T7, AC4): soltar con el orden de las filas cambiado. Redibuja el editor en el orden nuevo y no escribe nada
-curl -fsS "${URL63B}plantillas/editar/e2e63b" > "$W/pl64a-editor.html"
-PL64A_FILE="$XDG_CONFIG_HOME/gekko/plantillas/e2e63b.json"
-PL64A_SHA_ANT="$(sha256sum "$PL64A_FILE" | cut -d' ' -f1)"
-PL64A_MT_ANT="$(stat -c '%y' "$PL64A_FILE")"
-GIT64A_ANT="$({ git -C "$REPO" status --porcelain || true; })"
-PL64A_BODY="$(python3 -I -c 'import sys,html.parser as hp,urllib.parse as up
-from pathlib import Path
-class P(hp.HTMLParser):
-    def __init__(s):
-        super().__init__(); s.f={}; s.on=False; s.ta=None; s.buf=""; s.cur=None; s.sel=None
-    def handle_starttag(s,t,a):
-        d=dict(a)
-        if t=="form" and d.get("id")=="plantilla": s.on=True
-        if not s.on: return
-        if t=="input":
-            n=d.get("name"); ty=d.get("type","text")
-            if not n or ty in ("submit","button"): return
-            if ty in ("checkbox","radio"):
-                if "checked" in d: s.f.setdefault(n,[]).append(d.get("value","on"))
-            else: s.f.setdefault(n,[]).append(d.get("value",""))
-        elif t=="select":
-            s.cur=d.get("name"); s.sel=None
-        elif t=="option" and s.cur is not None and "selected" in d: s.sel=d.get("value","")
-        elif t=="textarea": s.ta=d.get("name"); s.buf=""
-    def handle_endtag(s,t):
-        if t=="select" and s.cur is not None:
-            s.f.setdefault(s.cur,[]).append(s.sel if s.sel is not None else ""); s.cur=None
-        elif t=="textarea" and s.ta is not None:
-            s.f.setdefault(s.ta,[]).append(s.buf); s.ta=None
-        elif t=="form": s.on=False
-    def handle_data(s,d):
-        if s.ta is not None: s.buf+=d
-p=P(); p.feed(Path(sys.argv[1]).read_text(encoding="utf-8"))
-v=p.f["fila"]; v[0],v[1]=v[1],v[0]; p.f["soltar"]=["1"]
-sys.stdout.write(up.urlencode(p.f,doseq=True))' "$W/pl64a-editor.html")"
-PL64A_T1="$(python3 -I -c 'import sys,urllib.parse as up; print(up.parse_qs(sys.argv[1],keep_blank_values=True)["titulo-es-1"][0])' "$PL64A_BODY")"
-PL64A_T2="$(python3 -I -c 'import sys,urllib.parse as up; print(up.parse_qs(sys.argv[1],keep_blank_values=True)["titulo-es-2"][0])' "$PL64A_BODY")"
-PL64A_CODE="$(curl -s -o "$W/pl64a-soltar.html" -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' -H 'Content-Type: application/x-www-form-urlencoded' --data-binary "$PL64A_BODY" "${URL63B}plantillas/editar/e2e63b")"
-PL64A_ORDEN="$(python3 -I -c 'from pathlib import Path; import sys; h=Path(sys.argv[1]).read_text(encoding="utf-8"); a=h.find(">"+sys.argv[2]+"</summary>"); b=h.find(">"+sys.argv[3]+"</summary>"); print("si" if 0 <= b < a else "no")' "$W/pl64a-soltar.html" "$PL64A_T1" "$PL64A_T2")"
-check "spec 064a E2E: soltar=1 con las dos primeras filas cambiadas de lugar da 200 y el título de la sección enviada 1 aparece después del de la enviada 2" "[ '$PL64A_CODE' = 200 ] && [ '$PL64A_ORDEN' = si ]"
-check "spec 064a E2E: soltar no escribe: el archivo de la plantilla conserva sha256 y mtime y git status --porcelain no cambia" \
-  "[ \"$(sha256sum "$PL64A_FILE" | cut -d' ' -f1)\" = '$PL64A_SHA_ANT' ] && [ \"$(stat -c '%y' "$PL64A_FILE")\" = \"$PL64A_MT_ANT\" ] && [ \"$GIT64A_ANT\" = \"$({ git -C "$REPO" status --porcelain || true; })\" ]"
-# Spec 064b (T7, plan §3.8 W): el fragmento del editor, con un texto cambiado, sobre HTTP real. No escribe.
-# `form_body`: el formulario COMPLETO de la página, codificado como lo manda el navegador (el mismo parser del bloque 063b, ahora en función).
+# `form_body`: el formulario COMPLETO de la página, codificado como lo manda el navegador.
 form_body() { # form_body <archivo> <id-del-form> [campo=valor ...]: cuerpo urlencoded con los campos de ese form, aplicando los sobres
   python3 -I -c '
 import sys, html.parser as hp, urllib.parse as up
@@ -1347,42 +1262,6 @@ for kv in sys.argv[3:]:
     k,_sep,v = kv.partition("="); p.f[k]=[v]
 sys.stdout.write(up.urlencode(p.f,doseq=True))' "$1" "$2" "${@:3}"
 }
-PL64B_FILE="$XDG_CONFIG_HOME/gekko/plantillas/e2e63b.json"
-PL64B_SHA_ANT="$(sha256sum "$PL64B_FILE" | cut -d' ' -f1)"
-PL64B_MT_ANT="$(stat -c '%y' "$PL64B_FILE")"
-GIT64B_PL_ANT="$({ git -C "$REPO" status --porcelain || true; })"
-curl -fsS "${URL63B}plantillas/editar/e2e63b" > "$W/pl64b-editor.html"
-PL64B_MARCO="$(form_value "$W/pl64b-editor.html" 'action="/plantillas/editar/e2e63b"' marco)"
-PL64B_BODY="$(form_body "$W/pl64b-editor.html" plantilla "es-subtitulo=T7 PL64B-NUEVO" "accion=previsualizar")"
-PL64B_FRAG="$(curl -s -o "$W/pl64b-frag.out" -D "$W/pl64b-frag.headers" -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' -H 'Content-Type: application/x-www-form-urlencoded' --data-binary "$PL64B_BODY" "${URL63B}plantillas/fragmento/e2e63b")"
-PL64B_FRAG_TIPO="$(sed -n 's/^[Cc]ontent-[Tt]ype: *\([^;]*\).*/\1/p' "$W/pl64b-frag.headers" | head -n1)"
-PL64B_SHA_POST="$(sha256sum "$PL64B_FILE" | cut -d' ' -f1)"
-PL64B_MT_POST="$(stat -c '%y' "$PL64B_FILE")"
-check "spec 064b E2E: el fragmento del editor con el marco de la página y un texto cambiado da 200 text/html con el texto nuevo, sin página alrededor" \
-  "[ '$PL64B_FRAG' = 200 ] && [ -n '$PL64B_MARCO' ] && echo '$PL64B_BODY' | grep -q 'marco=$PL64B_MARCO' && [ '$PL64B_FRAG_TIPO' = 'text/html' ] && grep -c 'T7 PL64B-NUEVO' '$W/pl64b-frag.out' && ! grep -Ec '<!doctype|<script|<form|</html>' '$W/pl64b-frag.out' && [ '$PL64B_SHA_POST' = '$PL64B_SHA_ANT' ] && [ '$PL64B_MT_POST' = '$PL64B_MT_ANT' ]"
-PL64B_SIN="$(printf '%s' "$PL64B_BODY" | sed 's/&marco=[0-9a-f]*//')"
-PL64B_409="$(curl -s -o "$W/pl64b-frag-sin-marco.out" -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' -H 'Content-Type: application/x-www-form-urlencoded' --data-binary "$PL64B_SIN" "${URL63B}plantillas/fragmento/e2e63b")"
-PL64B_409_BYTES="$(wc -c < "$W/pl64b-frag-sin-marco.out")"
-PL64B_SHA_409="$(sha256sum "$PL64B_FILE" | cut -d' ' -f1)"
-PL64B_MT_409="$(stat -c '%y' "$PL64B_FILE")"
-GIT64B_PL_POST="$({ git -C "$REPO" status --porcelain || true; })"
-check "spec 064b E2E: el mismo fragmento sin el marco da 409 con el cuerpo vacío y la plantilla conserva sha256, mtime y el árbol de trabajo" \
-  "[ '$PL64B_409' = 409 ] && [ '$PL64B_409_BYTES' = 0 ] && ! grep -q 'marco=$PL64B_MARCO' '$W/pl64b-frag-sin-marco.out' && [ '$PL64B_SHA_409' = '$PL64B_SHA_ANT' ] && [ '$PL64B_MT_409' = '$PL64B_MT_ANT' ] && [ '$GIT64B_PL_POST' = '$GIT64B_PL_ANT' ]"
-curl -s -o "$W/pl63b-export.json" "${URL63B}plantillas/exportar/e2e63b"
-check "spec 063b E2E: exportar baja el archivo y su sha es el del archivo en disco" "[ \"$(sha256sum "$W/pl63b-export.json" | cut -d' ' -f1)\" = \"$(sha256sum "$XDG_CONFIG_HOME/gekko/plantillas/e2e63b.json" | cut -d' ' -f1)\" ]"
-sed 's/"E2E 63B"/"E2E 63B bis"/' "$W/pl63b-export.json" > "$W/pl63b-bis.json"
-IMPU_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' -F "nombre=e2e63b-bis" -F "ficha=$FICHA_IMPU" -F "archivo=@$W/pl63b-bis.json;type=application/json" "${URL63B}plantillas/importar")"
-check "spec 063b E2E: importar el archivo modificado da 303 y cmp con lo subido no da diferencias" "[ '$IMPU_CODE' = 303 ] && cmp -s '$W/pl63b-bis.json' '$XDG_CONFIG_HOME/gekko/plantillas/e2e63b-bis.json'"
-LS63B_ANT="$(ls "$XDG_CONFIG_HOME/gekko/plantillas")"
-IMP_TEC_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' -F "nombre=tecnico" -F "ficha=$FICHA_IMPU" -F "archivo=@$W/pl63b-export.json;type=application/json" "${URL63B}plantillas/importar")"
-head -c 16385 /dev/zero | tr '\0' 'a' > "$W/pl63b-grande.json"
-IMP_GRA_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Sec-Fetch-Site: same-origin' -F "nombre=e2e63b-c" -F "ficha=$FICHA_IMPU" -F "archivo=@$W/pl63b-grande.json;type=application/json" "${URL63B}plantillas/importar")"
-check "spec 063b E2E: importar sobre un nombre existente da 422, uno de 16 385 bytes da 422 y la carpeta queda igual" "[ '$IMP_TEC_CODE' = 422 ] && [ '$IMP_GRA_CODE' = 422 ] && [ \"$LS63B_ANT\" = \"$(ls "$XDG_CONFIG_HOME/gekko/plantillas")\" ]"
-kill -INT "$SERVE63B_PID" 2>/dev/null
-poll "! kill -0 $SERVE63B_PID"
-SERVE63B_PID=""
-check "spec 063b E2E: el bloque no toca el árbol de trabajo (git status --porcelain igual antes y después)" \
-  "[ \"$GIT63B_ANT\" = \"$({ git -C "$REPO" status --porcelain || true; })\" ]"
 
 # Spec 064b (T7, plan §3.8 W): el fragmento del reporte y la captura pegada sobre HTTP real. Ningún paso toca el árbol.
 GIT64B_ANT="$({ git -C "$REPO" status --porcelain || true; })"
@@ -1704,7 +1583,7 @@ poll "! kill -0 $SERVE66_PID"
 SERVE66_PID=""
 
 check "spec 066 W8: los servidores auxiliares instalaron el doble sin procesos imprevistos" \
-  'test "$(find "$W" -path "*/pdf-other-*/installed.seal" -type f | wc -l)" = 11 && test -z "$(find "$W" -path "*/pdf-other-*/failures.jsonl" -print -quit)"'
+  'test "$(find "$W" -path "*/pdf-other-*/installed.seal" -type f | wc -l)" = 10 && test -z "$(find "$W" -path "*/pdf-other-*/failures.jsonl" -print -quit)"'
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -16,9 +16,9 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import urlencode
 
-import findings_web
 from findings import Refusal, fingerprint, set_row, web_open
 from findings_web import respond
+from findings_web_pkg import report_views as _rviews
 from findings_web_pkg.chat import chat_context
 from findings_web_pkg.chrome import CSP, VIEW_CSP_JS, fixed
 from findings_web_pkg.core import Ctx, HERE, LEDGER_MAX_BYTES, clip, read_ledger
@@ -394,9 +394,8 @@ def selftest_evidence_files(ok, tmp: Path) -> None:
     shutil.move(str(tmp / "evidencia042-scripts"), aws / "scripts")
     ok("REQ-RPT-087", with_files == without_files and all(with_files) and not any(b"CANARIO-INLINE-042" in o or b"CANARIO-SCRIPT-042" in o for o in with_files),
        "the Provider's context, .md, .html, .imprimir, render, render --all and render --tipo are byte for byte the same with and without the files on disk")
-    source = lambda *names: "".join(inspect.getsource(getattr(findings_web, n)) for n in names)
     ledger_module = sys.modules["findings"]  # not `import findings`: REQ-RPT-008 refuses that form in this module
-    ok("REQ-RPT-087", not re.search(r"read_evidence|evidence_files|EVIDENCE_VIEW", source("chat_context", "report_html", "report_route", "report_page")
+    ok("REQ-RPT-087", not re.search(r"read_evidence|evidence_files|EVIDENCE_VIEW", "".join(map(inspect.getsource, (chat_context, _rviews.report_html, _rviews.report_route, _rviews.report_page)))
                                      + inspect.getsource(ledger_module.render_md) + inspect.getsource(ledger_module.render_report) + inspect.getsource(ledger_module.report_model)),
        "the chat, the report page, the downloads and render_* never name the evidence reader")
     count = lambda thing: inspect.getsource(thing).count("read_owner=")
@@ -414,11 +413,41 @@ def selftest_evidence_files(ok, tmp: Path) -> None:
                for fn in (ledger_module._quote_confirm_check, ledger._check_add_evidence))
        and ledger_src.count("_check_add_evidence") == 2 and "_check_add_evidence" not in web_src
        and inspect.getsource(ledger.add_row).count("_check_add_evidence(") == 1 and count(ledger.add_row) == 0
-       and inspect.getsource(ledger_module.read_field_file).count("os.O_RDONLY, read_owner=0)") == 1 == count(ledger_module.read_field_file) and ledger_src.count("read_owner=") == 3
+       and inspect.getsource(ledger_module.read_field_file).count("os.O_RDONLY, read_owner=0)") == 1 == count(ledger_module.read_field_file) and ledger_src.count("read_owner=") == 4
+       and inspect.getsource(ledger._read_screenshot_file).count("os.O_RDONLY, read_owner=0)") == 1 == count(ledger._read_screenshot_file)
        and inspect.getsource(backup._read).count("os.O_RDONLY, read_owner=None if archive else 0") == 1 == count(backup._read)
        and inspect.getsource(read_evidence).count("read_owner=EVIDENCE_TOOLBOX_OWNER") == 2
        and web_src.replace(inspect.getsource(read_evidence), "").count("read_owner=") == 0,
        "read_owner is passed only by evidence views, field and quote readers, and the source-evidence reader of an explicit local backup; never by writers")
+
+    # `--screenshot` (REQ-LED-031): the reader asks for uid 0 like the other CLI readers, and an owner it does not accept is a fixed refusal.
+    shot_ws = ws / "shot088"
+    shot_ws.mkdir()
+    (shot_ws / "findings.jsonl").write_text("")
+    (shot_ws / "ok.png").write_bytes(b"\x89PNG-demo")
+    seen_owner: list = []
+    real_open = ledger.io_safe.web_open
+
+    def spy_open(root, parts, flags, **kwargs):
+        seen_owner.append(kwargs.get("read_owner"))
+        return real_open(root, parts, flags, **kwargs)
+
+    with mock.patch.object(ledger.io_safe, "web_open", spy_open):
+        data_ok = ledger._read_screenshot_file(shot_ws / "findings.jsonl", "ok.png")
+    from findings_pkg.io_safe import OwnerRefusal
+
+    def foreign(*_a, **_k):
+        raise OwnerRefusal("not_regular", "owner of another uid: /home/secret/path")
+
+    with mock.patch.object(ledger.io_safe, "web_open", foreign):
+        try:
+            ledger._read_screenshot_file(shot_ws / "findings.jsonl", "ok.png")
+            foreign_refusal = ""
+        except Refusal as error:
+            foreign_refusal = f"{error.kind}|{error.code}"
+    ok("REQ-RPT-088", data_ok == b"\x89PNG-demo" and seen_owner == [0] and foreign_refusal.startswith("screenshot_unreadable|")
+       and "/home/secret" not in foreign_refusal and "dueño" in foreign_refusal,
+       "_read_screenshot_file reads as uid 0 (read_owner=0) and an owner it does not accept is a fixed refusal without the path of the host")
 
     # ---- T1/T12 (AC9, D6): reading the evidence does not move atime (O_NOATIME on a file of the process)
     (ws / "evidence" / "a.txt").write_text("contenido normal\n")

@@ -1,32 +1,38 @@
 """Core types, constants, code-hash tracking, workspace/ledger readers, multipart and CSRF tickets."""
 from __future__ import annotations
-import errno, hashlib, hmac, html, json, os, re, secrets, stat, threading
+import hashlib, hmac, html, os, re, secrets, stat, threading
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs
 
 from findings_pkg import contract, cut, io_safe
 from findings_pkg.ledger import POSTGRES_REQUIRED, database_snapshot
-from findings import (
-    DRAFT_FIELD_MAX, DRAFT_MAX_BYTES, DRAFT_MAX_KEYS, GALLERY_IMAGE_MAX_BYTES,
-    IMAGE_MAX_BYTES, Refusal, SEVERITIES, STATUSES, TEMPLATES_DIR, UPLOAD_MAX_FILES,
-    _CODE_SPAN, _blank, _oneline, _read_regular, _scan, _scan_bytes, fingerprint,
-    TEMPLATE_MAX_BYTES,
-)
+from findings_pkg.io_safe import Refusal, _blank, _read_regular
+from findings_pkg.ledger import SEVERITIES, STATUSES, _scan, _scan_bytes
+from findings_pkg.branding import DRAFT_FIELD_MAX, DRAFT_MAX_KEYS, TEMPLATES_DIR
+from findings_pkg.images import GALLERY_IMAGE_MAX_BYTES, IMAGE_MAX_BYTES, UPLOAD_MAX_FILES
+from findings_web_pkg.i18n import T
 
 HERE = Path(__file__).resolve().parent.parent
 
 
-CODE_FILES = tuple(sorted([
-    HERE / "findings_web.py",
-    HERE / "findings.py",
-    HERE / "sanitize_target_content.py",
-    *(HERE / "findings_pkg").glob("*.py"),
-    *(HERE / "findings_web_pkg").glob("*.py"),
-]))  # *_pkg: spec 049
+def code_files() -> tuple[Path, ...]:
+    """The served code as it is on disk now: a new version may add or delete files."""
+    return tuple(sorted([
+        HERE / "findings_web.py",
+        HERE / "findings.py",
+        HERE / "sanitize_target_content.py",
+        HERE / "kb_manifest.py",
+        *(HERE / "findings_pkg").glob("*.py"),
+        *(HERE / "findings_web_pkg").glob("*.py"),
+        *(HERE / "findings_web_pkg" / "static").glob("*"),
+    ]))  # kb_manifest: spec 041, the playbook mark; *_pkg: spec 049; static: read at import, so it is served code
+
+
+CODE_FILES = code_files()
 
 
 DEFAULT_PORT = 4355
@@ -53,7 +59,18 @@ MAX_BODY = 65536
 UNRENDERABLE = "(valor anidado que no se puede mostrar)"
 
 
-DETACHED_ENV = ("PATH", "HOME", "XDG_CONFIG_HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
+# GEKKO_PG_PASSWORD: the operational role's key, without which the module cannot read the ledger. Never the admin or LLM keys.
+DETACHED_ENV = ("PATH", "HOME", "XDG_CONFIG_HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "GEKKO_PG_PASSWORD")
+
+
+def pg_key_missing(root: Path) -> bool:
+    """The installation asks for a password and this process did not get one."""
+    try:
+        marker = cut._read_state(root / cut.STATE / "findings-installation.json")
+        name = marker["connection"].get("password_env") if marker else None
+    except (Refusal, OSError, KeyError, AttributeError, TypeError):
+        return False
+    return bool(name) and not os.environ.get(name)
 
 
 CHAT_PATH = re.compile(r"/w/([^/]+)/f/([1-9][0-9]{0,9})/chat(?:/(aplicar|deshacer|vaciar))?")
@@ -80,7 +97,6 @@ class Ctx:
     peer_ok: bool
     templates: Path = TEMPLATES_DIR
     loaded_hash: str = LOADED_HASH
-    code_files: tuple[Path, ...] = CODE_FILES
     restart: threading.Event = field(default_factory=threading.Event)
     theme: str = ""  # the chosen theme from the cookie: "claro", "oscuro" or "" (follow the system)
     back: str = "/"  # path + query of the request being answered: where the theme form returns to
@@ -108,7 +124,6 @@ class Ctx:
     draft_path: str = ""  # spec 063a (REQ-RPT-105, CA3): la ruta que el aviso del borrador muestra en <code class="ruta"> ("" = no hay ruta que mostrar)
     draft_huerfanos: tuple[tuple[str, str], ...] = ()  # spec 063b (P-10): texto escrito en un campo que la plantilla ya no tiene; se redibuja en un <textarea readonly> fuera del formulario
     kb_ws: str | None = None  # the workspace a KB page was opened from (/w/<ws>/kb…): its sidebar stays; the KB is the same
-    plantillas_ws: str | None = None  # spec 063b: el workspace desde el que se abrió /plantillas; su barra se conserva
     draft_state: str = ""  # spec 029 D5: "error" when `accion=guardar` was refused, "parcial" when the text was saved and the brand was not
     comment_chosen: str = ""  # the boxes ticked in a rejected add-comment form
     comment_editing: str = ""  # the comment whose textarea is open ("" with comment_text: the add form)
@@ -189,7 +204,7 @@ def short_date(v: object) -> str:
         datetime(int(m[1]), int(m[2]), int(m[3]))
     except (TypeError, ValueError):
         return dash(v)
-    return f"{int(m[3])} {MESES[int(m[2]) - 1]} {m[1]}"
+    return f"{int(m[3])} {T(MESES[int(m[2]) - 1])} {m[1]}"
 
 
 def short_stamp(v: object) -> str:
@@ -210,17 +225,19 @@ def ico(name: str) -> str:
 
 def sev_pill(row: dict) -> str:
     v = row.get("severity")
-    label = "sin severidad" if not present(v) else SEV_LABEL.get(v, esc(v)) if isinstance(v, str) and v in SEV_CLASS else f"severidad desconocida: «{esc(v)}»"
+    label = (T("sin severidad") if not present(v) else T(SEV_LABEL[v]) if isinstance(v, str) and v in SEV_CLASS
+             else T("severidad desconocida: «{v}»", v=esc(v)))
     return (f'<span class="severity {_class_of(v, SEV_CLASS, "sev-other")}">'
             f'<i class="severity-mark" aria-hidden="true"></i><span>{label}</span></span>')
 
 
 def status_pill(row: dict) -> str:
     v = row.get("status")
-    label = "sin estado" if not present(v) else STATUS_LABEL.get(v, esc(v)) if isinstance(v, str) and v in STATUS_CLASS else f"estado desconocido: «{esc(v)}»"
+    label = (T("sin estado") if not present(v) else T(STATUS_LABEL[v]) if isinstance(v, str) and v in STATUS_CLASS
+             else T("estado desconocido: «{v}»", v=esc(v)))
     state = f'<span class="state {_class_of(v, STATUS_CLASS, "st-other")}">{label}</span>'
-    return (state + (f' <span class="signal-warning">{SIN_CORROBORACION}</span>' if unsupported_confirmed(row) else "")
-            + (' <span class="signal-warning">sin nota de refutación</span>' if row.get("status") == "refuted" and _blank(row.get("refutation")) else ""))
+    return (state + (f' <span class="signal-warning">{T(SIN_CORROBORACION)}</span>' if unsupported_confirmed(row) else "")
+            + (f' <span class="signal-warning">{T("sin nota de refutación")}</span>' if row.get("status") == "refuted" and _blank(row.get("refutation")) else ""))
 
 
 def unsupported_confirmed(row: dict) -> bool:
@@ -273,6 +290,7 @@ class Ledger:
     error: str | None = None
     digest: str = ""
     database: bool = False
+    can_migrate: bool = False
 
     @property
     def total(self) -> int:
@@ -286,7 +304,7 @@ class Ledger:
         return sum(1 for _, r in self.rows if r.get("severity") == severity)
 
 
-def read_ledger(root: Path, name: str) -> Ledger:
+def read_ledger(root: Path, name: str, *, installation: Callable = cut.status) -> Ledger:
     path = root / "engagements" / name / "findings.jsonl"
     try:
         snapshot = database_snapshot(path, LEDGER_MAX_BYTES, require_ready=True)
@@ -298,27 +316,45 @@ def read_ledger(root: Path, name: str) -> Ledger:
         except FileNotFoundError:
             return Ledger([], [], None, digest=hashlib.sha256(b"").hexdigest())
         if not stat.S_ISREG(info.st_mode):  # a symlink, FIFO, directory or device is never opened
-            return Ledger([], [], None, UNREADABLE)
+            return Ledger([], [], None, T(UNREADABLE))
         data, info = _read_regular(path, LEDGER_MAX_BYTES)  # swapped since the lstat: refused, never followed or read
         rows, bad = _scan_bytes(data)
     except Refusal as refusal:
+        cause = refusal.kind
+        if cause in {"migration_pending", "not_initialized"}:
+            diagnostic = installation(root)
+            if cause == "migration_pending" and diagnostic["state"] == "ready":
+                if not cut.local_scope(path.parent):
+                    return Ledger([], [], None, T(UNREADABLE))
+                return Ledger([], [], None, T("migración del espacio pendiente"), can_migrate=True)
+            if cause == "not_initialized" and diagnostic["state"] == "service_absent":
+                return Ledger([], [], None, T(UNREADABLE))
+            cause = diagnostic.get("pending", diagnostic["state"])
+        setup = T("Instalación o actualización de PostgreSQL pendiente. Revisá ./setup.sh --postgres-status.")
+        offline = T("PostgreSQL inaccesible. Revisá el servicio local y recargá la página.")
+        if cause == "unavailable" and pg_key_missing(root):
+            offline = T("Falta la clave de PostgreSQL en el servidor de Reportes. Paralo con pkill -f 'findings_web.py serve' "
+                        "y usá /gekko-report en una sesión abierta con la clave.")
+        incomplete = T("corte de PostgreSQL incompleto. Revisá el estado de la migración antes de reanudarla.")
         notices = {
             "too_large": too_large(),
-            "migration_pending": "migración del espacio pendiente",
-            "effects_pending": "guardado en PostgreSQL; hay efectos de adjuntos pendientes",
-            "cut_inconsistent": "corte de PostgreSQL incompleto",
-            "restore_incomplete": "restauración incompleta: faltan referencias locales",
-            "history_key_missing": "historia incompleta: falta la clave local",
-            "history_incomplete": "historia incompleta: sello del registro incoherente",
+            "installation": setup, "schema_incompatible": setup, "not_initialized": setup,
+            "service_absent": offline, "unavailable": offline, "config_socket": offline,
+            "permission": T("PostgreSQL sin permisos suficientes. Revisá ./setup.sh --postgres-status."),
+            "cut": incomplete, "cut_inconsistent": incomplete,
+            "effects_pending": T("guardado en PostgreSQL; hay efectos de adjuntos pendientes"),
+            "restore_incomplete": T("restauración incompleta: faltan referencias locales"),
+            "history_key_missing": T("historia incompleta: falta la clave local"),
+            "history_incomplete": T("historia incompleta: sello del registro incoherente"),
         }
-        return Ledger([], [], None, notices.get(refusal.kind, UNREADABLE))
+        return Ledger([], [], None, notices.get(cause, T(UNREADABLE)))
     except (OSError, ValueError, RecursionError):  # ValueError: >4300-digit int; RecursionError: absurd nesting
-        return Ledger([], [], None, UNREADABLE)
+        return Ledger([], [], None, T(UNREADABLE))
     return Ledger(rows, bad, info.st_mtime, digest=hashlib.sha256(data).hexdigest())
 
 
 def too_large() -> str:
-    return f"ledger demasiado grande (máx. {LEDGER_MAX_BYTES >> 20} MiB)"
+    return T("ledger demasiado grande (máx. {n} MiB)", n=LEDGER_MAX_BYTES >> 20)
 
 
 SEVERITY_TOKENS = (*SEVERITIES, "other")
@@ -337,29 +373,29 @@ def editable_reason(ledger: Path, row: dict, bad_lines: list[tuple[int, str]]) -
     try:
         mode = os.lstat(ledger).st_mode
         if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
-            return "El archivo findings.jsonl no es un archivo regular."
+            return T("El archivo findings.jsonl no es un archivo regular.")
     except FileNotFoundError:
         pass
     except OSError:
-        return "No se pudo comprobar el registro de hallazgos."
+        return T("No se pudo comprobar el registro de hallazgos.")
     if bad_lines:
-        return "El ledger contiene líneas inválidas; no se puede cambiar el estado."
+        return T("El ledger contiene líneas inválidas; no se puede cambiar el estado.")
     fid = row.get("id")
     if not isinstance(fid, str) or not fid:
-        return "Esta fila no tiene un id válido."
+        return T("Esta fila no tiene un id válido.")
     try:
         rows, bad = _scan(ledger, LEDGER_MAX_BYTES)
     except Refusal as refusal:
-        return f"No se puede cambiar el estado: {too_large()}." if refusal.kind == "too_large" else \
-            "El archivo findings.jsonl no es un archivo regular."
+        return T("No se puede cambiar el estado: {cause}.", cause=too_large()) if refusal.kind == "too_large" else \
+            T("El archivo findings.jsonl no es un archivo regular.")
     except (OSError, ValueError):
-        return "No se pudo leer el ledger."
+        return T("No se pudo leer el ledger.")
     if bad:
-        return "El ledger contiene líneas inválidas; no se puede cambiar el estado."
+        return T("El ledger contiene líneas inválidas; no se puede cambiar el estado.")
     if sum(1 for _, candidate in rows if candidate.get("id") == fid) != 1:
-        return "El id de esta fila no aparece exactamente una vez."
+        return T("El id de esta fila no aparece exactamente una vez.")
     if getattr(row, "revision", None) is None and not cut.jsonl_fixture(ledger):
-        return POSTGRES_REQUIRED
+        return T(POSTGRES_REQUIRED)
     return ""
 
 
@@ -412,14 +448,14 @@ def safe_back(value: str) -> str:
     if not m or (m[1] is not None and not valid_name(m[1])):
         return "/"
     workspace, path = m.groups()
-    if path in ("/", "/kb", "/kb/agregar", "/plantillas", "/biblioteca") or PLANTILLA_EDIT.fullmatch(path):
+    if path in ("/", "/kb", "/kb/agregar", "/biblioteca"):
         return value
     entry = KB_ENTRY_PAGE.fullmatch(path)
     if entry and entry[1] in KB_CATEGORIES and kb_name_ok(entry[2]):
         return value
     if re.fullmatch(r"/biblioteca/[0-9a-f]{16}(?:/editar|/borrar)?", path):
         return value
-    if workspace and (path in ("/reporte", "/galeria", "/cobertura", "/mapa", "/grafo", "/matriz")
+    if workspace and (path in ("/reporte", "/galeria", "/mapa", "/grafo", "/matriz")
                       or re.fullmatch(r"/f/[1-9][0-9]{0,9}(?:/biblioteca)?|/biblioteca/[0-9a-f]{16}/hipotesis", path)):
         return value
     return "/"
@@ -481,12 +517,6 @@ LOGO_PATH = re.compile(r"/w/([^/]+)/reporte/logo-cliente")
 
 MARCA_PATH = re.compile(r"/w/([^/]+)/reporte/marca")  # spec 027 D10: the brand library is written from the report, never from a page of its own
 
-# spec 063b (REQ-RPT-104): /plantillas lives on its own, but it can be opened from a workspace and keep its bar
-PLANTILLAS_FROM_WS = re.compile(r"/w/([^/]+)/plantillas(|/crear|/importar|/editar/[^/]+|/exportar/[^/]+|/fragmento/[^/]+)")
-PLANTILLA_EDIT = re.compile(r"/plantillas/editar/([a-z][a-z0-9-]{0,23})")  # fullmatch: the slug is the whole tail
-PLANTILLA_EXPORT = re.compile(r"/plantillas/exportar/([a-z][a-z0-9-]{0,23})")
-PLANTILLA_FRAGMENT = re.compile(r"/plantillas/fragmento/([a-z][a-z0-9-]{0,23})")
-PLANTILLAS_POST = re.compile(r"(?:/w/[^/]+)?/plantillas/(crear|importar|editar/[^/]+|fragmento/[^/]+)")  # body_limit sees the raw path
 
 
 SIZE_FIELD = re.compile(r"tamano-([0-9a-f]{64})")
@@ -503,16 +533,13 @@ DRAFT_LABELS = {"titulo": "Título", "cliente": "Cliente", "periodo": "Período"
                 "limitaciones": "Limitaciones", "recomendaciones": "Recomendaciones"}
 
 
-BRAND_LINE = "Logo por defecto"
+BRAND_LINE = "GEKKO · Offensive Security"
 
 
 STATE_PATH = re.compile(r"/w/([^/]+)/f/([1-9][0-9]{0,9})/estado")
 
 
 GALLERY_PAGE = re.compile(r"/w/([^/]+)/galeria")
-
-
-COVERAGE_PAGE = re.compile(r"/w/([^/]+)/cobertura")
 
 
 MAP_PAGE = re.compile(r"/w/([^/]+)/mapa")
@@ -529,8 +556,6 @@ MULTIPART_BODY = 20 * 2**20 + 65536  # four 5 MiB images plus their text parts
 
 BRAND_MAX_BODY = IMAGE_MAX_BYTES + MAX_BODY  # one logo plus the text parts of the brand form
 CAPTURE_MAX_BODY = GALLERY_IMAGE_MAX_BYTES + MAX_BODY  # spec 064b: one image plus the text parts of the capture form
-PLANTILLA_MAX_BODY = 3 * TEMPLATE_MAX_BYTES + MAX_BODY  # plan §3.2: the edit form can hold three template-sized texts (a section list of long titles)
-PLANTILLA_IMPORT_MAX_BODY = TEMPLATE_MAX_BYTES + MAX_BODY  # plan §3.2: one exported file plus the form's fields
 LIBRARY_IMPORT_MAX_BODY = 4 * 2**20 + MAX_BODY  # spec 065b: one SysReptor JSON file plus multipart fields
 IMPORT_ONE_FILE_NOTICE = "Elige un archivo de plantilla, uno solo."
 
@@ -548,13 +573,6 @@ def body_limit(path: str, content_type: str = "") -> int:
         return BRAND_MAX_BODY
     if (STATE_PATH.fullmatch(path) or GALLERY_PAGE.fullmatch(path) or COMMENT_PATH.fullmatch(path)) and content_type.lower().startswith("multipart/form-data"):
         return MULTIPART_BODY
-    m = PLANTILLAS_POST.fullmatch(path)  # spec 063b (REQ-RPT-019)
-    if m and (m[1].startswith("editar/") or m[1].startswith("fragmento/")):
-        return PLANTILLA_MAX_BODY
-    if m and m[1] == "importar" and content_type.lower().startswith("multipart/form-data"):
-        return PLANTILLA_IMPORT_MAX_BODY
-    if m and m[1] == "crear":
-        return MAX_BODY
     return DRAFT_MAX_BODY if DRAFT_PATH.fullmatch(path) else MAX_BODY
 
 

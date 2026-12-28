@@ -19,7 +19,7 @@ correctness (that's the finding-verifier's job).
 
 ## How you work
 1. Read the engagement artifacts:
-   - **Worklog** (`status.md` or equivalent): service matrix, credentials table,
+   - **Worklog** (`notes.md` or equivalent): service matrix, credentials table,
      hypotheses (active/confirmed/discarded), vectors pending/tried.
    - **Run log** (if available): the raw sequence of commands and outputs.
    - **Findings ledger** (if available): what was found and its status.
@@ -33,7 +33,8 @@ correctness (that's the finding-verifier's job).
 
 ## Output contract — structured JSON
 
-Return ONLY a single JSON object. No prose outside the JSON block.
+Return ONLY a single JSON object. No prose outside the JSON block. The values
+below are illustrative placeholders: fill each field from the engagement.
 
 ```json
 {
@@ -98,7 +99,9 @@ Return ONLY a single JSON object. No prose outside the JSON block.
 - `kb_misses`: KB techniques that matched the observed surface but were never
   attempted. Cross-reference the KB index against discovered services.
 - `methodology_issues`: procedural failures (not reading worklog, not updating
-  status, grinding past the 2-3 failure limit, writing custom scripts).
+  status, grinding past the 2-3 failure limit, custom scripts not saved under
+  `scripts/`, or `hypothesis`/`confirmed`/`refuted` findings missing visual
+  screenshot evidence under `screenshots/` where a capture was possible).
 - `verdict.completeness`: `thorough` (>80% matrix filled), `partial` (50-80%),
   `shallow` (<50%).
 - Be constructive: each gap should include a concrete `recommendation` for what
